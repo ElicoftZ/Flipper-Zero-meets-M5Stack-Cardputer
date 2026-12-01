@@ -6,7 +6,7 @@ A port of the [Flipper Zero](https://flipperzero.one/) firmware to the **M5Stack
 
 Fill the form in [https://tally.so/r/Z92aMz]
 
-## Discord
+## Discord [NEW SERVER IN LINK] 
 
 Join the [Flipper Zero meets Cardputer Adv - Discord](https://discord.gg/waUzAyFut) [NEW] for support, releases, and announcements.
 
