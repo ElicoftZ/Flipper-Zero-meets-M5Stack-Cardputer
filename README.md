@@ -8,7 +8,7 @@ Fill the form in [https://tally.so/r/Z92aMz]
 
 ## Discord
 
-Join the [Flipper Zero meets ESP32 - Discord](https://discord.gg/5DnAqFXaBC) for support, releases, and announcements.
+Join the [Flipper Zero meets Cardputer Adv - Discord](https://discord.gg/waUzAyFut) [NEW] for support, releases, and announcements.
 
 ## Supported Hardware
 
