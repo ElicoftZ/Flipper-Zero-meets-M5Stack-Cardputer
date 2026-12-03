@@ -268,6 +268,19 @@ The firmware requires specific asset files to run Flipper Zero apps:
 
 ---
 
+## Star History
+
+<a href="https://www.star-history.com/?repos=elicoftz%2Fflipper-zero-meets-m5stack-cardputer&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=elicoftz/flipper-zero-meets-m5stack-cardputer&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=elicoftz/flipper-zero-meets-m5stack-cardputer&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=elicoftz/flipper-zero-meets-m5stack-cardputer&type=date&legend=top-left" />
+ </picture>
+</a>
+
+-----
+
+
 ## Credits
 
 * **[Sor3nt](https://github.com/Sor3nt/Flipper-Zero-ESP32-Port)** for the original Flipper Zero port for ESP32.
