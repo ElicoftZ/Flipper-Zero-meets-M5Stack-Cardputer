@@ -7,10 +7,11 @@ A port of the [Flipper Zero](https://flipperzero.one/) firmware to the **M5Stack
 Fill the form in [https://tally.so/r/Z92aMz]
 
 ## Progress: 
-[========/   ] 75% 
- Current Version: 
+[========/---] 75% 
+ - Current Version: 
 v2.0 Beta Closed Source on M5Burner 
--# Note from Devleoper: I dont want that any will get crash if i missed Fatal bug.
+-# Note from Devleoper: I dont want that any will 
+-# get crash if i missed Fatal bug.
 
 ## Discord [NEW SERVER IN LINK] 
 
