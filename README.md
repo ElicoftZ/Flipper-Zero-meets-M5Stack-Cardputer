@@ -7,7 +7,8 @@ A port of the [Flipper Zero](https://flipperzero.one/) firmware to the **M5Stack
 Fill the form in [https://tally.so/r/Z92aMz]
 
 ## Progress: 
-![Progress](https://progress-bar.xyz)
+![Progress](https://progress-bar.xyz/78)
+
 
 
  - Current Version: 
