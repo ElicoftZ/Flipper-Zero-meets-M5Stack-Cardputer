@@ -24,6 +24,7 @@ typedef enum {
     FlipperApplicationPreloadStatusApiTooOld,
     FlipperApplicationPreloadStatusApiTooNew,
     FlipperApplicationPreloadStatusTargetMismatch,
+    FlipperApplicationPreloadStatusUnsupportedCode,
 } FlipperApplicationPreloadStatus;
 
 typedef enum {

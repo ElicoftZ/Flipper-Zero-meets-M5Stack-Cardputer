@@ -2,11 +2,12 @@
  * @file rpc_system.c
  * RPC System commands — ESP32 port
  *
- * Power/reboot/factory_reset/update stubbed out.
+ * Reboot supported; power/factory_reset/update still stubbed out.
  */
 
 #include <flipper.pb.h>
 #include <furi_hal.h>
+#include <esp_system.h>
 #include <notification/notification_messages.h>
 #include <protobuf_version.h>
 
@@ -53,9 +54,10 @@ static void rpc_system_system_ping_process(const PB_Main* request, void* context
 static void rpc_system_system_reboot_process(const PB_Main* request, void* context) {
     furi_assert(request);
     RpcSession* session = (RpcSession*)context;
-    FURI_LOG_W(TAG, "Reboot not implemented on ESP32");
-    rpc_send_and_release_empty(
-        session, request->command_id, PB_CommandStatus_ERROR_NOT_IMPLEMENTED);
+    FURI_LOG_W(TAG, "Reboot requested over RPC");
+    rpc_send_and_release_empty(session, request->command_id, PB_CommandStatus_OK);
+    furi_delay_ms(100);
+    esp_restart();
 }
 
 static void rpc_system_system_device_info_callback(

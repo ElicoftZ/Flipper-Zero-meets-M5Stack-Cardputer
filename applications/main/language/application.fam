@@ -1,0 +1,10 @@
+App(
+    appid="language",
+    name="Language",
+    apptype=FlipperAppType.SETTINGS,
+    entry_point="language_app",
+    stack_size=2 * 1024,
+    order=70,
+    requires=["gui", "locale"],
+    fap_libs=["assets"],
+)

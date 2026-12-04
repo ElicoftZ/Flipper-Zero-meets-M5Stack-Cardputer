@@ -14,6 +14,9 @@
 #include "nfc_protocol_support_base.h"
 #include "nfc_protocol_support_gui_common.h"
 
+#include <furi_hal_diag.h>
+#include <esp_heap_caps.h>
+
 #include <protocols/iso14443_3a/iso14443_3a.h>
 #include <protocols/iso14443_4a/iso14443_4a.h>
 
@@ -380,6 +383,55 @@ static void nfc_protocol_support_read_button_cb(
     }
 }
 
+/* Read-scene liveness indicator + watchdog.
+ *
+ * The "Don't move" popup draws A_Loading_24 once and never repaints, so a read
+ * that stalls (no poller callback, PN532 not answering, card slipped) looks
+ * exactly like a frozen device and strands the user on that screen forever.
+ * Two cheap additions fix that without touching the read path itself:
+ *   - a counter under the header that advances every tick, so "not frozen" is
+ *     visible at a glance;
+ *   - a watchdog that ends the wait after NFC_READ_TIMEOUT_MS, frees the poller
+ *     and drops back to Detect with an error tone, instead of hanging.
+ * The timeout is deliberately generous: normal reads finish in well under a
+ * second, and the long operations (MIFARE Classic dict attack) run in their own
+ * scene, so this cannot cut a legitimate slow read short. */
+#define NFC_READ_TICK_MS    (500u)
+#define NFC_READ_TIMEOUT_MS (20000u)
+/* How long the "Card lost / read failed" popup stays before the scene drops
+ * back to Detect. Short enough to be obvious, long enough to be read. */
+#define NFC_READ_FAIL_SHOW_MS (2500u)
+
+static FuriTimer* s_read_tick_timer = NULL;
+static uint32_t s_read_elapsed_ms = 0;
+/* Diagnostics shown on the popup (FURI_LOG is not visible to the user on this
+ * device): which NFC front-end is in use and whether the read ended because
+ * the card stopped answering. */
+static const char* s_read_backend = "NFC";
+static bool s_read_failed = false;
+static uint32_t s_read_fail_deadline_ms = 0;
+
+static void nfc_protocol_support_read_tick_cb(void* context) {
+    NfcApp* instance = context;
+    view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventReadTick);
+}
+
+static void nfc_protocol_support_read_timer_stop(void) {
+    if(s_read_tick_timer) {
+        furi_timer_stop(s_read_tick_timer);
+        furi_timer_free(s_read_tick_timer);
+        s_read_tick_timer = NULL;
+    }
+}
+
+static void nfc_protocol_support_read_timer_start(NfcApp* instance) {
+    nfc_protocol_support_read_timer_stop();
+    s_read_elapsed_ms = 0;
+    s_read_tick_timer =
+        furi_timer_alloc(nfc_protocol_support_read_tick_cb, FuriTimerTypePeriodic, instance);
+    furi_timer_start(s_read_tick_timer, furi_ms_to_ticks(NFC_READ_TICK_MS));
+}
+
 static void nfc_protocol_support_read_build_view(NfcApp* instance) {
     bool cham = chameleon_is_connected();
     Widget* widget = instance->widget;
@@ -422,6 +474,12 @@ static void nfc_protocol_support_scene_read_on_enter(NfcApp* instance) {
     s_chrd.allow_chameleon =
         !scene_manager_has_previous_scene(instance->scene_manager, NfcSceneDetect);
 
+    fw_diag_log(
+        "RD enter proto=%d back=%s free=%u",
+        (int)nfc_detected_protocols_get_selected(instance->detected_protocols),
+        furi_hal_nfc_get_backend_name(),
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+
     if(s_chrd.allow_chameleon) {
         nfc_protocol_support_read_build_view(instance);
         if(chameleon_is_connected()) {
@@ -433,8 +491,12 @@ static void nfc_protocol_support_scene_read_on_enter(NfcApp* instance) {
     } else {
         popup_set_header(instance->popup, "Don't move", 85, 27, AlignCenter, AlignTop);
         popup_set_icon(instance->popup, 12, 23, &A_Loading_24);
+        s_read_backend = furi_hal_nfc_get_backend_name();
+        s_read_failed = false;
+        popup_set_text(instance->popup, s_read_backend, 85, 45, AlignCenter, AlignTop);
         view_dispatcher_switch_to_view(instance->view_dispatcher, NfcViewPopup);
         nfc_protocol_support_read_start_pn532(instance);
+        nfc_protocol_support_read_timer_start(instance);
     }
 
     nfc_blink_read_start(instance);
@@ -486,6 +548,7 @@ static bool nfc_protocol_support_scene_read_on_event(NfcApp* instance, SceneMana
             dolphin_deed(DolphinDeedNfcReadSuccess);
             consumed = true;
         } else if(event.event == NfcCustomEventPollerSuccess) {
+            fw_diag_log("RD ok t=%lu", (unsigned long)s_read_elapsed_ms);
             nfc_poller_stop(instance->poller);
             nfc_poller_free(instance->poller);
             notification_message(instance->notifications, &sequence_success);
@@ -511,13 +574,88 @@ static bool nfc_protocol_support_scene_read_on_event(NfcApp* instance, SceneMana
                 consumed = true;
             }
         } else if(event.event == NfcCustomEventPollerFailure) {
-            nfc_poller_stop(instance->poller);
-            nfc_poller_free(instance->poller);
+            if(instance->poller) {
+                nfc_poller_stop(instance->poller);
+                nfc_poller_free(instance->poller);
+                /* Clear both handles: the 500 ms read tick is still armed and
+                 * would otherwise stop/free the poller a second time. */
+                instance->poller = NULL;
+            }
+            s_chrd.pn532_started = false;
             if(scene_manager_has_previous_scene(instance->scene_manager, NfcSceneDetect)) {
                 scene_manager_search_and_switch_to_previous_scene(
                     instance->scene_manager, NfcSceneDetect);
             }
             consumed = true;
+        } else if(event.event == NfcCustomEventCardLost) {
+            fw_diag_log("RD lost t=%lu", (unsigned long)s_read_elapsed_ms);
+            /* The poller reports the card stopped answering (removed, shifted,
+             * or a protocol read failed). Without this the read scene looped
+             * forever with the card on the reader, because the failure never
+             * reached the GUI. Show WHY, stop the poller, then drop back to
+             * Detect after a short pause (the running tick timer does it). */
+            s_read_failed = true;
+            if(s_chrd.pn532_started && instance->poller) {
+                nfc_poller_stop(instance->poller);
+                nfc_poller_free(instance->poller);
+                instance->poller = NULL;
+                s_chrd.pn532_started = false;
+            }
+            popup_set_header(instance->popup, "Card lost", 85, 27, AlignCenter, AlignTop);
+            char fail_text[24];
+            snprintf(
+                fail_text,
+                sizeof(fail_text),
+                "%lus\n%s",
+                (unsigned long)(s_read_elapsed_ms / 1000u),
+                s_read_backend);
+            popup_set_text(instance->popup, fail_text, 85, 45, AlignCenter, AlignTop);
+            notification_message(instance->notifications, &sequence_error);
+            s_read_fail_deadline_ms = s_read_elapsed_ms + NFC_READ_FAIL_SHOW_MS;
+            consumed = true;
+        } else if(event.event == NfcCustomEventReadTick) {
+            s_read_elapsed_ms += NFC_READ_TICK_MS;
+        if(s_read_elapsed_ms == NFC_READ_TICK_MS || (s_read_elapsed_ms % 10000u) == 0) {
+            fw_diag_log("RD tick t=%lu free=%u", (unsigned long)s_read_elapsed_ms, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        }
+            if(s_read_failed) {
+                /* Failure already reported above; wait out the display window
+                 * and return to Detect so the user can simply tap again. */
+                if(s_read_elapsed_ms >= s_read_fail_deadline_ms) {
+                    nfc_protocol_support_read_timer_stop();
+                    popup_reset(instance->popup);
+                    scene_manager_search_and_switch_to_previous_scene(
+                        instance->scene_manager, NfcSceneDetect);
+                }
+                consumed = true;
+            } else {
+                char elapsed[24];
+                snprintf(
+                    elapsed,
+                    sizeof(elapsed),
+                    "%lus\n%s",
+                    (unsigned long)(s_read_elapsed_ms / 1000u),
+                    s_read_backend);
+                popup_set_text(instance->popup, elapsed, 85, 45, AlignCenter, AlignTop);
+
+                if(s_read_elapsed_ms >= NFC_READ_TIMEOUT_MS) {
+                    /* Nothing came back: do not leave the user stranded on a
+                     * dead popup. Drop the poller and return to Detect to try
+                     * again. */
+                    nfc_protocol_support_read_timer_stop();
+                    if(s_chrd.pn532_started && instance->poller) {
+                        nfc_poller_stop(instance->poller);
+                        nfc_poller_free(instance->poller);
+                        instance->poller = NULL;
+                        s_chrd.pn532_started = false;
+                    }
+                    notification_message(instance->notifications, &sequence_error);
+                    popup_reset(instance->popup);
+                    scene_manager_search_and_switch_to_previous_scene(
+                        instance->scene_manager, NfcSceneDetect);
+                }
+                consumed = true;
+            }
         } else if(event.event == NfcCustomEventCardDetected) {
             const NfcProtocol protocol =
                 nfc_detected_protocols_get_selected(instance->detected_protocols);
@@ -542,6 +680,7 @@ static bool nfc_protocol_support_scene_read_on_event(NfcApp* instance, SceneMana
 }
 
 static void nfc_protocol_support_scene_read_on_exit(NfcApp* instance) {
+    nfc_protocol_support_read_timer_stop();
     nfc_protocol_support_chameleon_read_worker_stop();
     popup_reset(instance->popup);
     widget_reset(instance->widget);

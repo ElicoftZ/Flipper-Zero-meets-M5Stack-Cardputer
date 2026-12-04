@@ -6,10 +6,82 @@ it uses **Web Serial + esptool-js** to flash directly from a Chromium browser.
 Flow: **Connect** → pick the serial port → choose **Beta** or **Stable** → watch the
 log + progress bar → *"Flash successful"*.
 
-- **Beta** pulls the merged image straight from `Beta_Firmware/Flipper-cardputer_adv-merged.bin`
+- **Beta** pulls the merged image straight from `Beta_Firmware/Flipper-universal-merged.bin`
   on the `Main` branch (raw GitHub URL).
 - **Stable** pulls the first `.bin` asset from the repo's **latest GitHub Release**.
   (If you haven't published a release yet, Stable shows a friendly "use Beta" message.)
+
+## Plan a custom image
+
+Open **Plan a custom image** before or after connecting. The catalog is generated
+from the Cardputer-ADV app manifests (`fam_config.py` with
+`FLIPPER_BOARD=m5stack_cardputer_adv`). It shows three separate groups:
+
+- **Optional apps** — every selectable app in the reviewed profile. Sizes are KiB
+  estimates from the reference `build_cardputer_adv` objects; missing measurements
+  are labelled **Unknown** instead of being shown as zero.
+- **Required components** — services/startup pieces that are always present. Their
+  size stays in the baseline and they are not selectable.
+- **Unavailable apps** — apps excluded from this board profile (for example
+  125 kHz RFID and Wolf3D).
+
+Totals use MiB and update as apps are toggled. The estimate starts at the exact
+reference app-only size (`build_cardputer_adv/furi_esp32.bin`, 3,123,904 bytes).
+Selecting every optional app reproduces that size. Dependencies inside the catalog
+(for example XRemote → Infrared) are auto-selected and locked until the dependent
+app is cleared.
+
+The flash layouts come from the checked-in CSVs:
+
+- `partitions_singleapp_large.csv` — factory app at `0x10000`, size `0x600000`.
+- `partitions_dualboot_8mb.csv` — Flipper at `0x20000`/`0x330000`, second app at
+  `0x350000`/`0x460000`.
+
+The dual-boot view checks the selected Flipper estimate against the 3,264 KiB
+primary slot. **Use verified Bruce 1.17 app-only size** fills the secondary slot
+from `firmware_cardputer/Bruce-1.17-Cardputer-app.bin` (4,498,720 bytes): it fits
+the 4,480 KiB slot with 86.7 KiB free, but this is a size check only — boot is not
+verified. You can also choose any app-only `.bin`; the planner reports the file
+name, whether it fits, and exactly how much it exceeds the slot when it does not.
+
+**Check M5 Launcher dual-boot storage** adds a capacity view: M5 Launcher 3.0.0
+(1,431,680 bytes, full image at `0x0`) + the selected firmware estimate + a second
+firmware image (Bruce 1.17 app-only by default) against 8 MiB. This is separate
+from the dual-boot partition layout; M5 Launcher replaces the partition table and
+needs its own install layout. The checked-in `Launcher-3.0.0-Cardputer.bin` is a
+full image, so it is not treated as an app-only slot image.
+
+Use **Check a finished build** to validate an ESP32-S3 app image's header,
+checksum and embedded digest when present, then compare its exact file size with
+the chosen slot. A size/header check cannot establish that a particular device has
+the matching partition table or that the app boots.
+
+**Download build plan** exports the selection and slot sizes as JSON. The planner
+runs locally in the browser and does not upload images or start a build.
+
+## Build and download
+
+The planner can submit the allowlisted selection to a build service. The browser
+shows **queued**, **building**, **failed** or **ready**, then validates the returned
+image before showing a **Download .bin** button:
+
+- the service response must match the requested board, layout, sorted app IDs,
+  pinned source revision and canonical `planHash`;
+- the downloaded byte count must equal the service size and its SHA-256;
+- app-only images are checked as ESP32-S3 app images and against the selected slot;
+- merged images are checked for an 8 MiB flash fit, a matching partition table and
+  a valid embedded app;
+- app-only and merged downloads are labelled separately with their flash offsets.
+
+Credentials stay on the server. The reference Worker and the full contract are in
+[`build-service/`](build-service/README.md). This checkout has **no build service
+configured**: `build-config.json` has an empty `buildServiceUrl` and
+`sourceRevision`, so the UI shows a setup warning and never simulates a successful
+build. To enable it, deploy the Worker, then set both values in
+`webflasher/build-config.json` to the Worker URL and the exact pinned commit SHA.
+
+GitHub Pages only serves the static UI. The build service is a separate Worker
+(or equivalent runner) because Pages cannot run ESP-IDF builds or hold secrets.
 
 ## Requirements
 - **Chrome or Edge on desktop** (Web Serial isn't in Firefox/Safari or mobile).
@@ -34,4 +106,7 @@ top of the `<script>` in `index.html`.
 ## Notes
 - The Beta image is the full merged binary (bootloader + partition table + app),
   flashed at offset `0x0`.
+- The Stable image is the latest release's first `.bin` asset, also flashed at `0x0`.
+- A dual-boot build is app-only. Do not flash it at `0x0`; use the offset shown in
+  the validated download card.
 - Trouble connecting? Hold **G0/BOOT**, tap reset, release, then Connect.

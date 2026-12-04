@@ -1,0 +1,17 @@
+Filetype: BLE/USB Macro Pad
+Version: 3
+Transport: 1
+ActiveProfile: 0
+StayAwake: 1
+Profile0Led: 3
+Profile0Actions: 1 0 0 0 2 0 0 0 15 0 0 0 3 0 0 0 6 0 0 0
+Profile0Delays: 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+Profile1Led: 2
+Profile1Actions: 24 0 0 0 23 0 0 0 21 0 0 0 25 0 0 0 22 0 0 0
+Profile1Delays: 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+Profile2Led: 6
+Profile2Actions: 24 0 0 0 23 0 0 0 22 0 0 0 21 0 0 0 20 0 0 0
+Profile2Delays: 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+Profile3Led: 4
+Profile3Actions: 3 0 0 0 4 0 0 0 15 0 0 0 16 0 0 0 6 0 0 0
+Profile3Delays: 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100

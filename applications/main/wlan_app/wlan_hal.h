@@ -9,17 +9,30 @@
  *  läuft oder erfolgreich initialisiert wurde. */
 bool wlan_hal_start(void);
 
-/** Beende den WiFi-Stack und stelle BT wieder her. Idempotent. */
+/** Beende den WiFi-Stack und stelle BT wieder her. Idempotent. Der BT-Stack
+ *  wird ASYNCHRON im BT-Service-Thread neu gestartet (ruft nicht auf); das
+ *  Ergebnis (inkl. gemessener Dauer) erscheint als Banner auf dem Screen.
+ *  Spätere synchrone bt_start_stack()/bt_stop_stack()-Aufrufe werden durch die
+ *  FIFO-Queue dahinter serialisiert und warten ggf. — kein Race. */
 void wlan_hal_stop(void);
 
 bool wlan_hal_is_started(void);
 
-/** Fully tear down + mem_release the BLE controller/Bluedroid to reclaim its
- *  ~64 KB (incl. the ~13 KB deinit residual) for WiFi on this no-PSRAM board.
- *  Call at WiFi-app entry so the free-RAM gate passes even after Bluetooth was
- *  used. After this, Bluetooth needs a reboot to run again (radios are mutually
- *  exclusive). Idempotent + safe if BT was never started. */
+/** Tear the BLE controller/Bluedroid down so WiFi can come up, WITHOUT the
+ *  one-way mem_release. This is reversible: after leaving WiFi, Bluetooth can be
+ *  enabled again from Settings with no reboot. Idempotent and safe if BT was
+ *  never started. */
 void wlan_hal_release_bt(void);
+
+/** One-way variant: also hand the BLE controller's *reserved* RAM back to the
+ *  heap. Called automatically only when esp_wifi_init() still fails with
+ *  ESP_ERR_NO_MEM after the reversible teardown. ESP-IDF has no re-reserve API,
+ *  so BLE is unusable until the next boot once this runs. Idempotent. */
+void wlan_hal_release_bt_memory(void);
+
+/** true if this boot had to run wlan_hal_release_bt_memory(), i.e. Bluetooth
+ *  cannot be restarted and only a reboot brings it back. */
+bool wlan_hal_bt_mem_released(void);
 
 /** Stellt nur den WLAN-Worker-Task + Command-Queue sicher, ohne den WiFi-
  *  Stack zu initialisieren. Nötig, bevor wlan_hal_run_in_worker()/Evil-

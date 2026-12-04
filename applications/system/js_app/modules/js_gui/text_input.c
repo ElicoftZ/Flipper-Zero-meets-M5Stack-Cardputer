@@ -15,6 +15,19 @@ typedef struct {
     JsEventLoopContract contract;
 } JsKbdContext;
 
+static bool resize_buffer(struct mjs* mjs, JsKbdContext* context, size_t size) {
+    if(size == context->buffer_size) return true;
+    void* buffer = realloc(context->buffer, size);
+    if(!buffer) {
+        mjs_prepend_errorf(mjs, MJS_OUT_OF_MEMORY, "Unable to resize input buffer");
+        return false;
+    }
+    context->buffer = buffer;
+    context->buffer[size - 1] = 0;
+    context->buffer_size = size;
+    return true;
+}
+
 static mjs_val_t
     input_transformer(struct mjs* mjs, FuriSemaphore* semaphore, JsKbdContext* context) {
     furi_check(furi_semaphore_acquire(semaphore, 0) == FuriStatusOk);
@@ -49,16 +62,18 @@ static bool max_len_assign(
     TextInput* input,
     JsViewPropValue value,
     JsKbdContext* context) {
-    UNUSED(mjs);
-    size_t new_buffer_size = value.number + 1;
+    if(value.number < 0) {
+        mjs_prepend_errorf(mjs, MJS_BAD_ARGS_ERROR, "maxLength must be nonnegative");
+        return false;
+    }
+    size_t new_buffer_size = (size_t)value.number + 1;
     if(new_buffer_size < context->default_text_size) {
         // Avoid confusing parameters from user
         mjs_prepend_errorf(
             mjs, MJS_BAD_ARGS_ERROR, "maxLength must be larger than defaultText length");
         return false;
     }
-    context->buffer_size = new_buffer_size;
-    context->buffer = realloc(context->buffer, context->buffer_size); //-V701
+    if(!resize_buffer(mjs, context, new_buffer_size)) return false;
     text_input_set_result_callback(
         input,
         (TextInputCallback)input_callback,
@@ -78,12 +93,9 @@ static bool default_text_assign(
     UNUSED(input);
 
     if(value.string) {
-        context->default_text_size = strlen(value.string) + 1;
-        if(context->buffer_size < context->default_text_size) {
-            // Ensure buffer is large enough for defaultData
-            context->buffer_size = context->default_text_size;
-            context->buffer = realloc(context->buffer, context->buffer_size); //-V701
-        }
+        size_t size = strlen(value.string) + 1;
+        if(size > context->buffer_size && !resize_buffer(mjs, context, size)) return false;
+        context->default_text_size = size;
         // Also trim excess previous data with strlcpy()
         strlcpy(context->buffer, value.string, context->buffer_size); //-V575
         text_input_set_result_callback(

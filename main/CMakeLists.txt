@@ -32,9 +32,14 @@ endif()
 idf_component_register(
     SRCS "app_main.c" "${ESP32_FAM_REGISTRY_C}"
     INCLUDE_DIRS "."
-    REQUIRES furi furi_hal input notification gui locale storage loader desktop btshim app_update
+    REQUIRES furi furi_hal input notification gui locale storage loader desktop btshim app_update momentum
     LDFRAGMENTS "main.lf"
+    EMBED_FILES "${ESP32_DIR}/sdcard/dolphin/firstboot.bin"
 )
+
+# Control Center tiles have no live caller yet. Keep I_CC_Icons and the icon
+# sections it references in flash until the Control Center port lands.
+idf_build_set_property(LINK_OPTIONS "-Wl,--undefined=I_CC_Icons" APPEND)
 
 if(NOT CMAKE_SCRIPT_MODE_FILE)
     include("${ESP32_FAM_PORTED_CMAKE}")
@@ -69,6 +74,7 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
         idf::esp_http_server
         idf::lfrfid
         idf::mjs
+        idf::momentum
     )
 
     foreach(esp32_fam_target IN LISTS ESP32_FAM_PORTED_OBJECT_TARGETS)

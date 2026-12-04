@@ -119,6 +119,7 @@ int32_t desktop_srv(void* p) {
 
     scene_manager_next_scene(desktop->scene_manager, DesktopSceneMain);
 
+
     // Special case: autostart application is already running
     if(desktop->app_running &&
        animation_manager_is_animation_loaded(desktop->animation_manager)) {

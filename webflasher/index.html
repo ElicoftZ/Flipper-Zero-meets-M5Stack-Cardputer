@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="icon" href="data:," />
 <title>M5Stack Cardputer-ADV — Web Flasher</title>
 <style>
   :root{
@@ -18,7 +19,7 @@
     display:flex; align-items:center; justify-content:center; padding:24px;
   }
   .card{
-    width:100%; max-width:560px; background:var(--panel);
+    width:100%; max-width:980px; background:var(--panel);
     border:1px solid var(--blue-d); border-radius:14px; overflow:hidden;
     box-shadow:0 0 40px rgba(0,188,255,.12);
   }
@@ -57,7 +58,7 @@
   .bar{height:100%; width:0%; background:linear-gradient(90deg,var(--blue),var(--green)); transition:width .2s}
   .pct{font-size:12px; color:var(--muted); text-align:right}
   .log{
-    margin-top:14px; height:200px; overflow:auto; background:#04101d; border:1px solid var(--blue-d);
+    margin-top:14px; height:180px; overflow:auto; background:#04101d; border:1px solid var(--blue-d);
     border-radius:8px; padding:10px 12px; font-size:11.5px; line-height:1.5; white-space:pre-wrap;
     color:#a9c7e0;
   }
@@ -65,6 +66,87 @@
   .foot{padding:10px 24px 18px; text-align:center; font-size:11px; color:var(--muted)}
   a{color:var(--blue); text-decoration:none}
   .warn{background:#2a1c02; border:1px solid #6b4a00; color:var(--amber); padding:8px 10px; border-radius:8px; font-size:12px; margin-top:12px}
+
+  /* planner */
+  .planner h2{margin:0 0 4px; font-size:18px; color:var(--blue)}
+  .planner-head p{margin:0 0 14px; font-size:12px; color:var(--muted)}
+  .planner fieldset{margin:14px 0; border:1px solid var(--blue-d); border-radius:9px; padding:12px; min-width:0}
+  .planner legend{padding:0 6px; font-weight:700}
+  .planner select,.planner input{color:inherit; accent-color:var(--blue)}
+  .planner select{width:100%; background:var(--panel2); border:1px solid var(--blue-d); border-radius:6px; padding:8px; margin-top:6px}
+  .planner-grid{display:grid; grid-template-columns:minmax(0,1.25fr) minmax(0,1fr); gap:16px; align-items:start}
+  .planner-col{min-width:0}
+  .launcher-toggle{display:flex; gap:8px; align-items:center; font-size:13px; margin:10px 0; color:var(--text)}
+  .launcher-panel{border:1px solid #6b4a00; background:#1c1608; border-radius:9px; padding:12px; margin:10px 0; font-size:12px; line-height:1.55}
+  .launcher-panel h3{margin:0 0 6px; font-size:14px; color:var(--amber)}
+  .launcher-panel label{display:block; margin-top:8px; color:#d7c59a}
+  .launcher-panel input[type=file]{display:block; width:100%; margin-top:3px; font-size:11px}
+  .launcher-big{font-size:12px; line-height:1.5}
+  .selection-tools{display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:0 0 10px}
+  .selection-tools button{padding:6px 10px; font-size:11px; border-radius:7px}
+  .selection-tools span{font-size:11px; color:var(--muted); margin-left:auto}
+  .app-group{border-top:1px solid #0d2034; padding:8px 0 4px}
+  .app-group:first-child{border-top:0}
+  .app-group summary{cursor:pointer; font-size:12px; font-weight:700; color:#b9d7ef; padding:3px 0}
+  .app-group summary span{font-weight:400; color:var(--muted); margin-left:6px}
+  .app-grid{display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:6px 12px; padding:7px 0 2px}
+  .app-choice{display:grid; grid-template-columns:16px minmax(0,1fr) auto; gap:6px; align-items:center; font-size:12px; line-height:1.35}
+  .app-choice input{margin:0}
+  .app-choice .app-name{overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .app-choice .app-size{color:#92acc6; white-space:nowrap; font-size:11px}
+  .app-choice .app-size.unknown{color:var(--amber)}
+  .app-choice.locked{opacity:.72}
+  .app-choice .app-note{grid-column:2 / -1; color:#6e8da7; font-size:10.5px; line-height:1.3}
+  .compact-details{border:1px solid var(--blue-d); border-radius:9px; padding:9px 12px; margin:10px 0; font-size:12px}
+  .compact-details summary{cursor:pointer; color:#b9d7ef; font-weight:700}
+  .chip-list{display:flex; flex-wrap:wrap; gap:5px; margin-top:8px}
+  .chip{background:#0d1d2e; border:1px solid #143451; color:#a9c7e0; border-radius:999px; padding:2px 8px; font-size:10.5px}
+  .chip small{color:var(--muted)}
+  .unavailable-list{display:grid; gap:6px; margin-top:8px}
+  .unavailable{display:grid; grid-template-columns:minmax(0,1fr); gap:2px; font-size:11px; color:#d7c59a}
+  .unavailable small{color:#9a8358; line-height:1.4}
+  .planner-note{font-size:11.5px; color:#92acc6; line-height:1.5; margin:5px 0 0}
+  .planner-result{font-size:12px; line-height:1.5; margin:5px 0 0}
+  .planner-result[data-fit="yes"]{color:var(--green)}
+  .planner-result[data-fit="no"]{color:var(--amber)}
+  .planner-result[data-fit="bad"]{color:var(--red)}
+  .big-result{font-size:16px; font-weight:700; margin-top:2px}
+  .meter-wrap{height:12px; background:#04101d; border:1px solid var(--blue-d); border-radius:7px; overflow:hidden; margin-top:9px}
+  .meter-fill{height:100%; width:0%; background:linear-gradient(90deg,var(--blue),var(--green)); transition:width .2s}
+  .meter-fill.over{background:linear-gradient(90deg,var(--amber),var(--red))}
+  .storage-summary{display:grid; gap:4px; margin-top:10px; font-size:11.5px; line-height:1.45; color:#a9c7e0}
+  .storage-summary .row{display:flex; justify-content:space-between; gap:12px}
+  .storage-summary .row b{color:var(--text)}
+  .storage-summary .row.over b{color:var(--red)}
+  .storage-summary .row.ok b{color:var(--green)}
+  .image-field{margin-top:12px}
+  .image-field label{display:block; margin-bottom:4px; font-size:12px}
+  .image-field input{max-width:100%; font-size:11px; display:block}
+  .image-field button{margin-top:7px; padding:7px 10px; font-size:11px}
+  .planner-actions{display:flex; flex-wrap:wrap; gap:8px; margin-top:16px}
+  .planner-actions button{flex:1 1 160px}
+  .setup-warn{background:#2a1c02; border:1px solid #6b4a00; color:var(--amber); padding:9px 10px; border-radius:8px; font-size:11.5px; line-height:1.5; margin-bottom:8px}
+  .setup-warn code{color:#ffd27a}
+  .status-pill{display:inline-block; border-radius:999px; padding:3px 10px; font-size:11px; font-weight:700; letter-spacing:.5px; border:1px solid var(--blue-d); background:#0d1d2e; color:#a9c7e0}
+  .status-pill.queued{color:var(--amber); border-color:#6b4a00; background:#1c1608}
+  .status-pill.building{color:var(--blue); border-color:#0a4466; background:#041d2c}
+  .status-pill.ready{color:var(--green); border-color:#0b5a2a; background:#04170c}
+  .status-pill.failed{color:var(--red); border-color:#6b1010; background:#240606}
+  .build-status-row{display:flex; gap:10px; align-items:center; justify-content:center; flex-wrap:wrap; margin:12px 0 6px; font-size:12px; color:var(--muted)}
+  .build-plan-label{font-size:11px; color:var(--muted)}
+    .gh-cmd{font-family:ui-monospace,Consolas,monospace; font-size:11px; white-space:pre-wrap; word-break:break-all; background:var(--code-background); color:var(--code-foreground); padding:8px 10px; border-radius:var(--radius); margin:8px 0}
+  .artifact-list{display:grid; gap:10px; margin-top:14px}
+  .artifact-card{border:1px solid var(--blue-d); border-radius:9px; padding:12px; background:var(--panel2)}
+  .artifact-card.valid{border-color:#0b5a2a}
+  .artifact-card.invalid{border-color:#6b1010}
+  .artifact-card h3{margin:0 0 4px; font-size:13px; color:var(--text)}
+  .artifact-card .artifact-meta{font-size:11px; color:var(--muted); line-height:1.5}
+  .artifact-card .artifact-check{font-size:11.5px; line-height:1.5; margin-top:7px; color:var(--green)}
+  .artifact-card .artifact-check.bad{color:var(--red)}
+  .artifact-card .download{margin-top:10px; padding:9px 13px; font-size:12px}
+  .artifact-card .download[disabled]{opacity:.4}
+  .empty-artifacts{font-size:12px; color:var(--muted); text-align:center; padding:10px}
+  @media (max-width:760px){ .planner-grid{grid-template-columns:1fr} }
 </style>
 </head>
 <body>
@@ -86,6 +168,7 @@
         Web Serial isn't available in this browser. Use <b>Chrome</b> or <b>Edge</b> on desktop (not mobile/Firefox/Safari).
       </div>
       <button id="btn-connect" class="primary">CONNECT</button>
+      <button id="btn-plan" class="primary">Plan a custom image</button>
       <div id="connect-status" class="status"></div>
     </section>
 
@@ -106,9 +189,126 @@
           <span><b>Stable</b><small>Latest published GitHub Release — tested build.</small></span>
         </button>
       </div>
+      <button id="btn-plan-connected" class="primary">Plan a custom image</button>
     </section>
 
-    <!-- 3. FLASH -->
+    <!-- 3. PLANNER -->
+    <section id="screen-planner" class="screen planner" aria-labelledby="planner-title">
+      <div class="planner-head">
+        <h2 id="planner-title">Custom image planner</h2>
+        <p>Catalog from the Cardputer-ADV app manifests. App sizes are estimates from the reference build; totals use MiB, app sizes use KiB.</p>
+      </div>
+
+      <label for="layout">8 MiB flash layout</label>
+      <select id="layout">
+        <option value="single">Single firmware · factory slot</option>
+        <option value="dual">Dual boot · Flipper + second app</option>
+      </select>
+      <p id="layout-desc" class="planner-note"></p>
+
+      <label class="launcher-toggle">
+        <input type="checkbox" id="launcher-mode">
+        Check M5 Launcher dual-boot storage
+      </label>
+      <div id="launcher-panel" class="launcher-panel" hidden>
+        <h3>M5 Launcher storage</h3>
+        <p class="launcher-big">M5 Launcher is a full image flashed at 0x0 and replaces the partition table. This check is capacity-only: launcher + Firmware A + Firmware B must fit in the 8 MiB flash.</p>
+        <label for="launcher-image">M5 Launcher full image (optional; default is the verified 3.0.0 size)</label>
+        <input type="file" id="launcher-image" accept=".bin">
+        <label for="launcher-b-image">Firmware B app image (optional; default is verified Bruce 1.17 app-only)</label>
+        <input type="file" id="launcher-b-image" accept=".bin">
+        <p id="launcher-fit" class="planner-result" aria-live="polite"></p>
+        <p id="launcher-storage" class="planner-note"></p>
+      </div>
+
+      <div class="planner-grid">
+        <div class="planner-col">
+          <fieldset>
+            <legend>Optional apps</legend>
+            <div class="selection-tools">
+              <button type="button" id="btn-select-all">Select all</button>
+              <button type="button" id="btn-clear-apps">Clear</button>
+              <span id="selection-count"></span>
+            </div>
+            <div id="app-groups"></div>
+            <p id="selection-note" class="planner-note" aria-live="polite"></p>
+          </fieldset>
+
+          <details class="compact-details">
+            <summary>Required components (always included)</summary>
+            <p class="planner-note">These services and startup pieces are in every build. Their flash cost is included in the baseline and they are not separately selectable.</p>
+            <div id="required-components" class="chip-list"></div>
+          </details>
+
+          <details class="compact-details">
+            <summary>Unavailable apps</summary>
+            <div id="unavailable-apps" class="unavailable-list"></div>
+          </details>
+        </div>
+
+        <div class="planner-col">
+          <fieldset>
+            <legend>Estimated use</legend>
+            <p id="estimated-fit" class="planner-result big-result" aria-live="polite"></p>
+            <div class="meter-wrap"><div id="slot-meter" class="meter-fill"></div></div>
+            <p id="slot-details" class="planner-note"></p>
+            <div id="storage-summary" class="storage-summary"></div>
+            <p id="unknown-note" class="planner-note"></p>
+          </fieldset>
+
+          <fieldset>
+            <legend>Check a finished build</legend>
+            <div class="image-field">
+              <label for="primary-image" id="primary-image-label">Cardputer application .bin</label>
+              <input type="file" id="primary-image" accept=".bin">
+              <p id="primary-fit" class="planner-result" aria-live="polite"></p>
+            </div>
+            <div id="secondary-field" class="image-field" hidden>
+              <label for="secondary-image" id="secondary-image-label">Second application .bin</label>
+              <input type="file" id="secondary-image" accept=".bin">
+              <p id="secondary-fit" class="planner-result" aria-live="polite"></p>
+              <button type="button" id="btn-check-bruce">Use verified Bruce 1.17 app-only size</button>
+            </div>
+            <p class="planner-note">Files stay in this browser. A size and ESP32-S3 header check does not verify the installed partition table or that the app boots.</p>
+          </fieldset>
+
+          <fieldset>
+            <legend>Build service</legend>
+            <div id="build-setup" class="setup-warn" hidden></div>
+            <p id="build-service-status" class="planner-note"></p>
+            <button id="btn-build" class="primary" disabled>Build selected image</button>
+            <p class="planner-note">The browser sends only the layout and allowlisted app IDs. Build credentials stay on the service. A Download button appears only after the returned image is size/header checked.</p>
+          </fieldset>
+        </div>
+      </div>
+
+      <div class="planner-actions">
+        <button id="btn-plan-back">Back</button>
+        <button id="btn-export-plan">Download build plan</button>
+      </div>
+    </section>
+
+    <!-- 4. BUILD -->
+    <section id="screen-build" class="screen">
+      <div class="big-msg">
+        <div class="icon" id="build-icon">⏳</div>
+        <h2 id="build-title">Submitting build…</h2>
+        <p id="build-subtitle"></p>
+      </div>
+      <div class="build-status-row">
+        <span id="build-status-pill" class="status-pill queued">queued</span>
+        <span id="build-plan-label" class="build-plan-label"></span>
+      </div>
+      <div class="bar-wrap"><div id="build-bar" class="bar"></div></div>
+      <div id="build-log" class="log"></div>
+      <div id="artifacts" class="artifact-list"><div class="empty-artifacts">Waiting for a validated artifact…</div></div>
+      <div class="planner-actions">
+        <button id="btn-build-back">Back to planner</button>
+        <button id="btn-build-again" hidden>Build another</button>
+      </div>
+    </section>
+
+    <!-- 5. FLASH -->
     <section id="screen-flash" class="screen">
       <div id="fwname" class="fwname"></div>
       <div class="bar-wrap"><div id="bar" class="bar"></div></div>
@@ -129,16 +329,754 @@
 // Importing the raw source via esm.sh corrupted the embedded base64 stub, which
 // made esptool-js fail with "atob ... not correctly encoded" during connect.
 import { ESPLoader, Transport } from "./esptool-bundle.js";
+import {
+  estimateBuild,
+  formatKiB,
+  formatMiB,
+  inspectAppImage,
+  layouts,
+  optionalApps,
+  optionalById,
+  requiredComponents,
+  sortIds,
+  unavailableApps,
+  validateArtifact,
+  validateBuildResponse,
+  computePlanHash,
+  knownFirmware,
+  launcher,
+  MiB,
+} from "./build-planner.mjs";
 
 // --- config: point at THIS repo (branch = Main) ---
 const REPO = "ElicoftZ/Flipper-Zero-meets-M5Stack-Cardputer";
 const BRANCH = "Main";
-const BETA_BIN = `https://raw.githubusercontent.com/${REPO}/${BRANCH}/Beta_Firmware/Flipper-cardputer_adv-merged.bin`;
+const BETA_BIN = `https://raw.githubusercontent.com/${REPO}/${BRANCH}/Beta_Firmware/Flipper-universal-merged.bin`;
 const RELEASES_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 const FLASH_OFFSET = 0; // merged image (bootloader+partition+app) starts at 0x0
 
 const $ = (id) => document.getElementById(id);
 const show = (id) => document.querySelectorAll(".screen").forEach(s => s.classList.toggle("active", s.id === id));
+
+// Catalog is imported through the planner module; keep one source of truth.
+
+const selected = new Set(optionalApps.map((app) => app.id));
+const checkedImages = { primary: null, secondary: null };
+let plannerBack = "screen-connect";
+let buildConfig = null;
+let buildRun = null;
+let buildBlobUrls = [];
+let buildPollTimer = null;
+
+const formatOffset = (address) => "0x" + address.toString(16).toUpperCase();
+
+function setResult(el, fit, text) {
+  if (fit) el.dataset.fit = fit;
+  else delete el.dataset.fit;
+  el.textContent = text;
+}
+
+function slotFitLabel(bytes, limit, label) {
+  const remaining = limit - bytes;
+  if (remaining >= 0) return `Fits ${label} · ${formatMiB(remaining)} free · boot not verified`;
+  return `Too large for ${label} by ${formatMiB(-remaining)} · boot not verified`;
+}
+
+function layoutDescription(layout) {
+  const parts = Object.entries(layout)
+    .filter(([, value]) => value && typeof value === "object" && "offset" in value)
+    .map(([, slot]) => `${slot.name} · ${formatOffset(slot.offset)} · ${formatMiB(slot.limit)}`);
+  if (layout.id === "dual") {
+    const capacity = layout.primary.limit + layout.secondary.limit;
+    parts.push(`slots ${formatMiB(capacity)} · reserved ${formatMiB(layout.flashBytes - capacity)}`);
+  } else {
+    parts.push(`flash ${formatMiB(layout.flashBytes)}`);
+  }
+  return parts.join(" | ");
+}
+
+/* ------------------------------------------------------------------ */
+/* App picker                                                          */
+/* ------------------------------------------------------------------ */
+
+const dependencyIds = (id) => (optionalById.get(id)?.requires ?? [])
+  .filter((dep) => optionalById.has(dep));
+
+function dependentsOf(id) {
+  return optionalApps
+    .filter((app) => selected.has(app.id) && dependencyIds(app.id).includes(id))
+    .map((app) => optionalById.get(app.id)?.name ?? app.id);
+}
+
+function normalizeSelection() {
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const id of [...selected]) {
+      for (const dep of dependencyIds(id)) {
+        if (!selected.has(dep)) {
+          selected.add(dep);
+          changed = true;
+        }
+      }
+    }
+  }
+}
+
+function renderAppGroups() {
+  const groups = new Map();
+  for (const app of optionalApps) {
+    if (!groups.has(app.category)) groups.set(app.category, []);
+    groups.get(app.category).push(app);
+  }
+  const preferredOrder = ["Games", "Tools", "NFC", "Sub-GHz", "Infrared", "Bluetooth", "WiFi", "GPIO", "USB", "Settings", "System"];
+  const ordered = [...groups.entries()].sort(([a], [b]) => {
+    const ai = preferredOrder.indexOf(a); const bi = preferredOrder.indexOf(b);
+    return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi) || a.localeCompare(b);
+  });
+
+  const root = $("app-groups");
+  root.textContent = "";
+  for (const [category, apps] of ordered) {
+    const details = document.createElement("details");
+    details.className = "app-group";
+    details.open = true;
+    const summary = document.createElement("summary");
+    const selectedInGroup = apps.filter((app) => selected.has(app.id)).length;
+    summary.textContent = category;
+    const count = document.createElement("span");
+    count.textContent = `${selectedInGroup}/${apps.length}`;
+    summary.append(count);
+    details.append(summary);
+
+    const grid = document.createElement("div");
+    grid.className = "app-grid";
+    for (const app of apps) {
+      const label = document.createElement("label");
+      label.className = "app-choice";
+      label.dataset.app = app.id;
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = selected.has(app.id);
+      input.dataset.appId = app.id;
+      input.onchange = () => {
+        if (input.checked) {
+          selected.add(app.id);
+          for (const dep of dependencyIds(app.id)) selected.add(dep);
+          $("selection-note").textContent = dependencyIds(app.id).length
+            ? `Added ${optionalById.get(app.id).name} and its dependencies.`
+            : "";
+        } else {
+          const blockers = dependentsOf(app.id);
+          if (blockers.length) {
+            input.checked = true;
+            $("selection-note").textContent = `${optionalById.get(app.id).name} is required by ${blockers.join(", ")}. Uncheck that app first.`;
+            return;
+          }
+          selected.delete(app.id);
+          $("selection-note").textContent = "";
+        }
+        normalizeSelection();
+        renderAppGroups();
+        renderPlan();
+      };
+
+      const name = document.createElement("span");
+      name.className = "app-name";
+      name.textContent = app.name;
+      name.title = app.note ? `${app.name} — ${app.note}` : app.name;
+
+      const size = document.createElement("span");
+      size.className = "app-size" + (app.bytes == null ? " unknown" : "");
+      size.textContent = app.bytes == null ? "Unknown" : formatKiB(app.bytes);
+      if (app.bytes == null) size.title = "No measured flash size for this app in the reference build.";
+
+      label.append(input, name, size);
+      if (app.note) {
+        const note = document.createElement("small");
+        note.className = "app-note";
+        note.textContent = app.note;
+        label.append(note);
+      }
+      const blockers = dependentsOf(app.id);
+      if (blockers.length) {
+        input.disabled = true;
+        label.classList.add("locked");
+        label.title = `Required by ${blockers.join(", ")}`;
+      }
+      grid.append(label);
+    }
+    details.append(grid);
+    root.append(details);
+  }
+
+  $("selection-count").textContent = `${selected.size} of ${optionalApps.length} optional apps selected`;
+}
+
+function renderComponents() {
+  const root = $("required-components");
+  root.textContent = "";
+  for (const component of requiredComponents) {
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    chip.textContent = component.name;
+    chip.title = "Always included; its size is part of the base image.";
+    root.append(chip);
+  }
+
+  const unavailable = $("unavailable-apps");
+  unavailable.textContent = "";
+  for (const app of unavailableApps) {
+    const item = document.createElement("div");
+    item.className = "unavailable";
+    const name = document.createElement("b");
+    name.textContent = app.name;
+    const reason = document.createElement("small");
+    reason.textContent = app.reason;
+    item.append(name, reason);
+    unavailable.append(item);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Planner                                                             */
+/* ------------------------------------------------------------------ */
+
+function renderPlan() {
+  normalizeSelection();
+  const layout = layouts[$("layout").value];
+  const estimate = estimateBuild(selected);
+  const target = layout[layout.target];
+
+  setResult($("estimated-fit"), estimate.bytes <= target.limit ? "yes" : "no",
+    `Estimated: ${formatMiB(estimate.bytes)} of ${formatMiB(target.limit)} · ` +
+    (estimate.bytes <= target.limit
+      ? `${formatMiB(target.limit - estimate.bytes)} free`
+      : `${formatMiB(estimate.bytes - target.limit)} over`));
+
+  $("slot-meter").style.width = `${Math.min(100, (estimate.bytes / target.limit) * 100)}%`;
+  $("slot-meter").classList.toggle("over", estimate.bytes > target.limit);
+  $("slot-details").textContent = layoutDescription(layout);
+
+  const unknownNames = optionalApps
+    .filter((app) => selected.has(app.id) && app.bytes == null)
+    .map((app) => app.name);
+  $("unknown-note").textContent = unknownNames.length
+    ? `Unknown size: ${unknownNames.join(", ")}. These stay in the baseline and are not added again, so deselecting one does not reduce the total.`
+    : "All selected apps have measured reference-build sizes.";
+
+  const secondary = checkedImages.secondary;
+  const secondaryBytes = secondary && Number.isFinite(secondary.bytes) && !secondary.error
+    ? secondary.bytes
+    : 0;
+  if (layout.secondary) {
+    const capacity = layout.primary.limit + layout.secondary.limit;
+    const used = estimate.bytes + secondaryBytes;
+    const free = capacity - used;
+    $("storage-summary").innerHTML = `
+      <div class="row"><span>${layout.primary.name} (estimated)</span><b>${formatMiB(estimate.bytes)} / ${formatMiB(layout.primary.limit)}</b></div>
+      <div class="row"><span>${layout.secondary.name} (${secondary && !secondary.error ? "checked" : "not supplied"})</span><b>${secondary && !secondary.error ? `${formatMiB(secondaryBytes)} / ${formatMiB(layout.secondary.limit)}` : `— / ${formatMiB(layout.secondary.limit)}`}</b></div>
+      <div class="row ${free >= 0 ? "ok" : "over"}"><span>App-slot storage</span><b>${free >= 0 ? `${formatMiB(free)} free` : `${formatMiB(-free)} over`} of ${formatMiB(capacity)}</b></div>`;
+  } else {
+    const free = layout.primary.limit - estimate.bytes;
+    $("storage-summary").innerHTML = `
+      <div class="row"><span>${layout.primary.name} (estimated)</span><b>${formatMiB(estimate.bytes)} / ${formatMiB(layout.primary.limit)}</b></div>
+      <div class="row ${free >= 0 ? "ok" : "over"}"><span>App-slot storage</span><b>${free >= 0 ? `${formatMiB(free)} free` : `${formatMiB(-free)} over`}</b></div>
+      <div class="row"><span>Flash</span><b>${formatMiB(layout.flashBytes)} total</b></div>`;
+  }
+
+  $("primary-image-label").textContent = layout.id === "dual"
+    ? "Flipper app-only .bin (ota_0)"
+    : "Cardputer app-only .bin (factory)";
+  $("secondary-field").hidden = !layout.secondary;
+  if (layout.secondary) {
+    $("secondary-image-label").textContent = "Second app app-only .bin (ota_1) — e.g. Bruce 1.17";
+  }
+  $("btn-check-bruce").hidden = layout.id !== "dual";
+
+  renderImageCheck("primary", layout.primary);
+  if (layout.secondary) renderImageCheck("secondary", layout.secondary);
+  renderLauncher(estimate);
+  renderBuildAvailability();
+}
+
+function renderImageCheck(key, slot) {
+  const result = $(`${key}-fit`);
+  const image = checkedImages[key];
+  if (!image) {
+    setResult(result, null, "");
+    return;
+  }
+  if (image.error) {
+    setResult(result, "bad", image.error);
+    return;
+  }
+  if (typeof image.bytes !== "number") {
+    setResult(result, null, image.status || "Checking image…");
+    return;
+  }
+  const remaining = slot.limit - image.bytes;
+  const label = image.label ? `${image.label}: ` : "Actual: ";
+  const fit = remaining >= 0 ? "yes" : "no";
+  const detail = slotFitLabel(image.bytes, slot.limit, slot.name);
+  setResult(result, fit, `${label}${formatMiB(image.bytes)} of ${formatMiB(slot.limit)} · ${detail}`);
+}
+
+function renderLauncher(estimate) {
+  const enabled = $("launcher-mode").checked;
+  $("launcher-panel").hidden = !enabled;
+  if (!enabled) return;
+
+  const launcherBytes = checkedImages.launcher?.bytes ?? launcher.imageBytes;
+  const firmwareB = checkedImages.launcherB?.bytes ?? knownFirmware.bruceAppOnly.bytes;
+  const firmwareALabel = "selected build estimate";
+  const used = launcherBytes + estimate.bytes + firmwareB;
+  const free = launcher.flashBytes - used;
+  const launcherSource = checkedImages.launcher ? "uploaded image" : "verified 3.0.0 size";
+  const firmwareBSource = checkedImages.launcherB ? "uploaded image" : "verified Bruce 1.17 app-only";
+  const available = launcher.flashBytes - launcherBytes;
+
+  setResult($("launcher-fit"), free >= 0 ? "yes" : "no",
+    free >= 0
+      ? `Fits 8 MiB · ${formatMiB(free)} free · boot not verified`
+      : `Does not fit 8 MiB · ${formatMiB(-free)} over`);
+  $("launcher-storage").textContent =
+    `Launcher ${formatMiB(launcherBytes)} (${launcherSource}) · ` +
+    `available after launcher ${formatMiB(available)}. ` +
+    `Firmware A ${formatMiB(estimate.bytes)} (${firmwareALabel}) + ` +
+    `Firmware B ${formatMiB(firmwareB)} (${firmwareBSource}) = ${formatMiB(estimate.bytes + firmwareB)} of ${formatMiB(available)}. ` +
+    `Total including launcher: ${formatMiB(used)} of ${formatMiB(launcher.flashBytes)}. ` +
+    (free >= 0
+      ? "Capacity only; M5 Launcher still has to create a compatible install layout."
+      : "Reduce the app selection or use a smaller Firmware B. The checked-in dual-boot partition layout is separate from M5 Launcher overhead.");
+}
+
+/* ------------------------------------------------------------------ */
+/* File checks                                                         */
+/* ------------------------------------------------------------------ */
+
+async function checkAppFile(key, file, slot) {
+  const token = {};
+  checkedImages[key] = token;
+  checkedImages[key].status = "Checking image…";
+  renderPlan();
+  if (!file) {
+    checkedImages[key] = null;
+    renderPlan();
+    return;
+  }
+  try {
+    if (file.size > 8 * MiB) throw new Error("The file exceeds the board’s 8 MiB flash.");
+    const size = await inspectAppImage(await file.arrayBuffer());
+    if (checkedImages[key] !== token) return;
+    checkedImages[key] = { bytes: size, label: file.name };
+    if (size > slot.limit) {
+      checkedImages[key].error = `${file.name} is ${formatMiB(size - slot.limit)} too large for ${slot.name}.`;
+    }
+  } catch (error) {
+    if (checkedImages[key] !== token) return;
+    checkedImages[key] = { error: `${file.name}: ${error.message}` };
+  }
+  renderPlan();
+}
+
+for (const key of ["primary", "secondary"]) {
+  const input = $(`${key}-image`);
+  input.onchange = async () => {
+    const layout = layouts[$("layout").value];
+    const slot = key === "primary" ? layout.primary : layout.secondary;
+    await checkAppFile(key, input.files[0], slot);
+  };
+}
+
+$("btn-check-bruce").onclick = () => {
+  const layout = layouts.dual;
+  const firm = knownFirmware.bruceAppOnly;
+  checkedImages.secondary = firm.bytes > layout.secondary.limit
+    ? { error: `Bruce 1.17 app-only image is ${formatMiB(firm.bytes - layout.secondary.limit)} too large for ${layout.secondary.name}.` }
+    : { bytes: firm.bytes, label: `Bruce 1.17 app-only (verified ${firm.source})` };
+  $("selection-note").textContent = `Bruce 1.17 app-only size: ${formatMiB(firm.bytes)} · fits ${layout.secondary.name} with ${formatMiB(layout.secondary.limit - firm.bytes)} free. Boot not verified.`;
+  renderPlan();
+};
+
+$("launcher-image").onchange = () => {
+  const file = $("launcher-image").files[0];
+  checkedImages.launcher = file ? { bytes: file.size, label: file.name } : null;
+  renderPlan();
+};
+$("launcher-b-image").onchange = () => {
+  const file = $("launcher-b-image").files[0];
+  checkedImages.launcherB = file ? { bytes: file.size, label: file.name } : null;
+  renderPlan();
+};
+
+/* ------------------------------------------------------------------ */
+/* Build service                                                       */
+/* ------------------------------------------------------------------ */
+
+async function loadBuildConfig() {
+  try {
+    const response = await fetch("./build-config.json", { cache: "no-store" });
+    if (response.ok) buildConfig = await response.json();
+  } catch {
+    buildConfig = null;
+  }
+  buildConfig = {
+    board: "m5stack_cardputer_adv",
+    schemaVersion: 1,
+    buildServiceUrl: "",
+    sourceRevision: "",
+    ...(buildConfig ?? {}),
+  };
+  renderBuildAvailability();
+}
+
+function buildServiceConfigured() {
+  return Boolean(buildConfig?.buildServiceUrl && buildConfig?.sourceRevision);
+}
+
+function actionsCommand() {
+  const appIds = [...selected].sort();
+  return `gh workflow run build.yml -f apps="${appIds.join(",")}" -f label=v2.0-beta3-custom`;
+}
+
+function renderActionsHint() {
+  const pre = $("gh-actions-cmd");
+  if (pre) pre.textContent = actionsCommand();
+}
+
+function renderBuildAvailability() {
+  const configured = buildServiceConfigured();
+  const setup = $("build-setup");
+  const status = $("build-service-status");
+  if (!configured) {
+    setup.hidden = false;
+    setup.innerHTML =
+      "<p>Build service not configured, so this page cannot submit a build. " +
+      "You can still build the selected apps with GitHub Actions in this repo:</p>" +
+      '<pre id="gh-actions-cmd" class="gh-cmd"></pre>' +
+      '<p><button type="button" id="btn-copy-gh">Copy GitHub Actions command</button> ' +
+      `<a href="https://github.com/${REPO}/actions/workflows/build.yml" target="_blank" rel="noreferrer">Open Actions</a></p>` +
+      '<p class="planner-note">Run it from a checkout with the GitHub CLI logged in (<code>gh auth login</code>). ' +
+      "Private repos: the workflow artifact is downloadable only by signed-in collaborators; " +
+      "attach the merged image to a public release for end users to flash.</p>";
+    const copy = $("btn-copy-gh");
+    if (copy) {
+      copy.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(actionsCommand());
+          copy.textContent = "Copied";
+        } catch {
+          copy.textContent = "Copy failed";
+        }
+        setTimeout(() => { copy.textContent = "Copy GitHub Actions command"; }, 1500);
+      };
+    }
+    renderActionsHint();
+    status.textContent = "Build service: not configured (GitHub Actions available).";
+    $("btn-build").disabled = true;
+    return;
+  }
+  setup.hidden = true;
+  let host = buildConfig.buildServiceUrl;
+  try { host = new URL(buildConfig.buildServiceUrl).host; } catch {}
+  status.textContent = `Build service: ${host} · pinned ${buildConfig.sourceRevision.slice(0, 12)}${buildConfig.sourceRevision.length > 12 ? "…" : ""}`;
+  $("btn-build").disabled = false;
+}
+
+function selectedPlan() {
+  return {
+    board: buildConfig.board,
+    layout: $("layout").value,
+    apps: sortIds(selected),
+    sourceRevision: buildConfig.sourceRevision,
+  };
+}
+
+$("btn-build").onclick = async () => {
+  if (!buildServiceConfigured()) return;
+  const plan = selectedPlan();
+  const planHash = await computePlanHash(plan);
+  startBuildRun({ ...plan, planHash });
+};
+
+function buildLogLine(text) {
+  const log = $("build-log");
+  log.textContent += `${new Date().toLocaleTimeString()}  ${text}\n`;
+  log.scrollTop = log.scrollHeight;
+}
+
+function setBuildStatus(status, title, subtitle) {
+  const pill = $("build-status-pill");
+  pill.className = `status-pill ${status}`;
+  pill.textContent = status;
+  $("build-icon").textContent = status === "ready" ? "✅" : status === "failed" ? "❌" : status === "building" ? "🛠️" : "⏳";
+  $("build-title").textContent = title;
+  $("build-subtitle").textContent = subtitle || "";
+  const progress = status === "ready" ? 1 : status === "building" ? 0.62 : status === "failed" ? 1 : 0.12;
+  $("build-bar").style.width = `${progress * 100}%`;
+}
+
+function cleanupBuildUrls() {
+  for (const url of buildBlobUrls) URL.revokeObjectURL(url);
+  buildBlobUrls = [];
+}
+
+async function startBuildRun(request) {
+  cleanupBuildUrls();
+  if (buildPollTimer) clearTimeout(buildPollTimer);
+  buildPollTimer = null;
+  buildRun = { request, startedAt: Date.now(), polls: 0 };
+
+  show("screen-build");
+  $("build-log").textContent = "";
+  $("artifacts").innerHTML = '<div class="empty-artifacts">Waiting for a validated artifact…</div>';
+  $("btn-build-again").hidden = true;
+  $("btn-build-back").disabled = false;
+  $("build-plan-label").textContent = `${request.layout} · ${request.apps.length} optional apps · ${request.sourceRevision.slice(0, 12)}`;
+  setBuildStatus("queued", "Submitting build…", "Sending the allowlisted plan to the build service.");
+  buildLogLine(`POST ${buildConfig.buildServiceUrl}/builds`);
+
+  try {
+    const response = await fetch(`${buildConfig.buildServiceUrl.replace(/\/$/, "")}/builds`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...request, schemaVersion: buildConfig.schemaVersion }),
+    });
+    const body = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(body?.error || `Build service rejected the request (${response.status}).`);
+    if (!body?.id) throw new Error("Build service did not return a build id.");
+    buildRun.id = body.id;
+    buildLogLine(`Build ${body.id} accepted (${body.status || "queued"}).`);
+    setBuildStatus("queued", "Queued for build", `Build ${body.id}`);
+    buildPollTimer = setTimeout(pollBuild, 1200);
+  } catch (error) {
+    failBuild(error.message);
+  }
+}
+
+async function pollBuild() {
+  if (!buildRun?.id) return;
+  if (Date.now() - buildRun.startedAt > 10 * 60 * 1000) {
+    failBuild("Build timed out after 10 minutes.");
+    return;
+  }
+  buildRun.polls += 1;
+  try {
+    const response = await fetch(`${buildConfig.buildServiceUrl.replace(/\/$/, "")}/builds/${encodeURIComponent(buildRun.id)}`, { cache: "no-store" });
+    const body = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(body?.error || `Build status failed (${response.status}).`);
+    if (body.message) buildLogLine(body.message);
+
+    if (body.status === "failed") {
+      failBuild(body.error || body.message || "Build failed.");
+      return;
+    }
+    if (body.status === "ready") {
+      setBuildStatus("ready", "Validating build…", "Checking the returned image against the requested plan.");
+      await validateAndShowArtifacts(body);
+      return;
+    }
+    if (body.status !== "building" && body.status !== "queued") {
+      failBuild(body.message || `Build returned an unexpected status: ${body.status}`);
+      return;
+    }
+    setBuildStatus(body.status === "building" ? "building" : "queued",
+      body.status === "building" ? "Building selected firmware" : "Queued for build",
+      `Build ${buildRun.id} · poll ${buildRun.polls}`);
+    buildPollTimer = setTimeout(pollBuild, 2000);
+  } catch (error) {
+    failBuild(error.message);
+  }
+}
+
+function failBuild(message) {
+  if (buildPollTimer) clearTimeout(buildPollTimer);
+  cleanupBuildUrls();
+  setBuildStatus("failed", "Build failed", message);
+  buildLogLine(`ERROR: ${message}`);
+  $("artifacts").innerHTML = `<div class="empty-artifacts">No download is available. ${escapeHtml(message)}</div>`;
+  $("btn-build-again").hidden = false;
+}
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+}
+
+async function validateAndShowArtifacts(body) {
+  const layout = layouts[buildRun.request.layout];
+  const errors = validateBuildResponse(body, {
+    board: buildRun.request.board,
+    layout: buildRun.request.layout,
+    apps: buildRun.request.apps,
+    sourceRevision: buildRun.request.sourceRevision,
+    planHash: buildRun.request.planHash,
+  });
+  if (errors.length) {
+    failBuild(errors.join(" "));
+    return;
+  }
+
+  const results = [];
+  for (const artifact of body.artifacts) {
+    try {
+      if (!artifact || !["app", "merged"].includes(artifact.kind)) throw new Error("Build returned an unknown artifact type.");
+      if (!artifact.url) throw new Error("Build artifact has no download URL.");
+      if (!Number.isFinite(artifact.size) || artifact.size <= 0) throw new Error("Build artifact has no valid size.");
+      if (!artifact.sha256) throw new Error("Build artifact has no SHA-256.");
+      if (artifact.kind === "merged" && !layout.artifacts.includes("merged")) {
+        throw new Error("Build returned a merged image for a layout that expects app-only images.");
+      }
+      if (artifact.kind === "app" && !layout.artifacts.includes("app")) {
+        throw new Error("Build returned an app-only image for a layout that expects a merged image.");
+      }
+
+      buildLogLine(`Downloading ${artifact.name || artifact.kind} (${formatMiB(artifact.size)})…`);
+      const response = await fetch(artifact.url, { cache: "no-store" });
+      if (!response.ok) throw new Error(`Artifact download failed (${response.status}).`);
+      const buffer = await response.arrayBuffer();
+      if (buffer.byteLength !== artifact.size) {
+        throw new Error(`Artifact size mismatch: service said ${artifact.size} bytes, received ${buffer.byteLength}.`);
+      }
+      const digest = await sha256Hex(buffer);
+      if (digest !== artifact.sha256.toLowerCase()) {
+        throw new Error("Artifact SHA-256 does not match the service value.");
+      }
+      const validation = await validateArtifact(artifact, buffer, layout);
+      const url = URL.createObjectURL(new Blob([buffer], { type: "application/octet-stream" }));
+      buildBlobUrls.push(url);
+      results.push({ artifact, validation, url, bytes: buffer.byteLength });
+    } catch (error) {
+      failBuild(error.message);
+      return;
+    }
+  }
+
+  if (!results.length) {
+    failBuild("Build ready but no artifact passed validation.");
+    return;
+  }
+
+  setBuildStatus("ready", "Build ready", "The artifact passed size, checksum and header checks.");
+  const root = $("artifacts");
+  root.innerHTML = "";
+  for (const { artifact, validation, url, bytes } of results) {
+    const card = document.createElement("div");
+    card.className = "artifact-card valid";
+    const kind = artifact.kind === "merged" ? "Merged image" : "App-only image";
+    const offset = artifact.kind === "merged"
+      ? "flash at 0x0 (bootloader + partition table + app)"
+      : `flash at ${formatOffset(artifact.offset ?? layouts[buildRun.request.layout][artifact.slot || layouts[buildRun.request.layout].target]?.offset ?? 0)}`;
+    const title = document.createElement("h3");
+    title.textContent = `${kind} · ${artifact.name || "firmware.bin"}`;
+    const meta = document.createElement("div");
+    meta.className = "artifact-meta";
+    meta.textContent = `${formatMiB(bytes)} (${bytes.toLocaleString()} bytes) · ${offset} · SHA-256 ${artifact.sha256.slice(0, 16)}…`;
+    const check = document.createElement("div");
+    check.className = "artifact-check";
+    check.textContent = validation.message;
+    const download = document.createElement("button");
+    download.className = "download";
+    download.textContent = `Download ${artifact.kind === "merged" ? "merged" : "app-only"} .bin`;
+    download.onclick = () => {
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = artifact.name || `cardputer-adv-${artifact.kind}.bin`;
+      anchor.click();
+    };
+    card.append(title, meta, check, download);
+    root.append(card);
+  }
+  $("btn-build-again").hidden = false;
+  buildLogLine(`Ready: ${results.length} validated artifact${results.length === 1 ? "" : "s"}.`);
+}
+
+async function sha256Hex(buffer) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", buffer));
+  return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/* ------------------------------------------------------------------ */
+/* Planner wiring                                                      */
+/* ------------------------------------------------------------------ */
+
+for (const app of optionalApps) {
+  if (!selected.has(app.id)) selected.add(app.id);
+}
+normalizeSelection();
+renderAppGroups();
+renderComponents();
+renderPlan();
+loadBuildConfig();
+
+$("layout").onchange = () => {
+  $("selection-note").textContent = "";
+  renderPlan();
+};
+$("launcher-mode").onchange = () => renderPlan();
+$("btn-select-all").onclick = () => {
+  for (const app of optionalApps) selected.add(app.id);
+  normalizeSelection();
+  $("selection-note").textContent = "Selected every optional app in the profile.";
+  renderAppGroups();
+  renderPlan();
+};
+$("btn-clear-apps").onclick = () => {
+  selected.clear();
+  $("selection-note").textContent = "Cleared all optional apps; required components remain.";
+  renderAppGroups();
+  renderPlan();
+};
+
+function openPlanner(back) {
+  plannerBack = back;
+  renderPlan();
+  show("screen-planner");
+  $("layout").focus();
+}
+$("btn-plan").onclick = () => openPlanner("screen-connect");
+$("btn-plan-connected").onclick = () => openPlanner("screen-choose");
+$("btn-plan-back").onclick = () => {
+  show(plannerBack);
+  $(plannerBack === "screen-connect" ? "btn-plan" : "btn-plan-connected").focus();
+};
+$("btn-build-back").onclick = () => {
+  if (buildPollTimer) clearTimeout(buildPollTimer);
+  show("screen-planner");
+};
+$("btn-build-again").onclick = () => openPlanner("screen-planner");
+
+$("btn-export-plan").onclick = () => {
+  const layout = layouts[$("layout").value];
+  const estimate = estimateBuild(selected);
+  const plan = {
+    board: "m5stack_cardputer_adv",
+    layout: layout.id,
+    optionalApps: sortIds(selected),
+    estimatedAppBytes: estimate.bytes,
+    estimatedFreeBytes: layout[layout.target].limit - estimate.bytes,
+    unknownAppSizes: optionalApps.filter((app) => selected.has(app.id) && app.bytes == null).map((app) => app.id),
+    slots: layout,
+    launcher: $("launcher-mode").checked ? {
+      imageBytes: checkedImages.launcher?.bytes ?? launcher.imageBytes,
+      firmwareBBytes: checkedImages.launcherB?.bytes ?? knownFirmware.bruceAppOnly.bytes,
+    } : null,
+    sourceRevision: buildConfig?.sourceRevision || null,
+    buildServiceConfigured: buildServiceConfigured(),
+  };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(plan, null, 2) + "\n"], {
+    type: "application/json",
+  }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "cardputer-adv-build-plan.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+/* ------------------------------------------------------------------ */
+/* Flash flow (Beta / Stable) — unchanged                              */
+/* ------------------------------------------------------------------ */
 
 let transport = null, esploader = null, device = null;
 

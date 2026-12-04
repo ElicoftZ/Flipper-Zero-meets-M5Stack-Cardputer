@@ -6,6 +6,15 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      apps:
+        description: 'Optional app IDs to include, comma-separated (empty = full profile, e.g. subghz,nfc,wardriving)'
+        required: false
+        default: ''
+      label:
+        description: 'Artifact label suffix (e.g. my-build)'
+        required: false
+        default: ''
 
 jobs:
   build:
@@ -16,23 +25,17 @@ jobs:
       fail-fast: false
       matrix:
         board:
-          - name: generic_esp32s3
-            script_key: esp32s3
-            build_dir: build_s3
-            artifact_name: flipper-esp32s3-generic
+          - name: m5stack_cardputer_adv
+            script_key: cardputer_adv
+            build_dir: build_cardputer_adv
+            artifact_name: flipper-cardputer-adv
             chip: esp32s3
-            flash_size: 16MB
-          - name: lilygo_t_embed_cc1101
-            script_key: t_embed
-            build_dir: build_t_embed
-            artifact_name: flipper-lilygo-t-embed-cc1101
+            flash_size: 8MB
+          - name: m5stack_cardputer
+            script_key: cardputer
+            build_dir: build_cardputer
+            artifact_name: flipper-cardputer
             chip: esp32s3
-            flash_size: 16MB
-          - name: waveshare_c6_1.9
-            script_key: waveshare_c6
-            build_dir: build_waveshare_c6
-            artifact_name: flipper-waveshare-c6-1.9
-            chip: esp32c6
             flash_size: 8MB
 
     steps:
@@ -88,6 +91,8 @@ jobs:
           idf.py --version
 
       - name: Build
+        env:
+          FLIPPER_APPS: ${{ github.event.inputs.apps }}
         run: |
           source ~/esp/esp-idf/export.sh
           chmod +x ./build.sh
@@ -129,14 +134,34 @@ jobs:
             -e "s/__FLASH_SIZE__/${FLASH_SIZE}/g" \
             tools/flash_windows.bat > "$STAGE/flash_windows.bat"
 
+          # Full merged image (bootloader + partition table + app) for browser flashing
+          if python -m esptool --chip "$CHIP" merge_bin \
+            -o "$STAGE/${BOARD}-merged.bin" \
+            --flash_mode dio --flash_freq 80m --flash_size "$FLASH_SIZE" \
+            0x0 "$STAGE/bootloader/bootloader.bin" \
+            0x8000 "$STAGE/partition_table/partition-table.bin" \
+            0x10000 "$STAGE/furi_esp32.bin" 2>&1; then
+            echo "merged image written: ${BOARD}-merged.bin"
+          else
+            echo "::warning::merge_bin failed; artifact will not contain a merged image"
+          fi
+
           echo ""
           echo "=== Staged artifact contents ==="
           ls -lh "$STAGE" "$STAGE/bootloader" "$STAGE/partition_table"
 
+      - name: Name artifact
+        id: artifact-name
+        run: |
+          name="${{ matrix.board.artifact_name }}"
+          suffix="${{ github.event.inputs.label }}"
+          if [ -n "$suffix" ]; then name="$name-$suffix"; fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.board.artifact_name }}
+          name: ${{ steps.artifact-name.outputs.name }}
           # Upload from the flat staging dir so the zip has no extra path prefix.
           # Users unzip and immediately run flash_linux.sh or flash_windows.bat.
           path: artifact_staging/

@@ -522,13 +522,15 @@ volatile bool storage_bypass_redirection = false;
 volatile bool storage_root_mode_loaded = false;
 
 static bool storage_check_dir_has_data(Storage* app, const char* path) {
-    const char* subfolders[] = {"subghz", "nfc", "infrared", "apps", "badusb"};
-    for(size_t i = 0; i < 5; i++) {
+    const char* subfolders[] = {
+        "subghz", "nfc", "infrared", "apps", "badusb", "apps_data", "apps_assets",
+        "asset_packs", "dolphin"};
+    for(size_t i = 0; i < COUNT_OF(subfolders); i++) {
         FuriString* subpath = furi_string_alloc_printf("%s/%s", path, subfolders[i]);
         FileInfo info;
         FS_Error err = storage_process_common_stat(app, subpath, &info);
         furi_string_free(subpath);
-        if(err == FSE_OK) {
+        if(err == FSE_OK && file_info_is_dir(&info)) {
             return true;
         }
     }
@@ -583,20 +585,27 @@ static void storage_load_root_mode(Storage* app) {
     }
 }
 
+static void storage_redirect_external_path(FuriString* path) {
+    if(storage_bypass_redirection || storage_root_mode != 2) return;
+    if(!furi_string_equal_str(path, STORAGE_EXT_PATH_PREFIX) &&
+       !furi_string_start_with_str(path, STORAGE_EXT_PATH_PREFIX "/")) return;
+    if(furi_string_equal_str(path, EXT_PATH("sdcard")) ||
+       furi_string_start_with_str(path, EXT_PATH("sdcard/"))) return;
+
+    furi_string_replace_at(path, 0, strlen(STORAGE_EXT_PATH_PREFIX), EXT_PATH("sdcard"));
+}
+
 void storage_process_alias(
     Storage* app,
     FuriString* path,
     FuriThreadId thread_id,
     bool create_folders) {
     storage_load_root_mode(app);
-    if(!storage_bypass_redirection && storage_root_mode == 2 && furi_string_start_with(path, STORAGE_EXT_PATH_PREFIX)) {
-        if(!furi_string_start_with_str(path, "/ext/sdcard")) {
-            furi_string_replace_at(path, 0, strlen(STORAGE_EXT_PATH_PREFIX), "/ext/sdcard");
-        }
-    }
+    storage_redirect_external_path(path);
 
     if(furi_string_start_with(path, STORAGE_APP_DATA_PATH_PREFIX)) {
         FuriString* apps_data_path_with_appsid = furi_string_alloc_set(APPS_DATA_PATH "/");
+        storage_redirect_external_path(apps_data_path_with_appsid);
         furi_string_cat(apps_data_path_with_appsid, furi_thread_get_appid(thread_id));
 
         // "/data" -> "/ext/apps_data/appsid"
@@ -610,6 +619,7 @@ void storage_process_alias(
         if(create_folders &&
            storage_process_common_stat(app, apps_data_path_with_appsid, NULL) != FSE_OK) {
             furi_string_set(apps_data_path_with_appsid, APPS_DATA_PATH);
+            storage_redirect_external_path(apps_data_path_with_appsid);
             storage_process_common_mkdir(app, apps_data_path_with_appsid);
             furi_string_cat(apps_data_path_with_appsid, "/");
             furi_string_cat(apps_data_path_with_appsid, furi_thread_get_appid(thread_id));
@@ -619,6 +629,7 @@ void storage_process_alias(
         furi_string_free(apps_data_path_with_appsid);
     } else if(furi_string_start_with(path, STORAGE_APP_ASSETS_PATH_PREFIX)) {
         FuriString* apps_assets_path_with_appsid = furi_string_alloc_set(APPS_ASSETS_PATH "/");
+        storage_redirect_external_path(apps_assets_path_with_appsid);
         furi_string_cat(apps_assets_path_with_appsid, furi_thread_get_appid(thread_id));
 
         // "/assets" -> "/ext/apps_assets/appsid"

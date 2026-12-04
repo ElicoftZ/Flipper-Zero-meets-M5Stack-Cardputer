@@ -7,14 +7,17 @@ App(
     name="Recorder",
     apptype=FlipperAppType.MENUEXTERNAL,
     entry_point="recorder_app",
-    icon="A_Plugins_14",
+    # Not A_Plugins_14: that glyph belongs to the Applications tile.
+    icon="A_Recorder_14",
     stack_size=4 * 1024,
     requires=[
         "gui",
         "storage",
     ],
     order=55,
-    fap_icon="icon.png",
+    # No fap_icon: this app is built into the firmware, and a 10x10 FAP icon
+    # renders smaller and unanimated next to the 14x14 menu icons. The fam
+    # `icon=` above is what the main menu draws.
     fap_category="Tools",
     fap_description="Microphone voice/audio recorder (WAV to SD)",
     fap_author="port",

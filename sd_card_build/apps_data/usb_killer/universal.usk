@@ -1,0 +1,8 @@
+# USB Killer script - every descriptor, no target assumptions
+name Universal
+mode fuzz
+duration 600
+burst 256
+delay 5
+cycles 0
+descstart 0

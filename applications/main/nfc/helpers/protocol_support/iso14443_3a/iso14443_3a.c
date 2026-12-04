@@ -37,6 +37,11 @@ static NfcCommand
             instance->nfc_device, NfcProtocolIso14443_3a, nfc_poller_get_data(instance->poller));
         view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventPollerSuccess);
         return NfcCommandStop;
+    } else if(iso14443_3a_event->type == Iso14443_3aPollerEventTypeError) {
+        /* Activation failed while the card should be there: report it instead
+         * of looping the worker forever under the read popup. */
+        view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventCardLost);
+        return NfcCommandStop;
     }
 
     return NfcCommandContinue;

@@ -92,6 +92,12 @@ static NfcCommand nfc_scene_read_poller_callback_mf_classic(NfcGenericEvent even
                                           NfcCustomEventPollerIncomplete;
         view_dispatcher_send_custom_event(instance->view_dispatcher, custom_event);
         command = NfcCommandStop;
+    } else if(mfc_event->type == MfClassicPollerEventTypeCardLost) {
+        /* Card stopped answering mid-read (removed, shifted, or HALTed by a
+         * failed auth). The read scene previously ignored this event, so the
+         * worker re-activated forever and the popup never left. Report it. */
+        view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventCardLost);
+        command = NfcCommandStop;
     }
 
     return command;

@@ -36,6 +36,7 @@
 #include <esp_err.h>
 #include <esp_log.h>
 #include <furi.h>
+#include <furi_hal_power.h>
 
 #define TAG "InputCardputerAdv"
 
@@ -47,21 +48,6 @@
 /* ---- Timing ---- */
 #define INPUT_LONG_PRESS_MS     500U
 #define INPUT_REPEAT_MS         200U
-#define KEY_DEBOUNCE_MS         50U
-
-static uint32_t last_key_time[88] = {0};  /* Track last press time for each key */
-
-static bool should_process_key(uint8_t key_id) {
-    uint32_t now = furi_get_tick();
-    uint32_t* last_time = &last_key_time[key_id % 88];
-    
-    if(now - *last_time < furi_ms_to_ticks(KEY_DEBOUNCE_MS)) {
-        return false;  /* Debounce */
-    }
-    
-    *last_time = now;
-    return true;
-}
 
 /* =========================================================================
  * TCA8418 register addresses
@@ -79,7 +65,8 @@ static bool should_process_key(uint8_t key_id) {
 
 /* CFG register bits */
 #define TCA8418_CFG_KE_IEN          (1 << 0)   /* Key event interrupt enable */
-#define TCA8418_CFG_INT_CFG         (1 << 1)   /* INT pin: 0=level, 1=pulse */
+/* INT_CFG is deliberately left clear — see the CFG write below (level, not
+ * pulse, so light-sleep GPIO wake can see it). */
 #define TCA8418_CFG_OVR_FLOW_M      (1 << 2)   /* Overflow interrupt mask */
 #define TCA8418_CFG_AI              (1 << 7)   /* Auto-increment (not needed here) */
 
@@ -352,25 +339,33 @@ static esp_err_t tca8418_hw_init(void) {
     ret = tca_write(TCA8418_REG_KP_GPIO3, 0x03); /* C8-C9 = keypad cols */
     if (ret != ESP_OK) return ret;
 
-    /* Enable debounce on all configured pins */
-    ret = tca_write(TCA8418_REG_DEBOUNCE1, 0xFF);
+    /* Clear the debounce-disable bits and process both edges from the FIFO. */
+    ret = tca_write(TCA8418_REG_DEBOUNCE1, 0x00);
     if (ret != ESP_OK) return ret;
-    ret = tca_write(TCA8418_REG_DEBOUNCE2, 0xFF);
+    ret = tca_write(TCA8418_REG_DEBOUNCE2, 0x00);
     if (ret != ESP_OK) return ret;
-    ret = tca_write(TCA8418_REG_DEBOUNCE3, 0x03);
+    ret = tca_write(TCA8418_REG_DEBOUNCE3, 0x00);
     if (ret != ESP_OK) return ret;
 
     /*
      * CFG register:
      *   KE_IEN   (bit 0) = 1 — enable key event interrupt
-     *   INT_CFG  (bit 1) = 1 — INT pin pulses on event (cleaner for polling)
+     *   INT_CFG  (bit 1) = 0 — INT pin is LEVEL (asserted low while events are
+     *                         pending in the FIFO), NOT a short pulse.
      *   OVR_FLOW_M (bit 2) = 1 — mask overflow interrupt (don't fire on FIFO full)
+     *
+     * INT_CFG must stay 0 for light sleep to work: the ESP32-S3 GPIO wakeup is
+     * level-sensitive, so a pulse-mode INT (a few tens of microseconds) is
+     * routinely missed while the MCU is suspended and the device then does not
+     * respond to a keypress until the BOOT button is used. In level mode the
+     * line stays low until the poll loop drains the FIFO, so the wake always
+     * registers. The keyboard is polled, not interrupt-driven — nothing in this
+     * port consumes the INT edge, so level mode costs nothing.
      *
      * This write also wakes the TCA8418 from sleep mode (default CFG=0x00).
      */
     ret = tca_write(TCA8418_REG_CFG,
                     TCA8418_CFG_KE_IEN |
-                    TCA8418_CFG_INT_CFG |
                     TCA8418_CFG_OVR_FLOW_M);
     if (ret != ESP_OK) return ret;
 
@@ -482,6 +477,8 @@ static void kb_i2c_scan(void) {
 }
 
 void target_input_init(void) {
+    gpio_set_direction(BOARD_PIN_BUTTON_BOOT, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(BOARD_PIN_BUTTON_BOOT, GPIO_PULLUP_ONLY);
     /* --- I²C master bus for the TCA8418 (legacy driver, self-contained) --- */
     if(kb_i2c_install() != ESP_OK) {
         ESP_LOGE(TAG, "Keyboard I2C bus init failed");
@@ -511,16 +508,46 @@ void target_input_init(void) {
              TCA_KEY_DARROW, TCA_KEY_LARROW, TCA_KEY_RARROW);
 }
 
-/*
- * target_input_poll — drain TCA8418 FIFO and publish input events.
- *
- * @param pubsub          Nav event pubsub (InputEvent, existing Flipper channel)
- * @param sequence_counter  Incrementing sequence number (caller owns)
- */
-void target_input_poll(
-    FuriPubSub* pubsub,
-    uint32_t*   sequence_counter)
-{
+static void target_input_poll_g0(FuriPubSub* pubsub, uint32_t* sequence_counter) {
+    static bool g0_sample;
+    static bool g0_pressed = true; /* Release a button held through boot before arming it. */
+    static bool g0_action_sent = true;
+    static uint32_t g0_changed_at;
+    static uint32_t g0_pressed_at;
+    const bool g0_now = gpio_get_level(BOARD_PIN_BUTTON_BOOT) == 0;
+    const uint32_t tick = furi_get_tick();
+    InputType action = InputTypeMAX;
+    if(furi_hal_power_take_g0_wake() && g0_now) {
+        g0_sample = g0_pressed = g0_action_sent = true;
+    } else if(g0_now != g0_sample) {
+        g0_sample = g0_now;
+        g0_changed_at = tick;
+    } else if(g0_now != g0_pressed && tick - g0_changed_at >= furi_ms_to_ticks(20)) {
+        g0_pressed = g0_now;
+        if(g0_pressed) {
+            g0_pressed_at = tick;
+            g0_action_sent = false;
+        } else if(!g0_action_sent) {
+            action = InputTypeLock;
+        }
+    } else if(g0_now && g0_pressed && !g0_action_sent &&
+              tick - g0_pressed_at >= furi_ms_to_ticks(1500)) {
+        action = InputTypeLockHold;
+    }
+    if(action != InputTypeMAX) {
+        g0_action_sent = true;
+        InputEvent event = {
+            .sequence_source = INPUT_SEQUENCE_SOURCE_KEYBOARD,
+            .sequence_counter = ++(*sequence_counter),
+            .key = InputKeyBack,
+            .type = action,
+        };
+        furi_pubsub_publish(pubsub, &event);
+    }
+}
+
+void target_input_poll(FuriPubSub* pubsub, uint32_t* sequence_counter) {
+    target_input_poll_g0(pubsub, sequence_counter);
     FuriPubSub* text_pubsub = pubsub; // publish typed chars on the same channel the GUI listens to
     uint32_t now              = furi_get_tick();
     uint32_t long_press_ticks = furi_ms_to_ticks(INPUT_LONG_PRESS_MS);
@@ -546,9 +573,6 @@ void target_input_poll(
                      key_id, key_id);
             continue;
         }
-
-        /* Debounce check */
-        if(!should_process_key(key_id)) continue;
 
         ESP_LOGD(TAG, "TCA8418 key_id=%u (%s) %s",
                  key_id, tca_key_table[key_id].base ? (char[]){tca_key_table[key_id].base, 0} : "mod",

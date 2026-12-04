@@ -10,6 +10,16 @@
 #define STALE_TIMEOUT_MS 4000
 #define BEEP_DURATION_MS 50
 
+/* Ends the note without blocking. The periodic callback below runs on the shared
+ * FuriTimer thread, which also drives every other app's timers, so it must not
+ * sleep for BEEP_DURATION_MS (50 ms at an 80 ms period is most of that thread). */
+static FuriTimer* geiger_note_timer;
+
+static void geiger_note_stop(void* context) {
+    UNUSED(context);
+    if(furi_hal_speaker_is_mine()) furi_hal_speaker_stop();
+}
+
 static uint32_t period_for_rssi(int8_t rssi) {
     if(rssi > -45) return 80;
     if(rssi > -60) return 160;
@@ -39,8 +49,14 @@ static void tracker_geiger_timer_callback(void* context) {
         period = period_for_rssi(rssi);
         if(furi_hal_speaker_is_mine()) {
             furi_hal_speaker_start(pitch_for_rssi(rssi), 0.5f);
-            furi_delay_ms(BEEP_DURATION_MS);
-            furi_hal_speaker_stop();
+            if(!geiger_note_timer) {
+                geiger_note_timer = furi_timer_alloc(geiger_note_stop, FuriTimerTypeOnce, NULL);
+            }
+            if(geiger_note_timer) {
+                furi_timer_start(geiger_note_timer, BEEP_DURATION_MS);
+            } else {
+                furi_hal_speaker_stop();
+            }
         }
     }
 
@@ -127,6 +143,12 @@ void ble_spam_scene_tracker_geiger_on_exit(void* context) {
         furi_timer_stop(app->tracker_geiger_timer);
         furi_timer_free(app->tracker_geiger_timer);
         app->tracker_geiger_timer = NULL;
+    }
+
+    if(geiger_note_timer) {
+        furi_timer_stop(geiger_note_timer);
+        furi_timer_free(geiger_note_timer);
+        geiger_note_timer = NULL;
     }
 
     if(furi_hal_speaker_is_mine()) {

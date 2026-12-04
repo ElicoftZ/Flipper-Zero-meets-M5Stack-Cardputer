@@ -1,5 +1,7 @@
 #include "wlan_hal.h"
 
+#include <esp_timer.h>
+
 #include <esp_wifi.h>
 #include <esp_private/wifi.h>
 #include <esp_netif.h>
@@ -7,12 +9,14 @@
 #include <esp_log.h>
 #include <esp_heap_caps.h>
 #include <esp_bt.h>
-#include <esp_bt_main.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
 #include <furi.h>
 #include <btshim.h>
+#include <gui/gui.h>
+#include <gui/view_port.h>
+#include <gui/canvas.h>
 #include <dolphin/dolphin.h>
 #include <string.h>
 #include <stdlib.h>
@@ -23,6 +27,39 @@
 #define WLAN_HAL_WORKER_STACK 4096
 #define WLAN_HAL_MIN_FREE_INTERNAL (48 * 1024)
 #define WLAN_HAL_MIN_LARGEST_INTERNAL (24 * 1024)
+
+/* ---- Handover timing, surfaced ON SCREEN ----
+ *
+ * The device has no usable serial console (USB-Serial-JTAG is contested by
+ * TinyUSB after boot), so the BT<->WiFi handover costs are shown as a small
+ * two-line banner via a temporary ViewPort. It is created once, kept for reuse
+ * and auto-removed a few seconds after each handover. All measurement uses
+ * esp_timer_get_time() and only ever runs around a handover -- never per-frame.
+ *
+ * Written by whoever posts the banner (app thread) and by the furi timer tick;
+ * read by the GUI draw callback. Single small strings, benign tearing is
+ * impossible in practice because we always fully rewrite before requesting a
+ * redraw. */
+#define WLAN_TIMING_TICK_MS (200)
+#define WLAN_TIMING_HOLD_TICKS (20) /* ~4 s once the final text is shown */
+#define WLAN_TIMING_MAX_TICKS (100) /* ~20 s hard cap while BT restore runs */
+
+static ViewPort* s_timing_vp = NULL;
+static FuriTimer* s_timing_timer = NULL;
+static char s_timing_line1[32];
+static char s_timing_line2[48];
+static volatile uint8_t s_timing_ticks_left = 0;
+static volatile uint16_t s_timing_ticks_total = 0;
+static volatile bool s_timing_wait_bt = false;
+static volatile uint32_t s_timing_wifi_ms = 0;
+
+/* Per-phase timings of the most recent handover (ms, single writers). */
+static volatile uint32_t s_t_bt_release_ms = 0; /* BT stack + controller teardown */
+static volatile uint32_t s_t_netif_ms = 0; /* esp_netif + event loop + handlers */
+static volatile uint32_t s_t_wifi_init_ms = 0; /* esp_wifi_init */
+static volatile uint32_t s_t_wifi_start_ms = 0; /* esp_wifi_start */
+static volatile uint32_t s_t_wifi_stop_ms = 0; /* disconnect+stop+deinit */
+static volatile uint32_t s_t_netif_stop_ms = 0; /* netif + event loop teardown */
 
 typedef enum {
     WCMD_INIT_START,
@@ -80,7 +117,15 @@ typedef struct {
 
 static bool s_started = false;
 static bool s_bt_was_on = false;
+/* true once the BLE controller's reserved RAM has been handed back to the heap.
+ * That release is one-way (ESP-IDF has no re-reserve API), so this latches
+ * Bluetooth off until the device restarts. Declared up here because the WiFi
+ * worker's init path reads it. */
+static bool s_bt_mem_released = false;
 static bool s_netif_inited = false;
+/* Ownership guards so the WiFi app only tears down what it created itself. */
+static bool s_event_loop_ours = false;
+static bool s_netif_ours = false;
 static esp_netif_t* s_netif_sta = NULL;
 static volatile bool s_wifi_connected = false;
 static volatile bool s_wifi_auto_reconnect = false;
@@ -122,13 +167,18 @@ static void wlan_worker_fn(void* arg) {
         esp_err_t err;
 
         switch(cmd.type) {
-        case WCMD_INIT_START:
+        case WCMD_INIT_START: {
+            const int64_t t_netif0 = esp_timer_get_time();
             if(!s_netif_inited) {
                 esp_netif_init();
-                esp_event_loop_create_default();
+                // Only remember the loop as ours if we are the ones creating it;
+                // mesh_service/esp_now may have brought it up already.
+                if(esp_event_loop_create_default() == ESP_OK) s_event_loop_ours = true;
                 s_netif_sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
                 if(!s_netif_sta) {
                     s_netif_sta = esp_netif_create_default_wifi_sta();
+                    // We created it, so we are the ones allowed to destroy it.
+                    s_netif_ours = s_netif_sta != NULL;
                 }
                 s_netif_inited = true;
             }
@@ -139,7 +189,9 @@ static void wlan_worker_fn(void* arg) {
                     IP_EVENT, IP_EVENT_STA_GOT_IP, &wlan_event_handler, NULL);
                 s_event_handlers_registered = true;
             }
+            s_t_netif_ms = (uint32_t)((esp_timer_get_time() - t_netif0) / 1000);
 
+            const int64_t t_init0 = esp_timer_get_time();
             wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
             cfg.static_rx_buf_num = 2;
             cfg.dynamic_rx_buf_num = 4;
@@ -153,14 +205,27 @@ static void wlan_worker_fn(void* arg) {
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
             err = esp_wifi_init(&cfg);
+            if(err == ESP_ERR_NO_MEM && !s_bt_mem_released) {
+                /* Fallback: the reversible BLE teardown reclaimed the heap, but
+                 * WiFi still does not fit because the controller's *reserved*
+                 * region is in the way. Hand that back too — this costs
+                 * Bluetooth for the rest of the boot, which is why it is only
+                 * done when WiFi would otherwise be impossible. */
+                ESP_LOGW(TAG, "wifi_init NO_MEM — releasing BLE reserved RAM and retrying");
+                wlan_hal_release_bt_memory();
+                err = esp_wifi_init(&cfg);
+            }
             if(err != ESP_OK) {
                 ESP_LOGE(TAG, "wifi_init: %s", esp_err_to_name(err));
                 ok = false;
                 break;
             }
+            s_t_wifi_init_ms = (uint32_t)((esp_timer_get_time() - t_init0) / 1000);
+            const int64_t t_start0 = esp_timer_get_time();
             esp_wifi_set_storage(WIFI_STORAGE_RAM);
             esp_wifi_set_mode(WIFI_MODE_STA);
             err = esp_wifi_start();
+            s_t_wifi_start_ms = (uint32_t)((esp_timer_get_time() - t_start0) / 1000);
             if(err != ESP_OK) {
                 ESP_LOGE(TAG, "wifi_start: %s", esp_err_to_name(err));
                 esp_wifi_deinit();
@@ -172,8 +237,10 @@ static void wlan_worker_fn(void* arg) {
                          cfg.static_rx_buf_num, cfg.dynamic_rx_buf_num, cfg.dynamic_tx_buf_num);
             }
             break;
+        }
 
-        case WCMD_STOP_DEINIT:
+        case WCMD_STOP_DEINIT: {
+            const int64_t t_stop0 = esp_timer_get_time();
             s_wifi_auto_reconnect = false;
             esp_wifi_disconnect();
             s_wifi_connected = false;
@@ -182,7 +249,41 @@ static void wlan_worker_fn(void* arg) {
             esp_wifi_set_promiscuous(false);
             esp_wifi_stop();
             esp_wifi_deinit();
+            s_t_wifi_stop_ms = (uint32_t)((esp_timer_get_time() - t_stop0) / 1000);
+            const int64_t t_netstop0 = esp_timer_get_time();
+            /* Tear down what the first WCMD_INIT_START created. Without this the
+             * default event loop, its task, lwIP and the STA netif (plus its DHCP
+             * client) stayed resident for the rest of the boot. That footprint is
+             * what made BLE Detector / BLE Spam refuse to start after a WiFi
+             * session — both gate at 54 KB free and 24 KB largest block, and
+             * Bluedroid's init needs one big contiguous chunk. Everything below
+             * is ownership-guarded so a WiFi app can never destroy a loop or
+             * netif that mesh_service / esp_now created. */
+            if(s_event_handlers_registered) {
+                esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &wlan_event_handler);
+                esp_event_handler_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, &wlan_event_handler);
+                s_event_handlers_registered = false;
+            }
+            if(s_netif_inited) {
+                if(s_netif_ours && s_netif_sta) {
+                    esp_netif_destroy(s_netif_sta);
+                    s_netif_ours = false;
+                }
+                s_netif_sta = NULL;
+                if(s_event_loop_ours) {
+                    esp_event_loop_delete_default();
+                    s_event_loop_ours = false;
+                }
+                s_netif_inited = false;
+                ESP_LOGI(
+                    TAG,
+                    "WiFi torn down: free=%u largest=%u",
+                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+            }
+            s_t_netif_stop_ms = (uint32_t)((esp_timer_get_time() - t_netstop0) / 1000);
             break;
+        }
 
         case WCMD_CONNECT: {
             s_wifi_auto_reconnect = false;
@@ -343,42 +444,179 @@ static void wlan_send_cmd_sync(WlanCmd* cmd) {
     }
 }
 
-/* Fully release the BLE controller + Bluedroid so WiFi gets all their RAM back.
- * On this no-PSRAM board the BT stack holds ~64 KB and its plain deinit leaves a
- * ~13 KB residual that starves esp_wifi_init ("search fails after using
- * Bluetooth"). We stop the btshim serial stack, then deinit + mem_release the
- * controller. NOTE: after this BT cannot re-init until reboot — that is the
- * intended "shut Bluetooth down fully for WiFi" behaviour; the two radios are
- * mutually exclusive on this board. */
-void wlan_hal_release_bt(void) {
-    Bt* bt = furi_record_open(RECORD_BT);
-    bt_stop_stack(bt); // idempotent: no-op if the serial stack was never up
-    furi_record_close(RECORD_BT);
-    furi_delay_ms(50);
+/* ---- On-screen handover banner ---- */
 
-    // Also covers a BLE app (Spam/Walk) that borrowed the controller directly.
-    esp_bt_controller_status_t st = esp_bt_controller_get_status();
-    if(st == ESP_BT_CONTROLLER_STATUS_ENABLED) {
-        esp_bt_controller_disable();
-        furi_delay_ms(20);
-        st = esp_bt_controller_get_status();
+static void wlan_timing_draw_cb(Canvas* canvas, void* context) {
+    UNUSED(context);
+    if(!s_timing_line1[0]) return;
+    canvas_clear(canvas);
+    canvas_set_font(canvas, FontPrimary);
+    canvas_draw_str(canvas, 4, 12, s_timing_line1);
+    canvas_set_font(canvas, FontSecondary);
+    canvas_draw_str(canvas, 4, 26, s_timing_line2);
+}
+
+static void wlan_timing_hide(void) {
+    furi_timer_stop(s_timing_timer);
+    Gui* gui = furi_record_open(RECORD_GUI);
+    gui_remove_view_port(gui, s_timing_vp);
+    furi_record_close(RECORD_GUI);
+    s_timing_line1[0] = '\0';
+    s_timing_wait_bt = false;
+}
+
+static void wlan_timing_timer_cb(void* context) {
+    UNUSED(context);
+
+    if(s_timing_wait_bt && bt_start_async_pending()) {
+        /* BT restore still running on the service thread; keep the banner up
+         * (hard-capped by s_timing_ticks_total). */
+        if(s_timing_ticks_total) s_timing_ticks_total--;
+        if(s_timing_ticks_total == 0) {
+            snprintf(
+                s_timing_line2,
+                sizeof(s_timing_line2),
+                "wifi %lums  BT still busy",
+                (unsigned long)s_timing_wifi_ms);
+            wlan_timing_hide();
+            return;
+        }
+    } else if(s_timing_wait_bt) {
+        /* Restore just completed: show the outcome. */
+        s_timing_wait_bt = false;
+        s_timing_ticks_left = WLAN_TIMING_HOLD_TICKS;
+        Bt* bt = furi_record_open(RECORD_BT);
+        BtStatus st = bt_get_status(bt);
+        furi_record_close(RECORD_BT);
+        if(st == BtStatusAdvertising || st == BtStatusConnected) {
+            snprintf(
+                s_timing_line2,
+                sizeof(s_timing_line2),
+                "wifi %lums  BT %lums",
+                (unsigned long)s_timing_wifi_ms,
+                (unsigned long)bt_get_last_start_ms());
+        } else {
+            /* Refused by the heap gate / settings -- never a silent failure. */
+            snprintf(
+                s_timing_line2,
+                sizeof(s_timing_line2),
+                "wifi %lums  BT NOT restored",
+                (unsigned long)s_timing_wifi_ms);
+        }
     }
-    if(st == ESP_BT_CONTROLLER_STATUS_INITED) {
-        esp_bt_controller_deinit();
-        furi_delay_ms(20);
+
+    if(s_timing_ticks_left == 0) {
+        wlan_timing_hide();
+        return;
     }
-    // Reclaim the controller's reserved RAM. Safe to call repeatedly.
-    esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
+    s_timing_ticks_left--;
+    view_port_update(s_timing_vp);
+}
+
+/* Show the banner. wait_bt=true keeps it alive until the async BT restore
+ * posted by the caller has completed (then shows the final time). */
+static void wlan_timing_show(bool wait_bt) {
+    if(!s_timing_vp) {
+        s_timing_vp = view_port_alloc();
+        view_port_draw_callback_set(s_timing_vp, wlan_timing_draw_cb, NULL);
+        Gui* gui = furi_record_open(RECORD_GUI);
+        gui_add_view_port(gui, s_timing_vp, GuiLayerWindow);
+        furi_record_close(RECORD_GUI);
+        s_timing_timer =
+            furi_timer_alloc(wlan_timing_timer_cb, FuriTimerTypePeriodic, NULL);
+    }
+    s_timing_wait_bt = wait_bt;
+    s_timing_ticks_left = wait_bt ? WLAN_TIMING_MAX_TICKS : WLAN_TIMING_HOLD_TICKS;
+    s_timing_ticks_total = WLAN_TIMING_MAX_TICKS;
+    view_port_update(s_timing_vp);
+    furi_timer_start(s_timing_timer, WLAN_TIMING_TICK_MS);
+}
+
+/* Teardown of the BLE controller for WiFi is reversible by default: we stop the
+ * stack and deinit the controller, which returns every dynamic allocation to the
+ * heap, but we do NOT throw away the controller's reserved RAM. That reserved
+ * region is the only part ESP-IDF cannot get back — there is no
+ * esp_bt_controller_mem_reserve(), so esp_bt_controller_mem_release() is one-way
+ * and latches BLE off until the next boot. Keeping it means Bluetooth can be
+ * enabled again after leaving WiFi, with no soft reset.
+ *
+ * The reserved RAM is released automatically, as a fallback, only if WiFi cannot
+ * start without it (see WCMD_INIT_START below); in that case Bluetooth is dead
+ * for this boot and wlan_hal_bt_mem_released() reports it. */
+bool wlan_hal_bt_mem_released(void) {
+    return s_bt_mem_released;
+}
+
+/* One-way: hand the BLE controller's reserved RAM back to the heap. Only valid
+ * while the controller is not initialized. After this BLE cannot be re-inited
+ * until the device restarts (ESP-IDF has no re-reserve API). */
+void wlan_hal_release_bt_memory(void) {
+    if(s_bt_mem_released) return;
+    /* Bounded polling instead of the old fixed furi_delay_ms(20) pair. The
+     * result is advisory: what matters is the authoritative status check below,
+     * because esp_bt_controller_mem_release() only succeeds from IDLE. */
+    bt_radio_teardown(1000);
+    if(esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE) {
+        // Do NOT latch: the RAM was not released, so BLE must stay usable.
+        ESP_LOGW(TAG, "BT controller not idle; skipping one-way RAM release");
+        return;
+    }
+    esp_err_t rel_err = esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
+    if(rel_err != ESP_OK) {
+        // Same reasoning: nothing was released, so do not mark BLE dead.
+        ESP_LOGW(TAG, "mem_release failed: %s", esp_err_to_name(rel_err));
+        return;
+    }
+    s_bt_mem_released = true;
     // Latch it: esp_bt_controller_init() now faults, so BLE apps must refuse to
     // start (not crash) until the next reboot.
     bt_mark_mem_released();
+    ESP_LOGW(TAG, "BLE controller RAM released (one-way until reboot)");
+}
+
+void wlan_hal_release_bt(void) {
+    const int64_t t0 = esp_timer_get_time();
+    /* Capture whether the serial stack currently holds the radio so a later
+     * wlan_hal_stop() restores it. wlan_hal_start() already did this, but the
+     * WiFi app tears BT down at ENTRY (before any wlan_hal_start): without
+     * capturing here, opening the WiFi app and backing out without scanning
+     * would leave Bluetooth down with nothing to restore it. */
+    if(!s_bt_was_on && !s_bt_mem_released) {
+        Bt* bt = furi_record_open(RECORD_BT);
+        const BtStatus st = bt_get_status(bt);
+        s_bt_was_on = (st == BtStatusAdvertising || st == BtStatusConnected);
+        furi_record_close(RECORD_BT);
+    }
+    Bt* bt = furi_record_open(RECORD_BT);
+    bt_stop_stack(bt); // idempotent: no-op if the serial stack was never up
+    furi_record_close(RECORD_BT);
+
+    /* Also covers a BLE app (Spam/Walk) that borrowed the controller directly.
+     * bt_radio_teardown() is a no-op from a fully-down state and polls the real
+     * statuses instead of the old blind furi_delay_ms(50/20/20) chain. */
+    bt_radio_teardown(1000);
+    s_t_bt_release_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
 }
 
 bool wlan_hal_start(void) {
     if(s_started) return true;
 
+    const int64_t t_all = esp_timer_get_time();
+
+    /* Remember whether the serial stack was actually holding the radio, so
+     * wlan_hal_stop() can hand it back on exit. This is what the old
+     * s_bt_was_on flag always meant to be. Guarded like the capture in
+     * wlan_hal_release_bt(): the WiFi app already tore BT down at entry, so an
+     * unguarded re-read here would overwrite the correct "was on" answer with
+     * false and Bluetooth would never be restored. */
+    if(!s_bt_was_on && !s_bt_mem_released) {
+        Bt* bt = furi_record_open(RECORD_BT);
+        const BtStatus st = bt_get_status(bt);
+        s_bt_was_on = (st == BtStatusAdvertising || st == BtStatusConnected);
+        furi_record_close(RECORD_BT);
+    }
+
     wlan_hal_release_bt();
-    s_bt_was_on = false; // BT is fully released now; do not try to restore it
 
     size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     size_t largest_internal = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
@@ -401,23 +639,63 @@ bool wlan_hal_start(void) {
     if(result) {
         s_started = true;
         ESP_LOGI(TAG, "WiFi started");
+        /* Surface the handover cost on screen: total BT->WiFi switch time and
+         * the split between BT teardown and WiFi bring-up. */
+        const uint32_t total_ms = (uint32_t)((esp_timer_get_time() - t_all) / 1000);
+        snprintf(
+            s_timing_line1,
+            sizeof(s_timing_line1),
+            "BT->WiFi %lu.%02lus",
+            (unsigned long)(total_ms / 1000),
+            (unsigned long)((total_ms % 1000) / 10));
+        snprintf(
+            s_timing_line2,
+            sizeof(s_timing_line2),
+            "BT %lums  wifi %lums",
+            (unsigned long)s_t_bt_release_ms,
+            (unsigned long)(s_t_netif_ms + s_t_wifi_init_ms + s_t_wifi_start_ms));
+        wlan_timing_show(false);
     }
     return result;
 }
 
 void wlan_hal_stop(void) {
+    const int64_t t_all = esp_timer_get_time();
     if(s_started) {
         WlanCmd cmd = {.type = WCMD_STOP_DEINIT};
         wlan_send_cmd_sync(&cmd);
         s_started = false;
         ESP_LOGI(TAG, "WiFi stopped");
     }
+    const uint32_t wifi_ms = (uint32_t)((esp_timer_get_time() - t_all) / 1000);
+    const bool was_started = (wifi_ms > 0 || s_started);
 
-    if(s_bt_was_on) {
+    /* Restore BT ASYNCHRONOUSLY: the caller (loader/app-exit path) returns
+     * immediately; the BT service thread brings Bluedroid back up and the
+     * on-screen banner shows the result. The FIFO message queue guarantees
+     * that any later synchronous bt_start_stack()/bt_stop_stack() (e.g. a BLE
+     * app that needs the radio right now) is processed strictly after this
+     * request and blocks until the stack is fully up -- no race on a
+     * half-initialised stack. */
+    bool restoring = false;
+    if(s_bt_was_on && !s_bt_mem_released) {
         Bt* bt = furi_record_open(RECORD_BT);
-        bt_start_stack(bt);
+        bt_start_stack_async(bt);
         furi_record_close(RECORD_BT);
-        s_bt_was_on = false;
+        restoring = true;
+    }
+    s_bt_was_on = false;
+
+    s_timing_wifi_ms = wifi_ms;
+    if(was_started || restoring) {
+        snprintf(s_timing_line1, sizeof(s_timing_line1), "WiFi->BT");
+        snprintf(
+            s_timing_line2,
+            sizeof(s_timing_line2),
+            "wifi %lums  BT %s",
+            (unsigned long)wifi_ms,
+            restoring ? "restoring..." : "(off)");
+        wlan_timing_show(restoring);
     }
 }
 

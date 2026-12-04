@@ -27,6 +27,7 @@ extern "C" {
 #include <furi_hal_subghz.h>
 #include <furi_hal_nfc.h>
 #include <furi_hal_infrared.h>
+#include <furi_hal_m5unit.h>
 #include <furi_hal_rfid.h>
 #include <furi_hal_serial.h>
 #include <furi_hal_serial_control.h>

@@ -78,6 +78,7 @@ static bool one_shot_view_input(InputEvent* event, void* context) {
 
 OneShotView* one_shot_view_alloc(void) {
     OneShotView* view = malloc(sizeof(OneShotView));
+    if(!view) return NULL;
     view->view = view_alloc();
     view->update_timer =
         furi_timer_alloc(one_shot_view_update_timer_callback, FuriTimerTypePeriodic, view);

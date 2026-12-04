@@ -22,10 +22,7 @@ extern "C" {
  *  start the bridge thread. A second call while active returns true. */
 bool qflipper_bridge_start(void);
 
-/** Stop the bridge thread and close the RPC session, but LEAVE the composite
- *  installed (like USB-Storage) — this esp_tinyusb build can't cleanly
- *  reinstall after an uninstall, so re-enabling just reattaches. The composite
- *  stays up until the next reboot. */
+/** Stop the bridge thread, close RPC and release the USB driver. */
 void qflipper_bridge_stop(void);
 
 /** True while the bridge thread is running. */

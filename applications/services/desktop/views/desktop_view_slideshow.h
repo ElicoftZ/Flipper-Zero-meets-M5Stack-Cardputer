@@ -17,6 +17,10 @@ DesktopSlideshowView* desktop_view_slideshow_alloc(void);
 void desktop_view_slideshow_free(DesktopSlideshowView* main_view);
 
 View* desktop_view_slideshow_get_view(DesktopSlideshowView* main_view);
+void desktop_view_slideshow_configure(
+    DesktopSlideshowView* instance,
+    const char* override_path,
+    bool allow_poweroff);
 
 void desktop_view_slideshow_set_callback(
     DesktopSlideshowView* main_view,

@@ -44,6 +44,7 @@ void furi_hal_init(void) {
     }
 
     furi_hal_module_pins_load();
+    furi_hal_m5unit_init();
 
     furi_hal_rtc_init();
     furi_hal_version_init();

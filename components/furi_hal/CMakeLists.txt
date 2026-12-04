@@ -34,6 +34,7 @@ set(FURI_HAL_SRCS
     "furi_hal_spi.c"
     "furi_hal_subghz.c"
     "furi_hal_nfc.c"
+    "furi_hal_m5unit.c"
     "furi_hal_random.c"
     "furi_hal_sd.c"
     "furi_hal_touch.c"
@@ -46,12 +47,13 @@ set(FURI_HAL_SRCS
     "furi_hal_serial.c"
     "furi_hal_bus.c"
     "furi_hal_module_pins.c"
+    "furi_hal_diag.c"
 )
 
 set(FURI_HAL_REQUIRES
     furi toolbox input driver esp_lcd fatfs sdmmc datetime
     ble_hid ble_serial ble_profile furi_ble flipper_protobuf
-    esp_adc esp_driver_rmt esp_driver_i2s nvs_flash
+    esp_adc esp_driver_rmt esp_driver_i2s nvs_flash spi_flash
 )
 
 # HID backend: TinyUSB on SoCs with USB-OTG, stub elsewhere.

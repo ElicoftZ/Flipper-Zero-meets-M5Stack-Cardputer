@@ -1,0 +1,13 @@
+App(
+    appid="interface_settings",
+    name="Interface",
+    # Parked: every row here is also in Momentum -> Interface. Changing the
+    # type to EXTERNAL keeps the app compiled and launchable by appid while
+    # dropping it from the Settings menu, so the duplicates are gone from the
+    # UI without deleting the only copy of the code.
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="interface_settings_app",
+    requires=["gui", "power", "desktop"],
+    stack_size=1 * 1024,
+    order=75,
+)

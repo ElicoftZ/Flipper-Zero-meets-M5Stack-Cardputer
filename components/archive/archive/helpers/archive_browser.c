@@ -6,6 +6,7 @@
 #include <core/common_defines.h>
 #include <core/log.h>
 #include <gui/modules/file_browser_worker.h>
+#include <momentum/settings.h>
 #include <flipper_application/flipper_application.h>
 
 static void
@@ -480,7 +481,10 @@ void archive_switch_tab(ArchiveBrowserView* browser, InputKey key) {
     } else {
         tab = (tab + 1) % ArchiveTabTotal;
     }
-    if(tab == ArchiveTabInternal && !furi_hal_rtc_is_flag_set(FuriHalRtcFlagDebug)) {
+    /* "Show Internal Tab" in Momentum settings makes the Internal tab
+     * reachable without the debug flag. */
+    if(tab == ArchiveTabInternal && !momentum_settings.show_internal_tab &&
+       !furi_hal_rtc_is_flag_set(FuriHalRtcFlagDebug)) {
         if(key == InputKeyLeft) {
             tab = ((tab - 1) + ArchiveTabTotal) % ArchiveTabTotal;
         } else {

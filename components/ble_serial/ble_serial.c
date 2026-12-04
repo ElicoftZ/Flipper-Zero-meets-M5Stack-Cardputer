@@ -1,9 +1,22 @@
 /**
  * @file ble_serial.c
- * BLE Serial Service — ESP32 implementation
+ * BLE Serial Service — ESP32 implementation on the NimBLE host
  *
- * Uses ESP-IDF Bluedroid GATTS API to create a custom GATT service
- * with the same UUIDs as the STM32 Flipper Zero serial service.
+ * Registers the Flipper serial GATT service (TX/RX/Flow Control/RPC Status,
+ * same UUIDs as the STM32 Flipper Zero) plus the Device Information and
+ * Battery services required by the Flipper mobile apps, and drives connectable
+ * advertising + pairing. Replaces the previous Bluedroid implementation; the
+ * public API in ble_serial.h is unchanged.
+ *
+ * NimBLE specifics:
+ *  - Services are registered while the GATT database is still mutable, via
+ *    the furi_ble_stack register hook (see ble_stack.h).
+ *  - CCCDs are managed by the stack; subscriptions trigger
+ *    BLE_GAP_EVENT_SUBSCRIBE. Values are re-notified with
+ *    ble_gatts_chr_updated() to all subscribed peers.
+ *  - Bonding is persisted in NVS by the NimBLE store (ble_store_config_init)
+ *    — note this is a DIFFERENT NVS namespace than the old Bluedroid bonds, so
+ *    existing phones must re-pair once after this migration.
  */
 
 #include "ble_serial.h"
@@ -18,96 +31,126 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
-#include <esp_bt.h>
-#include <esp_bt_defs.h>
-#include <esp_bt_main.h>
 #include <esp_err.h>
-#include <esp_gap_ble_api.h>
-#include <esp_gatts_api.h>
-#include <esp_gatt_common_api.h>
 #include <esp_log.h>
 #include <esp_mac.h>
-#include <nvs_flash.h>
 
-#include <furi_ble/gap.h>
+#include <gap.h>
+#include <ble_stack.h>
+#include <furi_hal_diag.h>
+
+#include <host/ble_hs.h>
+#include <host/ble_gap.h>
+#include <host/ble_gatt.h>
+#include <host/ble_hs_id.h>
+#include <host/ble_hs_hci.h>
+#include <host/ble_hs_mbuf.h>
+#include <host/ble_sm.h>
+#include <host/ble_att.h>
+#include <host/ble_store.h>
+#include <services/gap/ble_svc_gap.h>
+#include <services/gatt/ble_svc_gatt.h>
+#include <os/os_mbuf.h>
 
 /* Defined in furi_hal_bt.c — bridges BLE events to the BT service */
 extern void furi_hal_bt_emit_gap_event(GapEvent event);
 
+/* NVS-backed NimBLE bond store (components/bt .../store/config) */
+extern void ble_store_config_init(void);
+
 #define TAG "ble_serial"
 
-#define BLE_SERIAL_APP_ID         0x55
-#define BLE_SERIAL_ADV_TYPE_FLAGS 0x01
-#define BLE_SERIAL_ADV_TYPE_UUID128 0x07
+#define BLE_SERIAL_ADV_TYPE_FLAGS     0x01
+#define BLE_SERIAL_ADV_TYPE_UUID16    0x03
 #define BLE_SERIAL_ADV_TYPE_NAME_FULL 0x09
 #define BLE_SERIAL_ADV_TYPE_NAME_SHORT 0x08
 
-/* ---- UUIDs (little-endian byte order for BLE) ---- */
+/* Max bytes in a legacy advertising packet */
+#define BLE_SERIAL_ADV_MAX_LEN 31
+
+/* ---- UUIDs ----
+ *
+ * NimBLE stores 128-bit UUIDs in little-endian order: ble_uuid_flat() memcpy's
+ * value[16] straight onto the wire ("most significant byte last", the same
+ * convention it uses for put_le16 on 16-bit UUIDs). So each initializer lists
+ * the UUID string's bytes REVERSED, starting from the last byte.
+ *
+ * Getting this backwards advertises a UUID that no client asks for - the Flipper
+ * app then fails to find the API-version characteristic and the serial service,
+ * reports "outdated firmware" (a null version maps to DEPRECATED_FLIPPER) and
+ * never opens an RPC session. These arrays must match the official firmware's
+ * byte order exactly. */
 
 /* Service: 8fe5b3d5-2e7f-4a98-2a48-7acc60fe0000 */
-static const uint8_t serial_svc_uuid[16] = {
-    0x00, 0x00, 0xFE, 0x60, 0xCC, 0x7A, 0x48, 0x2A,
-    0x98, 0x4A, 0x7F, 0x2E, 0xD5, 0xB3, 0xE5, 0x8F
-};
+static const ble_uuid128_t serial_svc_uuid =
+    BLE_UUID128_INIT(0x00, 0x00, 0xfe, 0x60, 0xcc, 0x7a, 0x48, 0x2a,
+                     0x98, 0x4a, 0x7f, 0x2e, 0xd5, 0xb3, 0xe5, 0x8f);
 
-/* TX (Flipper→Client): 19ed82ae-ed21-4c9d-4145-228e61fe0000 */
-static const uint8_t serial_tx_uuid[16] = {
-    0x00, 0x00, 0xFE, 0x61, 0x8E, 0x22, 0x45, 0x41,
-    0x9D, 0x4C, 0x21, 0xED, 0xAE, 0x82, 0xED, 0x19
-};
+/* TX (Flipper->Client): 19ed82ae-ed21-4c9d-4145-228e61fe0000 */
+static const ble_uuid128_t serial_tx_uuid =
+    BLE_UUID128_INIT(0x00, 0x00, 0xfe, 0x61, 0x8e, 0x22, 0x45, 0x41,
+                     0x9d, 0x4c, 0x21, 0xed, 0xae, 0x82, 0xed, 0x19);
 
-/* RX (Client→Flipper): 19ed82ae-ed21-4c9d-4145-228e62fe0000 */
-static const uint8_t serial_rx_uuid[16] = {
-    0x00, 0x00, 0xFE, 0x62, 0x8E, 0x22, 0x45, 0x41,
-    0x9D, 0x4C, 0x21, 0xED, 0xAE, 0x82, 0xED, 0x19
-};
+/* RX (Client->Flipper): 19ed82ae-ed21-4c9d-4145-228e62fe0000 */
+static const ble_uuid128_t serial_rx_uuid =
+    BLE_UUID128_INIT(0x00, 0x00, 0xfe, 0x62, 0x8e, 0x22, 0x45, 0x41,
+                     0x9d, 0x4c, 0x21, 0xed, 0xae, 0x82, 0xed, 0x19);
 
 /* Flow Control: 19ed82ae-ed21-4c9d-4145-228e63fe0000 */
-static const uint8_t serial_flow_uuid[16] = {
-    0x00, 0x00, 0xFE, 0x63, 0x8E, 0x22, 0x45, 0x41,
-    0x9D, 0x4C, 0x21, 0xED, 0xAE, 0x82, 0xED, 0x19
-};
+static const ble_uuid128_t serial_flow_uuid =
+    BLE_UUID128_INIT(0x00, 0x00, 0xfe, 0x63, 0x8e, 0x22, 0x45, 0x41,
+                     0x9d, 0x4c, 0x21, 0xed, 0xae, 0x82, 0xed, 0x19);
 
 /* RPC Status: 19ed82ae-ed21-4c9d-4145-228e64fe0000 */
-static const uint8_t serial_rpc_uuid[16] = {
-    0x00, 0x00, 0xFE, 0x64, 0x8E, 0x22, 0x45, 0x41,
-    0x9D, 0x4C, 0x21, 0xED, 0xAE, 0x82, 0xED, 0x19
-};
+static const ble_uuid128_t serial_rpc_uuid =
+    BLE_UUID128_INIT(0x00, 0x00, 0xfe, 0x64, 0x8e, 0x22, 0x45, 0x41,
+                     0x9d, 0x4c, 0x21, 0xed, 0xae, 0x82, 0xed, 0x19);
 
-/* Standard 16-bit UUID for CCCD */
-static const uint8_t cccd_uuid[2] = {0x02, 0x29};  /* 0x2902 */
+/* Standard 16-bit UUIDs (BLE_UUID16_INIT takes the value, not bytes) */
+static const ble_uuid16_t dis_svc_uuid = BLE_UUID16_INIT(0x180A);
+static const ble_uuid16_t dis_manufacturer_uuid = BLE_UUID16_INIT(0x2A29);
+static const ble_uuid16_t dis_hw_revision_uuid = BLE_UUID16_INIT(0x2A27);
+static const ble_uuid16_t dis_sw_revision_uuid = BLE_UUID16_INIT(0x2A28);
+static const ble_uuid16_t bas_svc_uuid = BLE_UUID16_INIT(0x180F);
+static const ble_uuid16_t bas_battery_level_uuid = BLE_UUID16_INIT(0x2A19);
 
-/* ---- Attribute table indices (Serial Service) ---- */
-enum {
-    IDX_SVC,
+/* Custom Flipper API Version characteristic:
+ * 03f6666d-ae5e-47c8-8e1a-5d873eb5a933 */
+static const ble_uuid128_t dis_api_version_uuid =
+    BLE_UUID128_INIT(0x33, 0xa9, 0xb5, 0x3e, 0x87, 0x5d, 0x1a, 0x8e,
+                     0xc8, 0x47, 0x5e, 0xae, 0x6d, 0x66, 0xf6, 0x03);
 
-    IDX_TX_CHAR,
-    IDX_TX_VAL,
-    IDX_TX_CCCD,
+static const char dis_manufacturer[] = "Flipper Devices Inc.";
+static const char dis_hw_revision[] = "ESP32-S3 1.0";
+/* Matches the value the upstream ESP32 port advertises (its ble_serial.c).
+ * The mobile app reads this as the firmware revision, so reporting a version
+ * the app has never shipped for ("2.0.0") invites "unsupported firmware". */
+static const char dis_sw_revision[] = "1.4.3";
+/* API version format: "major.minor", sent as the raw bytes of this string —
+ * the same two-component form the upstream ESP32 port sends.
+ *
+ * The app compares the components as INTEGERS, so the minor field of "0.25" is
+ * twenty-five, not two tenths: 0.25 is a HIGHER version than 0.3 or 0.9. That
+ * is why "0.3.0" and "0.9.0" both came back as "Outdated Firmware Version"
+ * while official firmware passes — the accepted window is anchored at the
+ * official value 0.25, and anything numerically below it is rejected.
+ *
+ * Any failure to read this characteristic is mapped to 0.0 by the app, which
+ * produces the same dialog, so a stale bond or cached GATT database can mimic
+ * an outdated firmware too. */
+static const char dis_api_version[] =
+    BLE_SERIAL_STR(PROTOBUF_MAJOR_VERSION) "." BLE_SERIAL_STR(PROTOBUF_MINOR_VERSION);
 
-    IDX_RX_CHAR,
-    IDX_RX_VAL,
-
-    IDX_FLOW_CHAR,
-    IDX_FLOW_VAL,
-    IDX_FLOW_CCCD,
-
-    IDX_RPC_CHAR,
-    IDX_RPC_VAL,
-    IDX_RPC_CCCD,
-
-    IDX_NB,
-};
-
-/* ---- Advertising parameters ---- */
-static esp_ble_adv_params_t serial_adv_params = {
-    .adv_int_min = 0x20,
-    .adv_int_max = 0x40,
-    .adv_type = ADV_TYPE_IND,
-    .own_addr_type = BLE_ADDR_TYPE_PUBLIC,
-    .channel_map = ADV_CHNL_ALL,
-    .adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
-};
+/* ---- Characteristic value handles (filled at GATT registration) ---- */
+static uint16_t h_tx;
+static uint16_t h_rx;
+static uint16_t h_flow;
+static uint16_t h_rpc;
+static uint16_t h_dis_manufacturer;
+static uint16_t h_dis_hw;
+static uint16_t h_dis_sw;
+static uint16_t h_dis_api;
+static uint16_t h_battery;
 
 /* ---- Instance ---- */
 
@@ -115,10 +158,7 @@ struct BleSerial {
     SemaphoreHandle_t mutex;
     BleSerialConfig config;
     bool connected;
-    uint16_t conn_id;
-    esp_gatt_if_t gatts_if;
-
-    uint16_t handle_table[IDX_NB];
+    uint16_t conn_handle;
 
     SerialServiceEventCallback event_callback;
     void* event_context;
@@ -132,22 +172,21 @@ struct BleSerial {
 /* ---- Global state ---- */
 static struct {
     SemaphoreHandle_t mutex;
-    /* ready_sem / unreg_sem are created once and never deleted: they are
-     * signaled from the Bluedroid task, so deleting them on a timeout path
-     * leaves a late event giving a dead handle (crash in xSemaphoreGive). */
-    SemaphoreHandle_t ready_sem;  /* signaled when GATT service is started */
-    SemaphoreHandle_t unreg_sem;  /* signaled on ESP_GATTS_UNREG_EVT */
-    bool initialized;
-    bool gap_registered;
-    bool gatts_registered;
-    bool advertising;
-    bool advertising_requested;
-    bool adv_data_pending;
-    bool rand_addr_pending;
-    bool rand_addr_enabled;
-    bool app_registered;
-    bool service_started;
     BleSerial* active;
+    volatile bool advertising;
+    bool advertising_requested;
+    bool services_registered;
+    uint8_t own_addr_type;
+    bool use_random_addr;
+    uint8_t random_addr[6];
+    /* Current characteristic values (reads return these) */
+    uint32_t flow_value_be; /* big-endian, like STM32 REVERSE_BYTES_U32 */
+    uint32_t rpc_value;     /* native LE uint32, like STM32 */
+    uint8_t battery_level;
+    /* Config captured before stack start (needed by the register hook) */
+    BleSerialConfig pending;
+    uint8_t raw_adv[BLE_SERIAL_ADV_MAX_LEN];
+    uint16_t raw_adv_len;
 } serial_state = {0};
 
 /* ---- Helpers ---- */
@@ -159,10 +198,10 @@ static void serial_unlock(BleSerial* s) {
     xSemaphoreGive(s->mutex);
 }
 static void serial_lock_global(void) {
-    xSemaphoreTake(serial_state.mutex, portMAX_DELAY);
+    if(serial_state.mutex) xSemaphoreTake(serial_state.mutex, portMAX_DELAY);
 }
 static void serial_unlock_global(void) {
-    xSemaphoreGive(serial_state.mutex);
+    if(serial_state.mutex) xSemaphoreGive(serial_state.mutex);
 }
 
 static void serial_update_connection(BleSerial* s, bool connected) {
@@ -178,567 +217,207 @@ static void serial_update_connection(BleSerial* s, bool connected) {
     if(cb) cb(connected, ctx);
 }
 
-static esp_ble_auth_req_t serial_auth_req(bool bonding) {
-    /* Use legacy pairing (no Secure Connections) with MITM + bond.
-     * SC forces Numeric Comparison when phone IO is DisplayYesNo,
-     * but the Flipper app expects Passkey Entry (PIN display → user enters on phone).
-     * Legacy pairing with DisplayOnly IO → Passkey Entry. */
-    return bonding ? ESP_LE_AUTH_REQ_BOND_MITM : ESP_LE_AUTH_REQ_MITM;
-}
-
-static esp_ble_io_cap_t serial_io_cap(BleSerialPairingMode mode) {
-    switch(mode) {
-    case BleSerialPairingDisplayOnly:
-        return ESP_IO_CAP_OUT;
-    case BleSerialPairingInputOnly:
-        return ESP_IO_CAP_IN;
-    case BleSerialPairingPinCodeVerifyYesNo:
-    default:
-        return ESP_IO_CAP_IO;
-    }
-}
-
 static void serial_make_random_static_addr(uint8_t mac[6]) {
-    mac[5] |= 0xC0;  /* Set top 2 bits for random static address */
+    /* NimBLE infers static-random from the MSB; set the top two bits. */
+    mac[5] |= 0xC0;
 }
 
-static void serial_try_start_advertising_locked(void) {
-    ESP_LOGI(TAG, "try_start_adv: requested=%d adv_pending=%d rand_pending=%d advertising=%d active=%p connected=%d svc_started=%d",
-        serial_state.advertising_requested,
-        serial_state.adv_data_pending,
-        serial_state.rand_addr_pending,
-        serial_state.advertising,
-        (void*)serial_state.active,
-        serial_state.active ? serial_state.active->connected : -1,
-        serial_state.service_started);
+/* ---- GATT service definitions (all three services, registered at
+ * stack start while the GATT database is still mutable) ---- */
 
-    if(!serial_state.advertising_requested) { ESP_LOGW(TAG, "  blocked: not requested"); return; }
-    if(serial_state.adv_data_pending) { ESP_LOGW(TAG, "  blocked: adv_data_pending"); return; }
-    if(serial_state.rand_addr_pending) { ESP_LOGW(TAG, "  blocked: rand_addr_pending"); return; }
-    if(serial_state.advertising) { ESP_LOGW(TAG, "  blocked: already advertising"); return; }
-    if(!serial_state.active) { ESP_LOGW(TAG, "  blocked: no active instance"); return; }
-    if(serial_state.active->connected) { ESP_LOGW(TAG, "  blocked: connected"); return; }
+static int serial_gatt_access(
+    uint16_t conn_handle,
+    uint16_t attr_handle,
+    struct ble_gatt_access_ctxt* ctxt,
+    void* arg);
 
-    ESP_LOGI(TAG, "  -> calling esp_ble_gap_start_advertising");
-    esp_err_t err = esp_ble_gap_start_advertising(&serial_adv_params);
-    if(err == ESP_OK) {
-        serial_state.advertising = true;
-        ESP_LOGI(TAG, "  -> advertising started OK");
-    } else {
-        ESP_LOGE(TAG, "  -> start_advertising failed: %s", esp_err_to_name(err));
-    }
+static const struct ble_gatt_svc_def serial_gatt_services[] = {
+    /* Serial service */
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &serial_svc_uuid.u,
+        .characteristics = (struct ble_gatt_chr_def[]){ {
+            .uuid = &serial_tx_uuid.u,
+            .access_cb = serial_gatt_access,
+            .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_INDICATE,
+            .val_handle = &h_tx,
+        }, {
+            .uuid = &serial_rx_uuid.u,
+            .access_cb = serial_gatt_access,
+            .flags =
+                BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+            .val_handle = &h_rx,
+        }, {
+            .uuid = &serial_flow_uuid.u,
+            .access_cb = serial_gatt_access,
+            .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
+            .val_handle = &h_flow,
+        }, {
+            .uuid = &serial_rpc_uuid.u,
+            .access_cb = serial_gatt_access,
+            .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_NOTIFY,
+            .val_handle = &h_rpc,
+        }, {
+            0, /* no more characteristics */
+        } },
+    },
+    /* Device Information service (0x180A) — required by the Flipper Android
+     * app's FirstPairBleManager. */
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &dis_svc_uuid.u,
+        .characteristics = (struct ble_gatt_chr_def[]){ {
+            .uuid = &dis_manufacturer_uuid.u,
+            .access_cb = serial_gatt_access,
+            .flags = BLE_GATT_CHR_F_READ,
+            .val_handle = &h_dis_manufacturer,
+        }, {
+            .uuid = &dis_hw_revision_uuid.u,
+            .access_cb = serial_gatt_access,
+            .flags = BLE_GATT_CHR_F_READ,
+            .val_handle = &h_dis_hw,
+        }, {
+            .uuid = &dis_sw_revision_uuid.u,
+            .access_cb = serial_gatt_access,
+            .flags = BLE_GATT_CHR_F_READ,
+            .val_handle = &h_dis_sw,
+        }, {
+            /* Custom Flipper API Version characteristic inside DIS */
+            .uuid = &dis_api_version_uuid.u,
+            .access_cb = serial_gatt_access,
+            .flags = BLE_GATT_CHR_F_READ,
+            .val_handle = &h_dis_api,
+        }, {
+            0,
+        } },
+    },
+    /* Battery service (0x180F) — required by the Flipper Android app to show
+     * DeviceStatus.Connected. */
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &bas_svc_uuid.u,
+        .characteristics = (struct ble_gatt_chr_def[]){ {
+            .uuid = &bas_battery_level_uuid.u,
+            .access_cb = serial_gatt_access,
+            .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
+            .val_handle = &h_battery,
+        }, {
+            0,
+        } },
+    },
+    {
+        0, /* no more services */
+    },
+};
+
+/* ---- GATT access callback (runs on the NimBLE host task) ---- */
+
+static int serial_append_str(struct ble_gatt_access_ctxt* ctxt, const char* s) {
+    int rc = os_mbuf_append(ctxt->om, s, strlen(s));
+    return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
-/* ---- GATT attribute table ---- */
+static int serial_gatt_access(
+    uint16_t conn_handle,
+    uint16_t attr_handle,
+    struct ble_gatt_access_ctxt* ctxt,
+    void* arg) {
+    (void)conn_handle;
+    (void)arg;
 
-static const uint16_t primary_service_uuid = ESP_GATT_UUID_PRI_SERVICE;
-static const uint16_t char_declaration_uuid = ESP_GATT_UUID_CHAR_DECLARE;
-static const uint8_t char_prop_read_indicate = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_INDICATE;
-static const uint8_t char_prop_read_write_wwr = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_WRITE_NR;
-static const uint8_t char_prop_read_notify = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
-static const uint8_t char_prop_read_write_notify = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_WRITE | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
-static uint16_t cccd_value = 0x0000;
-
-static const esp_gatts_attr_db_t serial_gatt_db[IDX_NB] = {
-    /* Service Declaration */
-    [IDX_SVC] = {
-        {ESP_GATT_AUTO_RSP},
-        {
-            ESP_UUID_LEN_16, (uint8_t*)&primary_service_uuid,
-            ESP_GATT_PERM_READ,
-            sizeof(serial_svc_uuid), sizeof(serial_svc_uuid), (uint8_t*)serial_svc_uuid
+    switch(ctxt->op) {
+    case BLE_GATT_ACCESS_OP_READ_CHR:
+        if(attr_handle == h_tx || attr_handle == h_rx) {
+            /* Matches the Bluedroid behavior: reads return an empty value. */
+            return 0;
+        } else if(attr_handle == h_flow) {
+            uint32_t v = serial_state.flow_value_be;
+            int rc = os_mbuf_append(ctxt->om, &v, sizeof(v));
+            return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+        } else if(attr_handle == h_rpc) {
+            uint32_t v = serial_state.rpc_value;
+            int rc = os_mbuf_append(ctxt->om, &v, sizeof(v));
+            return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+        } else if(attr_handle == h_dis_manufacturer) {
+            return serial_append_str(ctxt, dis_manufacturer);
+        } else if(attr_handle == h_dis_hw) {
+            return serial_append_str(ctxt, dis_hw_revision);
+        } else if(attr_handle == h_dis_sw) {
+            return serial_append_str(ctxt, dis_sw_revision);
+        } else if(attr_handle == h_dis_api) {
+            /* TEMP diagnostic: proves whether the phone actually reads this
+             * characteristic and what it receives (a stale bond can leave the
+             * app serving a cached value, which it maps to 0.0). */
+            fw_diag_log("GATT api=%.8s", dis_api_version);
+            return serial_append_str(ctxt, dis_api_version);
+        } else if(attr_handle == h_battery) {
+            uint8_t v = serial_state.battery_level;
+            int rc = os_mbuf_append(ctxt->om, &v, sizeof(v));
+            return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         }
-    },
+        return BLE_ATT_ERR_UNLIKELY;
 
-    /* TX Characteristic Declaration */
-    [IDX_TX_CHAR] = {
-        {ESP_GATT_AUTO_RSP},
-        {
-            ESP_UUID_LEN_16, (uint8_t*)&char_declaration_uuid,
-            ESP_GATT_PERM_READ,
-            1, 1, (uint8_t*)&char_prop_read_indicate
-        }
-    },
-    /* TX Characteristic Value — encrypted read triggers client-initiated pairing */
-    [IDX_TX_VAL] = {
-        {ESP_GATT_RSP_BY_APP},
-        {
-            ESP_UUID_LEN_128, (uint8_t*)serial_tx_uuid,
-            ESP_GATT_PERM_READ,
-            BLE_SVC_SERIAL_DATA_LEN_MAX, 0, NULL
-        }
-    },
-    /* TX CCCD */
-    [IDX_TX_CCCD] = {
-        {ESP_GATT_AUTO_RSP},
-        {
-            ESP_UUID_LEN_16, (uint8_t*)cccd_uuid,
-            ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
-            sizeof(uint16_t), sizeof(uint16_t), (uint8_t*)&cccd_value
-        }
-    },
-
-    /* RX Characteristic Declaration */
-    [IDX_RX_CHAR] = {
-        {ESP_GATT_AUTO_RSP},
-        {
-            ESP_UUID_LEN_16, (uint8_t*)&char_declaration_uuid,
-            ESP_GATT_PERM_READ,
-            1, 1, (uint8_t*)&char_prop_read_write_wwr
-        }
-    },
-    /* RX Characteristic Value */
-    [IDX_RX_VAL] = {
-        {ESP_GATT_RSP_BY_APP},
-        {
-            ESP_UUID_LEN_128, (uint8_t*)serial_rx_uuid,
-            ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
-            BLE_SVC_SERIAL_DATA_LEN_MAX, 0, NULL
-        }
-    },
-
-    /* Flow Control Characteristic Declaration */
-    [IDX_FLOW_CHAR] = {
-        {ESP_GATT_AUTO_RSP},
-        {
-            ESP_UUID_LEN_16, (uint8_t*)&char_declaration_uuid,
-            ESP_GATT_PERM_READ,
-            1, 1, (uint8_t*)&char_prop_read_notify
-        }
-    },
-    /* Flow Control Characteristic Value */
-    [IDX_FLOW_VAL] = {
-        {ESP_GATT_AUTO_RSP},
-        {
-            ESP_UUID_LEN_128, (uint8_t*)serial_flow_uuid,
-            ESP_GATT_PERM_READ,
-            sizeof(uint32_t), sizeof(uint32_t), (uint8_t*)&(uint32_t){0}
-        }
-    },
-    /* Flow Control CCCD */
-    [IDX_FLOW_CCCD] = {
-        {ESP_GATT_AUTO_RSP},
-        {
-            ESP_UUID_LEN_16, (uint8_t*)cccd_uuid,
-            ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
-            sizeof(uint16_t), sizeof(uint16_t), (uint8_t*)&cccd_value
-        }
-    },
-
-    /* RPC Status Characteristic Declaration */
-    [IDX_RPC_CHAR] = {
-        {ESP_GATT_AUTO_RSP},
-        {
-            ESP_UUID_LEN_16, (uint8_t*)&char_declaration_uuid,
-            ESP_GATT_PERM_READ,
-            1, 1, (uint8_t*)&char_prop_read_write_notify
-        }
-    },
-    /* RPC Status Characteristic Value */
-    [IDX_RPC_VAL] = {
-        {ESP_GATT_AUTO_RSP},
-        {
-            ESP_UUID_LEN_128, (uint8_t*)serial_rpc_uuid,
-            ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
-            sizeof(uint32_t), sizeof(uint32_t), (uint8_t*)&(uint32_t){0}
-        }
-    },
-    /* RPC Status CCCD */
-    [IDX_RPC_CCCD] = {
-        {ESP_GATT_AUTO_RSP},
-        {
-            ESP_UUID_LEN_16, (uint8_t*)cccd_uuid,
-            ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
-            sizeof(uint16_t), sizeof(uint16_t), (uint8_t*)&cccd_value
-        }
-    },
-};
-
-/* ---- Device Information Service (0x180A) ----
- * Required by the Flipper Android App's FirstPairBleManager. */
-static const uint16_t dis_svc_uuid = 0x180A;
-static const uint16_t dis_manufacturer_uuid = 0x2A29;
-static const uint16_t dis_hw_revision_uuid = 0x2A27;
-static const uint16_t dis_sw_revision_uuid = 0x2A28;
-
-/* Custom Flipper API Version characteristic: 03f6666d-ae5e-47c8-8e1a-5d873eb5a933 */
-static const uint8_t dis_api_version_uuid[16] = {
-    0x33, 0xa9, 0xb5, 0x3e, 0x87, 0x5d, 0x1a, 0x8e,
-    0xc8, 0x47, 0x5e, 0xae, 0x6d, 0x66, 0xf6, 0x03
-};
-
-static const char dis_manufacturer[] = "Flipper Devices Inc.";
-static const char dis_hw_revision[] = "ESP32-C6 1.0";
-static const char dis_sw_revision[] = "1.4.3";
-/* API version format: "major.minor" — pulled from the protobuf header so it
- * stays in sync with rpc_system. Anything < 0.6 makes the Flipper iOS app
- * report "Outdated Firmware Version"; anything >= 1.0 makes it report
- * "Outdated Mobile App Version". Current value: 0.25. */
-static const char dis_api_version[] =
-    BLE_SERIAL_STR(PROTOBUF_MAJOR_VERSION) "." BLE_SERIAL_STR(PROTOBUF_MINOR_VERSION);
-
-enum {
-    DIS_IDX_SVC,
-    DIS_IDX_MANUFACTURER_CHAR, DIS_IDX_MANUFACTURER_VAL,
-    DIS_IDX_HW_CHAR, DIS_IDX_HW_VAL,
-    DIS_IDX_SW_CHAR, DIS_IDX_SW_VAL,
-    DIS_IDX_API_CHAR, DIS_IDX_API_VAL,
-    DIS_IDX_NB,
-};
-
-static const uint8_t dis_char_prop_read = ESP_GATT_CHAR_PROP_BIT_READ;
-
-static const esp_gatts_attr_db_t dis_gatt_db[DIS_IDX_NB] = {
-    [DIS_IDX_SVC] = {{ESP_GATT_AUTO_RSP},
-        {ESP_UUID_LEN_16, (uint8_t*)&primary_service_uuid, ESP_GATT_PERM_READ,
-         sizeof(uint16_t), sizeof(uint16_t), (uint8_t*)&dis_svc_uuid}},
-    [DIS_IDX_MANUFACTURER_CHAR] = {{ESP_GATT_AUTO_RSP},
-        {ESP_UUID_LEN_16, (uint8_t*)&char_declaration_uuid, ESP_GATT_PERM_READ,
-         1, 1, (uint8_t*)&dis_char_prop_read}},
-    [DIS_IDX_MANUFACTURER_VAL] = {{ESP_GATT_AUTO_RSP},
-        {ESP_UUID_LEN_16, (uint8_t*)&dis_manufacturer_uuid, ESP_GATT_PERM_READ,
-         sizeof(dis_manufacturer) - 1, sizeof(dis_manufacturer) - 1, (uint8_t*)dis_manufacturer}},
-    [DIS_IDX_HW_CHAR] = {{ESP_GATT_AUTO_RSP},
-        {ESP_UUID_LEN_16, (uint8_t*)&char_declaration_uuid, ESP_GATT_PERM_READ,
-         1, 1, (uint8_t*)&dis_char_prop_read}},
-    [DIS_IDX_HW_VAL] = {{ESP_GATT_AUTO_RSP},
-        {ESP_UUID_LEN_16, (uint8_t*)&dis_hw_revision_uuid, ESP_GATT_PERM_READ,
-         sizeof(dis_hw_revision) - 1, sizeof(dis_hw_revision) - 1, (uint8_t*)dis_hw_revision}},
-    [DIS_IDX_SW_CHAR] = {{ESP_GATT_AUTO_RSP},
-        {ESP_UUID_LEN_16, (uint8_t*)&char_declaration_uuid, ESP_GATT_PERM_READ,
-         1, 1, (uint8_t*)&dis_char_prop_read}},
-    [DIS_IDX_SW_VAL] = {{ESP_GATT_AUTO_RSP},
-        {ESP_UUID_LEN_16, (uint8_t*)&dis_sw_revision_uuid, ESP_GATT_PERM_READ,
-         sizeof(dis_sw_revision) - 1, sizeof(dis_sw_revision) - 1, (uint8_t*)dis_sw_revision}},
-    /* Custom Flipper API Version */
-    [DIS_IDX_API_CHAR] = {{ESP_GATT_AUTO_RSP},
-        {ESP_UUID_LEN_16, (uint8_t*)&char_declaration_uuid, ESP_GATT_PERM_READ,
-         1, 1, (uint8_t*)&dis_char_prop_read}},
-    [DIS_IDX_API_VAL] = {{ESP_GATT_AUTO_RSP},
-        {ESP_UUID_LEN_128, (uint8_t*)dis_api_version_uuid, ESP_GATT_PERM_READ,
-         sizeof(dis_api_version) - 1, sizeof(dis_api_version) - 1, (uint8_t*)dis_api_version}},
-};
-
-static uint16_t dis_handle_table[DIS_IDX_NB];
-static bool dis_service_started = false;
-
-/* ---- Battery Service (0x180F) ----
- * Required by the Flipper Android App to show DeviceStatus.Connected.
- * Without battery level, the app stays in NoDeviceInformation state
- * and hides the screen streaming button. */
-static const uint16_t bas_svc_uuid = 0x180F;
-static const uint16_t bas_battery_level_uuid = 0x2A19;
-
-static uint8_t bas_battery_level = 100; /* Default: 100% (no real battery on ESP32 dev board) */
-
-enum {
-    BAS_IDX_SVC,
-    BAS_IDX_BATTERY_LEVEL_CHAR,
-    BAS_IDX_BATTERY_LEVEL_VAL,
-    BAS_IDX_BATTERY_LEVEL_CCCD,
-    BAS_IDX_NB,
-};
-
-static const uint8_t bas_char_prop_read_notify = ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY;
-
-static const esp_gatts_attr_db_t bas_gatt_db[BAS_IDX_NB] = {
-    [BAS_IDX_SVC] = {{ESP_GATT_AUTO_RSP},
-        {ESP_UUID_LEN_16, (uint8_t*)&primary_service_uuid, ESP_GATT_PERM_READ,
-         sizeof(uint16_t), sizeof(uint16_t), (uint8_t*)&bas_svc_uuid}},
-    [BAS_IDX_BATTERY_LEVEL_CHAR] = {{ESP_GATT_AUTO_RSP},
-        {ESP_UUID_LEN_16, (uint8_t*)&char_declaration_uuid, ESP_GATT_PERM_READ,
-         1, 1, (uint8_t*)&bas_char_prop_read_notify}},
-    [BAS_IDX_BATTERY_LEVEL_VAL] = {{ESP_GATT_AUTO_RSP},
-        {ESP_UUID_LEN_16, (uint8_t*)&bas_battery_level_uuid, ESP_GATT_PERM_READ,
-         sizeof(uint8_t), sizeof(uint8_t), &bas_battery_level}},
-    [BAS_IDX_BATTERY_LEVEL_CCCD] = {{ESP_GATT_AUTO_RSP},
-        {ESP_UUID_LEN_16, (uint8_t*)&cccd_uuid, ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
-         sizeof(uint16_t), 0, NULL}},
-};
-
-static uint16_t bas_handle_table[BAS_IDX_NB];
-static bool bas_service_started = false;
-
-/* ---- GAP event handler ---- */
-
-static void serial_gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
-    switch(event) {
-    case ESP_GAP_BLE_ADV_DATA_RAW_SET_COMPLETE_EVT:
-        ESP_LOGI(TAG, "gap: adv data set complete");
-        serial_lock_global();
-        serial_state.adv_data_pending = false;
-        serial_try_start_advertising_locked();
-        serial_unlock_global();
-        break;
-
-    case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
-        if(param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
-            ESP_LOGE(TAG, "gap: adv start failed: %d", param->adv_start_cmpl.status);
-            serial_lock_global();
-            serial_state.advertising = false;
-            serial_unlock_global();
-        } else {
-            ESP_LOGI(TAG, "gap: advertising started");
-        }
-        break;
-
-    case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
-        ESP_LOGI(TAG, "gap: advertising stopped");
-        break;
-
-    case ESP_GAP_BLE_SET_LOCAL_PRIVACY_COMPLETE_EVT:
-        break;
-
-    case ESP_GAP_BLE_SEC_REQ_EVT:
-        esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr, true);
-        break;
-
-    case ESP_GAP_BLE_NC_REQ_EVT: {
-        uint32_t nc_code = param->ble_security.key_notif.passkey;
-        ESP_LOGI(TAG, "gap: numeric comparison: %06lu", (unsigned long)nc_code);
-        /* Show the NC code on the Flipper display so user can verify */
-        GapEvent gap_ev = {
-            .type = GapEventTypePinCodeShow,
-            .data.pin_code = nc_code,
-        };
-        furi_hal_bt_emit_gap_event(gap_ev);
-        /* Auto-confirm (no physical button to reject) */
-        esp_ble_confirm_reply(param->ble_security.key_notif.bd_addr, true);
-        break;
-    }
-
-    case ESP_GAP_BLE_PASSKEY_NOTIF_EVT: {
-        uint32_t passkey = param->ble_security.key_notif.passkey;
-        ESP_LOGI(TAG, "gap: passkey notify: %06lu", (unsigned long)passkey);
-        /* Show passkey on Flipper display for user to enter on phone */
-        GapEvent gap_ev = {
-            .type = GapEventTypePinCodeShow,
-            .data.pin_code = passkey,
-        };
-        furi_hal_bt_emit_gap_event(gap_ev);
-        break;
-    }
-
-    case ESP_GAP_BLE_AUTH_CMPL_EVT:
-        ESP_LOGI(TAG, "gap: auth complete addr=%02x:%02x:%02x:%02x:%02x:%02x success=%d",
-            param->ble_security.auth_cmpl.bd_addr[0],
-            param->ble_security.auth_cmpl.bd_addr[1],
-            param->ble_security.auth_cmpl.bd_addr[2],
-            param->ble_security.auth_cmpl.bd_addr[3],
-            param->ble_security.auth_cmpl.bd_addr[4],
-            param->ble_security.auth_cmpl.bd_addr[5],
-            param->ble_security.auth_cmpl.success);
-
-        /* After auth completes, re-send RPC Status and Flow Control notifications.
-         * The initial notifications sent at connection time are typically lost because
-         * the client hasn't subscribed to CCCDs yet. */
-        if(param->ble_security.auth_cmpl.success) {
+    case BLE_GATT_ACCESS_OP_WRITE_CHR: {
+        if(attr_handle == h_rx) {
+            /* RX data from client. LOGD-level only: this fires per packet on
+             * the NimBLE host task. */
             BleSerial* s = serial_state.active;
-            if(s && s->connected) {
-                /* Re-send Flow Control if callback was set */
-                if(s->handle_table[IDX_FLOW_VAL] && s->event_callback) {
-                    uint32_t flow_be = __builtin_bswap32((uint32_t)s->buff_size);
-                    esp_ble_gatts_send_indicate(s->gatts_if, s->conn_id,
-                        s->handle_table[IDX_FLOW_VAL], sizeof(flow_be), (uint8_t*)&flow_be, false);
-                }
-                /* Re-send RPC Status (read stored value and re-notify) */
-                if(s->handle_table[IDX_RPC_VAL]) {
-                    const uint8_t* stored_val = NULL;
-                    uint16_t stored_len = 0;
-                    if(esp_ble_gatts_get_attr_value(s->handle_table[IDX_RPC_VAL],
-                            &stored_len, &stored_val) == ESP_GATT_OK && stored_len > 0) {
-                        esp_ble_gatts_send_indicate(s->gatts_if, s->conn_id,
-                            s->handle_table[IDX_RPC_VAL], stored_len, (uint8_t*)stored_val, false);
-                    }
-                }
+            if(!s) return BLE_ATT_ERR_UNLIKELY;
+
+            uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+            if(len > BLE_SVC_SERIAL_DATA_LEN_MAX) {
+                return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
             }
-        }
-        break;
+            uint8_t buf[BLE_SVC_SERIAL_DATA_LEN_MAX];
+            uint16_t got = 0;
+            int rc = ble_hs_mbuf_to_flat(ctxt->om, buf, sizeof(buf), &got);
+            if(rc != 0) return BLE_ATT_ERR_UNLIKELY;
 
-    case ESP_GAP_BLE_SET_STATIC_RAND_ADDR_EVT:
-        serial_lock_global();
-        serial_state.rand_addr_pending = false;
-        serial_try_start_advertising_locked();
-        serial_unlock_global();
-        break;
-
-    case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT:
-        ESP_LOGI(TAG, "gap: conn params updated status=%d min=%d max=%d",
-            param->update_conn_params.status,
-            param->update_conn_params.min_int,
-            param->update_conn_params.max_int);
-        break;
-
-    default:
-        break;
-    }
-}
-
-/* ---- GATTS event handler ---- */
-
-static void serial_gatts_event_handler(
-    esp_gatts_cb_event_t event,
-    esp_gatt_if_t gatts_if,
-    esp_ble_gatts_cb_param_t* param) {
-
-    BleSerial* serial = serial_state.active;
-
-    switch(event) {
-    case ESP_GATTS_REG_EVT:
-        if(param->reg.status == ESP_GATT_OK) {
-            ESP_LOGI(TAG, "gatts: app registered, gatts_if=%d", gatts_if);
-            if(serial) {
-                serial->gatts_if = gatts_if;
-            }
-            serial_lock_global();
-            serial_state.app_registered = true;
-            serial_unlock_global();
-            /* Create attribute table */
-            esp_ble_gatts_create_attr_tab(serial_gatt_db, gatts_if, IDX_NB, 0);
-        } else {
-            ESP_LOGE(TAG, "gatts: app register failed: %d", param->reg.status);
-        }
-        break;
-
-    case ESP_GATTS_CREAT_ATTR_TAB_EVT:
-        if(param->add_attr_tab.status != ESP_GATT_OK) {
-            ESP_LOGE(TAG, "gatts: create attr table failed: %d", param->add_attr_tab.status);
-            break;
-        }
-        if(param->add_attr_tab.num_handle == IDX_NB) {
-            /* Serial service table created */
-            ESP_LOGI(TAG, "gatts: serial attr table created, starting service");
-            if(serial) {
-                memcpy(serial->handle_table, param->add_attr_tab.handles, sizeof(serial->handle_table));
-                esp_ble_gatts_start_service(serial->handle_table[IDX_SVC]);
-            }
-        } else if(param->add_attr_tab.num_handle == DIS_IDX_NB) {
-            /* DIS table created */
-            ESP_LOGI(TAG, "gatts: DIS attr table created, starting service");
-            memcpy(dis_handle_table, param->add_attr_tab.handles, sizeof(dis_handle_table));
-            esp_ble_gatts_start_service(dis_handle_table[DIS_IDX_SVC]);
-        } else if(param->add_attr_tab.num_handle == BAS_IDX_NB) {
-            /* Battery service table created */
-            ESP_LOGI(TAG, "gatts: BAS attr table created, starting service");
-            memcpy(bas_handle_table, param->add_attr_tab.handles, sizeof(bas_handle_table));
-            esp_ble_gatts_start_service(bas_handle_table[BAS_IDX_SVC]);
-        } else {
-            ESP_LOGE(TAG, "gatts: attr table handle count unexpected: %d", param->add_attr_tab.num_handle);
-        }
-        break;
-
-    case ESP_GATTS_START_EVT:
-        ESP_LOGI(TAG, "gatts: service started, status=%d", param->start.status);
-        if(!serial) break; /* instance torn down mid-setup: gatts_if is gone */
-        if(!serial_state.service_started) {
-            /* Serial service just started — now create DIS */
-            serial_lock_global();
-            serial_state.service_started = true;
-            serial_unlock_global();
-            ESP_LOGI(TAG, "gatts: creating DIS attribute table...");
-            esp_ble_gatts_create_attr_tab(dis_gatt_db, serial->gatts_if, DIS_IDX_NB, 1);
-        } else if(!dis_service_started) {
-            /* DIS just started — now create Battery Service */
-            dis_service_started = true;
-            ESP_LOGI(TAG, "gatts: creating BAS attribute table...");
-            esp_ble_gatts_create_attr_tab(bas_gatt_db, serial->gatts_if, BAS_IDX_NB, 2);
-        } else if(!bas_service_started) {
-            /* Battery service just started — all services ready */
-            bas_service_started = true;
-            ESP_LOGI(TAG, "gatts: BAS started, all services ready");
-            if(serial_state.ready_sem) {
-                xSemaphoreGive(serial_state.ready_sem);
-            }
-        }
-        break;
-
-    case ESP_GATTS_CONNECT_EVT:
-        ESP_LOGI(TAG, "gatts: connected, conn_id=%d", param->connect.conn_id);
-        serial_lock_global();
-        serial_state.advertising = false;
-        serial_unlock_global();
-        if(serial) {
-            serial->conn_id = param->connect.conn_id;
-            serial_update_connection(serial, true);
-        }
-        /* Request encryption — triggers Passkey Entry with legacy pairing */
-        esp_ble_set_encryption(param->connect.remote_bda, ESP_BLE_SEC_ENCRYPT_MITM);
-        break;
-
-    case ESP_GATTS_DISCONNECT_EVT:
-        ESP_LOGI(TAG, "gatts: disconnected, reason=0x%x", param->disconnect.reason);
-        if(serial) {
-            serial_update_connection(serial, false);
-        }
-        serial_lock_global();
-        serial_try_start_advertising_locked();
-        serial_unlock_global();
-        break;
-
-    case ESP_GATTS_WRITE_EVT:
-        if(!serial) break;
-        /* LOGD, not LOGI: this fires per packet on the Bluedroid task; INFO
-         * logging through the console stalls the whole BLE event loop during
-         * discovery and RPC bursts. */
-        ESP_LOGD(TAG, "gatts: WRITE handle=%d len=%d need_rsp=%d is_prep=%d",
-            param->write.handle, param->write.len,
-            param->write.need_rsp, param->write.is_prep);
-        if(param->write.handle == serial->handle_table[IDX_RX_VAL]) {
-            /* RX data received from client */
-            ESP_LOGD(TAG, "  -> RX data %d bytes", param->write.len);
             SerialServiceEventCallback cb = NULL;
             void* ctx = NULL;
-            serial_lock(serial);
-            cb = serial->event_callback;
-            ctx = serial->event_context;
-            if(serial->bytes_ready >= param->write.len) {
-                serial->bytes_ready -= param->write.len;
+            serial_lock(s);
+            cb = s->event_callback;
+            ctx = s->event_context;
+            if(s->bytes_ready >= got) {
+                s->bytes_ready -= got;
             } else {
-                serial->bytes_ready = 0;
+                s->bytes_ready = 0;
             }
-            serial_unlock(serial);
+            serial_unlock(s);
 
             uint16_t new_bytes_ready = 0;
             if(cb) {
                 SerialServiceEvent ev = {
                     .event = SerialServiceEventTypeDataReceived,
-                    .data = {
-                        .buffer = param->write.value,
-                        .size = param->write.len,
-                    },
+                    .data = {.buffer = buf, .size = got},
                 };
                 new_bytes_ready = cb(ev, ctx);
             }
-
-            /* Update internal flow tracking.
-             * Don't send a notification here — STM32 only sends flow
-             * notifications via notify_buffer_is_empty callback. */
+            /* Update internal flow tracking. Don't notify here — the
+             * STM32 only sends flow notifications via
+             * notify_buffer_is_empty. */
             if(new_bytes_ready > 0) {
-                serial_lock(serial);
-                serial->bytes_ready = new_bytes_ready;
-                serial_unlock(serial);
+                serial_lock(s);
+                s->bytes_ready = new_bytes_ready;
+                serial_unlock(s);
             }
-
-            if(!param->write.is_prep) {
-                if(param->write.need_rsp) {
-                    esp_ble_gatts_send_response(gatts_if, param->write.conn_id,
-                        param->write.trans_id, ESP_GATT_OK, NULL);
-                }
-            }
-        } else if(param->write.handle == serial->handle_table[IDX_RPC_VAL]) {
-            /* RPC status write from client */
-            ESP_LOGI(TAG, "  -> RPC Status write, len=%d", param->write.len);
-            if(param->write.len >= 4) {
-                uint32_t val = 0;
-                memcpy(&val, param->write.value, 4);
-                ESP_LOGI(TAG, "  -> RPC Status value=0x%08lx", (unsigned long)val);
+            return 0;
+        } else if(attr_handle == h_rpc) {
+            uint32_t val = 0;
+            if(OS_MBUF_PKTLEN(ctxt->om) >= 4) {
+                ble_hs_mbuf_to_flat(ctxt->om, &val, sizeof(val), NULL);
+                serial_state.rpc_value = val;
+                ESP_LOGI(TAG, "RPC Status write: 0x%08lx", (unsigned long)val);
                 if(val == FuriHalBtSerialRpcStatusNotActive) {
+                    BleSerial* s = serial_state.active;
                     SerialServiceEventCallback cb = NULL;
                     void* ctx = NULL;
-                    serial_lock(serial);
-                    cb = serial->event_callback;
-                    ctx = serial->event_context;
-                    serial_unlock(serial);
+                    if(s) {
+                        serial_lock(s);
+                        cb = s->event_callback;
+                        ctx = s->event_context;
+                        serial_unlock(s);
+                    }
                     if(cb) {
                         SerialServiceEvent ev = {
                             .event = SerialServiceEventTypesBleResetRequest,
@@ -747,200 +426,25 @@ static void serial_gatts_event_handler(
                     }
                 }
             }
-            if(param->write.need_rsp) {
-                esp_ble_gatts_send_response(gatts_if, param->write.conn_id,
-                    param->write.trans_id, ESP_GATT_OK, NULL);
-            }
-        } else if(param->write.handle == serial->handle_table[IDX_RPC_CCCD]) {
-            /* Client subscribed to RPC Status notifications */
-            uint16_t cccd_val = 0;
-            if(param->write.len == 2) memcpy(&cccd_val, param->write.value, 2);
-            ESP_LOGI(TAG, "  -> RPC Status CCCD write: 0x%04x", cccd_val);
-            /* Re-send current RPC Status value when client subscribes */
-            if(cccd_val != 0) {
-                const uint8_t* stored_val = NULL;
-                uint16_t stored_len = 0;
-                if(esp_ble_gatts_get_attr_value(serial->handle_table[IDX_RPC_VAL],
-                        &stored_len, &stored_val) == ESP_GATT_OK && stored_len > 0) {
-                    ESP_LOGI(TAG, "  -> re-sending RPC Status notification (%d bytes)", stored_len);
-                    esp_ble_gatts_send_indicate(serial->gatts_if, serial->conn_id,
-                        serial->handle_table[IDX_RPC_VAL], stored_len, (uint8_t*)stored_val, false);
-                }
-            }
-        } else if(param->write.handle == serial->handle_table[IDX_FLOW_CCCD]) {
-            /* Client subscribed to Flow Control notifications */
-            uint16_t cccd_val = 0;
-            if(param->write.len == 2) memcpy(&cccd_val, param->write.value, 2);
-            ESP_LOGI(TAG, "  -> Flow Control CCCD write: 0x%04x", cccd_val);
-            /* Re-send current flow control value when client subscribes */
-            if(cccd_val != 0 && serial->event_callback) {
-                uint32_t flow_be = __builtin_bswap32((uint32_t)serial->buff_size);
-                ESP_LOGI(TAG, "  -> re-sending Flow Control notification (buff=%d)", serial->buff_size);
-                esp_ble_gatts_send_indicate(serial->gatts_if, serial->conn_id,
-                    serial->handle_table[IDX_FLOW_VAL], sizeof(flow_be), (uint8_t*)&flow_be, false);
-            }
-        } else if(param->write.handle == serial->handle_table[IDX_TX_CCCD]) {
-            uint16_t cccd_val = 0;
-            if(param->write.len == 2) memcpy(&cccd_val, param->write.value, 2);
-            ESP_LOGI(TAG, "  -> TX CCCD write: 0x%04x", cccd_val);
-        } else {
-            ESP_LOGI(TAG, "  -> unknown handle %d", param->write.handle);
-            if(param->write.need_rsp) {
-                esp_ble_gatts_send_response(gatts_if, param->write.conn_id,
-                    param->write.trans_id, ESP_GATT_OK, NULL);
-            }
+            return 0;
         }
-        break;
-
-    case ESP_GATTS_READ_EVT:
-        if(!serial) break;
-        ESP_LOGD(TAG, "gatts: READ handle=%d", param->read.handle);
-        if(param->read.handle == serial->handle_table[IDX_TX_VAL]) {
-            ESP_LOGD(TAG, "  -> TX val read");
-            esp_gatt_rsp_t rsp = {0};
-            rsp.attr_value.len = 0;
-            esp_ble_gatts_send_response(gatts_if, param->read.conn_id,
-                param->read.trans_id, ESP_GATT_OK, &rsp);
-        } else if(param->read.handle == serial->handle_table[IDX_RX_VAL]) {
-            ESP_LOGD(TAG, "  -> RX val read");
-            esp_gatt_rsp_t rsp = {0};
-            rsp.attr_value.len = 0;
-            esp_ble_gatts_send_response(gatts_if, param->read.conn_id,
-                param->read.trans_id, ESP_GATT_OK, &rsp);
-        } else {
-            ESP_LOGD(TAG, "  -> auto-rsp handle %d", param->read.handle);
-        }
-        break;
-
-    case ESP_GATTS_CONF_EVT:
-        /* Only fire DataSent for TX characteristic indications,
-         * not for flow control or RPC status notifications */
-        if(!serial) break;
-        if(param->conf.handle == serial->handle_table[IDX_TX_VAL]) {
-            SerialServiceEventCallback cb = NULL;
-            void* ctx = NULL;
-            serial_lock(serial);
-            cb = serial->event_callback;
-            ctx = serial->event_context;
-            serial_unlock(serial);
-            if(cb) {
-                SerialServiceEvent ev = {
-                    .event = SerialServiceEventTypeDataSent,
-                };
-                cb(ev, ctx);
-            }
-        }
-        break;
-
-    case ESP_GATTS_MTU_EVT:
-        ESP_LOGI(TAG, "gatts: MTU=%d", param->mtu.mtu);
-        /* Bridge MTU update to GAP event system */
-        if(serial && serial->connected) {
-            GapEvent gap_ev = {
-                .type = GapEventTypeUpdateMTU,
-                .data.max_packet_size = param->mtu.mtu - 3,
-            };
-            furi_hal_bt_emit_gap_event(gap_ev);
-        }
-        break;
-
-    case ESP_GATTS_RESPONSE_EVT:
-        if(param->rsp.status != ESP_GATT_OK) {
-            ESP_LOGE(TAG, "gatts: response failed, handle=%d status=%d",
-                param->rsp.handle, param->rsp.status);
-        }
-        break;
-
-    case ESP_GATTS_UNREG_EVT:
-        /* Last event for this gatts_if — lets ble_serial_free know it is now
-         * safe to free the instance. */
-        if(serial_state.unreg_sem) {
-            xSemaphoreGive(serial_state.unreg_sem);
-        }
-        break;
+        return BLE_ATT_ERR_UNLIKELY;
+    }
 
     default:
-        ESP_LOGD(TAG, "gatts: unhandled event %d", event);
-        break;
+        return BLE_ATT_ERR_UNLIKELY;
     }
 }
 
-/* ---- BLE stack init (shared with ble_hid, idempotent) ---- */
-
-static esp_err_t serial_stack_init_once(void) {
-    esp_err_t err = ESP_OK;
-
-    if(!serial_state.mutex) {
-        serial_state.mutex = xSemaphoreCreateMutex();
-        if(!serial_state.mutex) return ESP_ERR_NO_MEM;
-    }
-
-    serial_lock_global();
-    if(serial_state.initialized) {
-        serial_unlock_global();
-        return ESP_OK;
-    }
-    serial_unlock_global();
-
-    err = nvs_flash_init();
-    if(err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        err = nvs_flash_init();
-    }
-    if(err != ESP_OK) return err;
-
-    err = esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
-    if(err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
-
-    esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-    err = esp_bt_controller_init(&bt_cfg);
-    if(err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
-
-    err = esp_bt_controller_enable(ESP_BT_MODE_BLE);
-    if(err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
-
-    esp_bluedroid_config_t bluedroid_cfg = BT_BLUEDROID_INIT_CONFIG_DEFAULT();
-    err = esp_bluedroid_init_with_cfg(&bluedroid_cfg);
-    if(err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
-
-    err = esp_bluedroid_enable();
-    if(err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
-
-    serial_lock_global();
-    serial_state.initialized = true;
-    serial_unlock_global();
-
-    return ESP_OK;
-}
-
-static esp_err_t serial_apply_security_config(const BleSerialConfig* config) {
-    esp_ble_auth_req_t auth_req = serial_auth_req(config->bonding);
-    esp_ble_io_cap_t io_cap = serial_io_cap(config->pairing);
-    uint8_t init_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
-    uint8_t rsp_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
-    uint8_t key_size = 16;
-
-    /* Enable verbose BLE logging to debug GATT operations */
-    esp_log_level_set("BT_GATT", ESP_LOG_VERBOSE);
-    esp_log_level_set("BT_ATT", ESP_LOG_VERBOSE);
-
-    esp_err_t err;
-    err = esp_ble_gap_set_security_param(ESP_BLE_SM_AUTHEN_REQ_MODE, &auth_req, 1);
-    if(err != ESP_OK) return err;
-    err = esp_ble_gap_set_security_param(ESP_BLE_SM_IOCAP_MODE, &io_cap, 1);
-    if(err != ESP_OK) return err;
-    err = esp_ble_gap_set_security_param(ESP_BLE_SM_SET_INIT_KEY, &init_key, 1);
-    if(err != ESP_OK) return err;
-    err = esp_ble_gap_set_security_param(ESP_BLE_SM_SET_RSP_KEY, &rsp_key, 1);
-    if(err != ESP_OK) return err;
-    err = esp_ble_gap_set_security_param(ESP_BLE_SM_MAX_KEY_SIZE, &key_size, 1);
-    /* No static passkey — BLE stack generates random passkey each time (like STM32) */
-    return err;
-}
+/* ---- Advertising ---- */
 
 static bool serial_append_adv_field(
-    uint8_t* raw, size_t* offset, uint8_t type, const void* payload, size_t len) {
-    if(*offset + len + 2 > ESP_BLE_ADV_DATA_LEN_MAX) return false;
+    uint8_t* raw,
+    size_t* offset,
+    uint8_t type,
+    const void* payload,
+    size_t len) {
+    if(*offset + len + 2 > BLE_SERIAL_ADV_MAX_LEN) return false;
     raw[*offset] = len + 1;
     raw[*offset + 1] = type;
     if(len && payload) memcpy(&raw[*offset + 2], payload, len);
@@ -948,51 +452,323 @@ static bool serial_append_adv_field(
     return true;
 }
 
-static esp_err_t serial_configure_advertising(const BleSerialConfig* config) {
-    const uint8_t adv_flags = ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT;
-    size_t name_len = strlen(config->device_name);
-    uint8_t raw_adv[ESP_BLE_ADV_DATA_LEN_MAX] = {0};
+/* Built once at sync time (device name is known by then). */
+static void serial_build_adv_data(const char* device_name) {
+    /* General discoverable, BR/EDR not supported (same as before) */
+    const uint8_t adv_flags = 0x02 | 0x04;
+    size_t name_len = strlen(device_name);
+    uint8_t raw[BLE_SERIAL_ADV_MAX_LEN] = {0};
     size_t raw_len = 0;
 
-    if(!serial_append_adv_field(raw_adv, &raw_len, BLE_SERIAL_ADV_TYPE_FLAGS, &adv_flags, 1))
-        return ESP_ERR_INVALID_SIZE;
+    serial_append_adv_field(raw, &raw_len, BLE_SERIAL_ADV_TYPE_FLAGS, &adv_flags, 1);
 
-    /* Advertise 16-bit UUID 0x3080 (same as STM32 — this is what qFlipper scans for) */
-    const uint8_t svc_uuid16[] = {0x80, 0x30};  /* 0x3080 little-endian */
-    if(!serial_append_adv_field(raw_adv, &raw_len, 0x03 /* Complete 16-bit UUID */, svc_uuid16, 2))
-        return ESP_ERR_INVALID_SIZE;
+    /* Advertise 16-bit UUID 0x3080 (same as STM32 — this is what qFlipper and
+     * the mobile apps scan for). */
+    const uint8_t svc_uuid16[] = {0x80, 0x30}; /* 0x3080 little-endian */
+    serial_append_adv_field(raw, &raw_len, BLE_SERIAL_ADV_TYPE_UUID16, svc_uuid16, 2);
 
-    /* Try to fit device name */
+    /* Try to fit the device name */
     size_t adv_name_len = name_len;
     while(adv_name_len > 0 &&
-          !serial_append_adv_field(raw_adv, &raw_len,
-              (adv_name_len == name_len) ? BLE_SERIAL_ADV_TYPE_NAME_FULL : BLE_SERIAL_ADV_TYPE_NAME_SHORT,
-              config->device_name, adv_name_len)) {
+          !serial_append_adv_field(
+              raw,
+              &raw_len,
+              (adv_name_len == name_len) ? BLE_SERIAL_ADV_TYPE_NAME_FULL :
+                                            BLE_SERIAL_ADV_TYPE_NAME_SHORT,
+              device_name,
+              adv_name_len)) {
         adv_name_len--;
     }
 
-    ESP_LOGI(TAG, "adv_config name_len=%u adv_name_len=%u raw_len=%u",
-        (unsigned)name_len, (unsigned)adv_name_len, (unsigned)raw_len);
-
-    esp_err_t err = esp_ble_gap_set_device_name(config->device_name);
-    if(err != ESP_OK) return err;
-
     serial_lock_global();
-    serial_state.adv_data_pending = true;
+    memcpy(serial_state.raw_adv, raw, raw_len);
+    serial_state.raw_adv_len = raw_len;
     serial_unlock_global();
 
-    err = esp_ble_gap_config_adv_data_raw(raw_adv, raw_len);
-    if(err != ESP_OK) {
-        serial_lock_global();
-        serial_state.adv_data_pending = false;
-        serial_unlock_global();
-    }
-    return err;
+    ESP_LOGI(TAG, "adv data: name_len=%u adv_name_len=%u raw_len=%u",
+        (unsigned)name_len, (unsigned)adv_name_len, (unsigned)raw_len);
 }
 
-static bool serial_has_custom_mac(const BleSerialConfig* config) {
-    static const uint8_t zero[6] = {0};
-    return memcmp(config->mac, zero, 6) != 0;
+static int serial_gap_event(struct ble_gap_event* event, void* arg);
+
+static void serial_try_start_advertising_locked(void) {
+    if(!serial_state.advertising_requested) return;
+    if(serial_state.advertising) return;
+    if(!serial_state.active) return;
+    if(serial_state.active->connected) return;
+    if(!serial_state.raw_adv_len) return;
+
+    struct ble_gap_adv_params adv_params = {
+        .conn_mode = BLE_GAP_CONN_MODE_UND,
+        .disc_mode = BLE_GAP_DISC_MODE_GEN,
+        /* 0x20..0x40 units of 0.625 ms — same as the Bluedroid setup */
+        .itvl_min = 0x20,
+        .itvl_max = 0x40,
+        .channel_map = BLE_GAP_ADV_DFLT_CHANNEL_MAP,
+    };
+
+    int rc = ble_gap_adv_start(
+        serial_state.own_addr_type, NULL, BLE_HS_FOREVER, &adv_params, serial_gap_event, NULL);
+    if(rc == 0) {
+        serial_state.advertising = true;
+        ESP_LOGI(TAG, "advertising started");
+    } else {
+        ESP_LOGE(TAG, "ble_gap_adv_start failed: %d", rc);
+    }
+}
+
+/* ---- Stack hooks (see ble_stack.h) ---- */
+
+static void serial_apply_security_config(const BleSerialConfig* config) {
+    /* Same security posture as the Bluedroid implementation:
+     *  - Legacy pairing (no Secure Connections) with MITM: SC forces Numeric
+     *    Comparison when the phone's IO is DisplayYesNo, but the Flipper app
+     *    expects Passkey Entry (PIN display -> user enters on phone).
+     *    sm_sc=0 + DISPLAY_ONLY/KEYBOARD_ONLY -> Passkey Entry.
+     *  - Bond + distribute ENC and ID keys, MITM required, key size 16
+     *    (NimBLE default).
+     */
+    switch(config->pairing) {
+    case BleSerialPairingDisplayOnly:
+        ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_DISP_ONLY;
+        break;
+    case BleSerialPairingInputOnly:
+        ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_KEYBOARD_ONLY;
+        break;
+    case BleSerialPairingPinCodeVerifyYesNo:
+    default:
+        ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_DISP_YES_NO;
+        break;
+    }
+    ble_hs_cfg.sm_bonding = config->bonding ? 1 : 0;
+    ble_hs_cfg.sm_mitm = 1;
+    ble_hs_cfg.sm_sc = 0; /* legacy pairing -> Passkey Entry */
+    ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+}
+
+static int serial_register_services(void* context) {
+    (void)context;
+    if(serial_state.services_registered) return 0;
+
+    /* ble_svc_gap_init / ble_svc_gatt_init return void in IDF 5.4.1's NimBLE. */
+    ble_svc_gap_init();
+    ble_svc_gatt_init();
+
+    int rc = ble_gatts_count_cfg(serial_gatt_services);
+    if(rc != 0) return rc;
+    rc = ble_gatts_add_svcs(serial_gatt_services);
+    if(rc != 0) return rc;
+
+    serial_apply_security_config(&serial_state.pending);
+    ble_svc_gap_device_name_set(serial_state.pending.device_name);
+
+    /* Same ATT MTU the Bluedroid build negotiated (486 + 3 overhead). */
+    rc = ble_att_set_preferred_mtu(BLE_SVC_SERIAL_DATA_LEN_MAX + 3);
+    if(rc != 0) return rc;
+
+    serial_state.services_registered = true;
+    return 0;
+}
+
+static void serial_on_sync(void* context) {
+    (void)context;
+    if(serial_state.use_random_addr) {
+        uint8_t mac[6];
+        memcpy(mac, serial_state.random_addr, 6);
+        serial_make_random_static_addr(mac);
+        int rc = ble_hs_id_set_rnd(mac);
+        if(rc == 0) {
+            serial_state.own_addr_type = BLE_OWN_ADDR_RANDOM;
+        } else {
+            ESP_LOGE(TAG, "ble_hs_id_set_rnd failed: %d", rc);
+            serial_state.own_addr_type = BLE_OWN_ADDR_PUBLIC;
+        }
+    } else {
+        serial_state.own_addr_type = BLE_OWN_ADDR_PUBLIC;
+    }
+
+    serial_build_adv_data(serial_state.pending.device_name);
+    int rc = ble_gap_adv_set_data(serial_state.raw_adv, serial_state.raw_adv_len);
+    if(rc != 0) {
+        ESP_LOGE(TAG, "ble_gap_adv_set_data failed: %d", rc);
+        serial_state.raw_adv_len = 0;
+    }
+}
+
+static const FuriBleStackHooks serial_stack_hooks = {
+    .register_services = serial_register_services,
+    .on_sync = serial_on_sync,
+};
+
+/* ---- GAP event callback (runs on the NimBLE host task) ---- */
+
+static int serial_gap_event(struct ble_gap_event* event, void* arg) {
+    (void)arg;
+    BleSerial* s = serial_state.active;
+    switch(event->type) {
+    case BLE_GAP_EVENT_CONNECT:
+        serial_lock_global();
+        serial_state.advertising = false;
+        serial_unlock_global();
+        if(event->connect.status == 0 && s) {
+            serial_lock(s);
+            s->conn_handle = event->connect.conn_handle;
+            serial_unlock(s);
+            serial_update_connection(s, true);
+            GapEvent gap_ev = {.type = GapEventTypeConnected};
+            furi_hal_bt_emit_gap_event(gap_ev);
+            /* Request encryption with MITM — triggers pairing (Passkey Entry
+             * with legacy pairing), same as the Bluedroid path. */
+            int rc = ble_gap_security_initiate(event->connect.conn_handle);
+            if(rc != 0) {
+                ESP_LOGW(TAG, "security initiate failed: %d", rc);
+            }
+        } else {
+            if(event->connect.status != 0) {
+                ESP_LOGE(TAG, "connect failed, status=%d", event->connect.status);
+            }
+            /* Restart advertising (e.g. connection dropped before we saw it) */
+            serial_lock_global();
+            serial_try_start_advertising_locked();
+            serial_unlock_global();
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_DISCONNECT:
+        fw_diag_log("GAP disc r=0x%x", (unsigned)event->disconnect.reason);
+        ESP_LOGI(TAG, "disconnected, reason=0x%x", event->disconnect.reason);
+        if(s) {
+            serial_update_connection(s, false);
+        }
+        GapEvent gap_ev = {.type = GapEventTypeDisconnected};
+        furi_hal_bt_emit_gap_event(gap_ev);
+        serial_lock_global();
+        serial_try_start_advertising_locked();
+        serial_unlock_global();
+        return 0;
+
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        serial_lock_global();
+        serial_state.advertising = false;
+        serial_try_start_advertising_locked();
+        serial_unlock_global();
+        return 0;
+
+    case BLE_GAP_EVENT_MTU:
+        ESP_LOGI(TAG, "MTU=%d", event->mtu.value);
+        if(s && s->connected) {
+            GapEvent gap_ev = {
+                .type = GapEventTypeUpdateMTU,
+                .data.max_packet_size = (event->mtu.value > 3) ? (event->mtu.value - 3) : 0,
+            };
+            furi_hal_bt_emit_gap_event(gap_ev);
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_NOTIFY_TX:
+        /* Indication confirmed on the TX characteristic == DataSent.
+         * Flow Control and RPC Status are notifications (indication==0) and
+         * are ignored here, matching the Bluedroid CONF filtering. */
+        if(event->notify_tx.indication && event->notify_tx.attr_handle == h_tx &&
+           event->notify_tx.status == BLE_HS_EDONE) {
+            if(s) {
+                SerialServiceEventCallback cb = NULL;
+                void* ctx = NULL;
+                serial_lock(s);
+                cb = s->event_callback;
+                ctx = s->event_context;
+                serial_unlock(s);
+                if(cb) {
+                    SerialServiceEvent ev = {.event = SerialServiceEventTypeDataSent};
+                    cb(ev, ctx);
+                }
+            }
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        /* A phone can subscribe after encryption and miss the initial state. */
+        if(event->subscribe.cur_notify && !event->subscribe.prev_notify &&
+           (event->subscribe.attr_handle == h_flow || event->subscribe.attr_handle == h_rpc)) {
+            ble_gatts_chr_updated(event->subscribe.attr_handle);
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_ENC_CHANGE: {
+        int status = event->enc_change.status;
+        ESP_LOGI(TAG, "encryption change, status=%d", status);
+        if(status == 0 || status == BLE_HS_ENOTCONN) {
+            /* After pairing/encryption completes, re-send Flow Control and
+             * RPC Status to all subscribed peers (the notifications sent at
+             * connection time are typically lost because the client has not
+             * subscribed to the CCCDs yet). Matches the Bluedroid AUTH_CMPL
+             * re-send. */
+            ble_gatts_chr_updated(h_flow);
+            ble_gatts_chr_updated(h_rpc);
+        }
+        return 0;
+    }
+
+    case BLE_GAP_EVENT_PASSKEY_ACTION: {
+        struct ble_sm_io pkey = {0};
+        pkey.action = event->passkey.params.action;
+        switch(pkey.action) {
+        case BLE_SM_IOACT_DISP:
+            /* Generate a random 6-digit passkey and display it on the
+             * Flipper, like the STM32/Bluedroid behavior. */
+            ble_hs_hci_util_rand(&pkey.passkey, sizeof(pkey.passkey));
+            pkey.passkey %= 1000000;
+            ESP_LOGI(TAG, "passkey notify: %06lu", (unsigned long)pkey.passkey);
+            {
+                GapEvent gap_ev = {
+                    .type = GapEventTypePinCodeShow,
+                    .data.pin_code = pkey.passkey,
+                };
+                furi_hal_bt_emit_gap_event(gap_ev);
+            }
+            break;
+        case BLE_SM_IOACT_NUMCMP:
+            ESP_LOGI(TAG, "numeric comparison: %06lu",
+                (unsigned long)event->passkey.params.numcmp);
+            {
+                GapEvent gap_ev = {
+                    .type = GapEventTypePinCodeShow,
+                    .data.pin_code = event->passkey.params.numcmp,
+                };
+                furi_hal_bt_emit_gap_event(gap_ev);
+            }
+            /* Auto-confirm (same as the Bluedroid NC auto-accept). */
+            pkey.numcmp_accept = 1;
+            break;
+        case BLE_SM_IOACT_INPUT:
+            /* Peer displays the passkey; this device has no input method, so
+             * accept 000000 (kept for parity with the old InputOnly mode). */
+            pkey.passkey = 0;
+            break;
+        default:
+            return 0;
+        }
+        int rc = ble_sm_inject_io(event->passkey.conn_handle, &pkey);
+        if(rc != 0) {
+            ESP_LOGE(TAG, "ble_sm_inject_io failed: %d", rc);
+        }
+        return 0;
+    }
+
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+        /* New pairing for an already-bonded peer: delete the old bond and
+         * accept the new one (mirrors the Bluedroid bond replacement). */
+        struct ble_gap_conn_desc desc;
+        if(ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
+            ble_gap_unpair(&desc.peer_id_addr);
+        }
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
+
+    default:
+        return 0;
+    }
 }
 
 /* ---- Public API ---- */
@@ -1004,9 +780,40 @@ void ble_serial_get_default_mac(uint8_t mac[6]) {
 BleSerial* ble_serial_alloc(const BleSerialConfig* config) {
     if(!config) return NULL;
 
-    esp_err_t err = serial_stack_init_once();
-    if(err != ESP_OK) {
-        ESP_LOGE(TAG, "BLE stack init failed: %s", esp_err_to_name(err));
+    if(!serial_state.mutex) {
+        serial_state.mutex = xSemaphoreCreateMutex();
+        if(!serial_state.mutex) return NULL;
+    }
+
+    serial_lock_global();
+    if(serial_state.active) {
+        serial_unlock_global();
+        return NULL;
+    }
+    memcpy(&serial_state.pending, config, sizeof(serial_state.pending));
+    serial_state.advertising = false;
+    serial_state.advertising_requested = false;
+    serial_state.flow_value_be = 0;
+    serial_state.rpc_value = FuriHalBtSerialRpcStatusNotActive;
+    serial_state.battery_level = 100;
+    serial_state.use_random_addr = false;
+    {
+        static const uint8_t zero[6] = {0};
+        if(memcmp(config->mac, zero, 6) != 0) {
+            serial_state.use_random_addr = true;
+            memcpy(serial_state.random_addr, config->mac, 6);
+        }
+    }
+    serial_unlock_global();
+
+    ESP_LOGI(TAG, "alloc name=%s bonding=%d pairing=%d",
+        config->device_name, config->bonding, config->pairing);
+
+    /* Bring up controller + NimBLE host and register the serial services.
+     * The heap gate (BT_MIN_FREE_INTERNAL) must already have been checked by
+     * the BT service before reaching here — OOM inside IDF aborts. */
+    if(!furi_ble_stack_start(&serial_stack_hooks, NULL)) {
+        ESP_LOGE(TAG, "BLE stack start failed");
         return NULL;
     }
 
@@ -1020,118 +827,13 @@ BleSerial* ble_serial_alloc(const BleSerialConfig* config) {
     }
 
     memcpy(&serial->config, config, sizeof(serial->config));
-    ESP_LOGI(TAG, "alloc name=%s bonding=%d pairing=%d",
-        serial->config.device_name, serial->config.bonding, serial->config.pairing);
+    serial->bytes_ready = 0;
 
     serial_lock_global();
-    if(serial_state.active) {
-        serial_unlock_global();
-        vSemaphoreDelete(serial->mutex);
-        free(serial);
-        return NULL;
-    }
     serial_state.active = serial;
-    serial_state.advertising = false;
-    serial_state.advertising_requested = false;
-    serial_state.adv_data_pending = false;
-    serial_state.app_registered = false;
-    serial_state.service_started = false;
-    dis_service_started = false;
-    bas_service_started = false;
-    serial_state.rand_addr_pending = false;
-    serial_state.rand_addr_enabled = false;
     serial_unlock_global();
 
-    /* Register GAP callback */
-    ESP_LOGI(TAG, "alloc: registering GAP callback");
-    err = esp_ble_gap_register_callback(serial_gap_event_handler);
-    if(err != ESP_OK) {
-        ESP_LOGE(TAG, "GAP callback register failed: %s", esp_err_to_name(err));
-        goto error;
-    }
-
-    /* Register GATTS callback and app */
-    ESP_LOGI(TAG, "alloc: registering GATTS callback");
-    err = esp_ble_gatts_register_callback(serial_gatts_event_handler);
-    if(err != ESP_OK) {
-        ESP_LOGE(TAG, "GATTS callback register failed: %s", esp_err_to_name(err));
-        goto error;
-    }
-
-    ESP_LOGI(TAG, "alloc: applying security config");
-    err = serial_apply_security_config(&serial->config);
-    if(err != ESP_OK) {
-        ESP_LOGE(TAG, "Security config failed: %s", esp_err_to_name(err));
-        goto error;
-    }
-
-    if(serial_has_custom_mac(&serial->config)) {
-        uint8_t mac[6];
-        memcpy(mac, serial->config.mac, 6);
-        serial_make_random_static_addr(mac);
-        serial_lock_global();
-        serial_state.rand_addr_pending = true;
-        serial_state.rand_addr_enabled = true;
-        serial_unlock_global();
-        serial_adv_params.own_addr_type = BLE_ADDR_TYPE_RANDOM;
-        esp_ble_gap_set_rand_addr(mac);
-    } else {
-        serial_adv_params.own_addr_type = BLE_ADDR_TYPE_PUBLIC;
-    }
-
-    ESP_LOGI(TAG, "alloc: configuring advertising, has_custom_mac=%d", serial_has_custom_mac(&serial->config));
-    err = serial_configure_advertising(&serial->config);
-    if(err != ESP_OK) {
-        ESP_LOGE(TAG, "Advertising config failed: %s", esp_err_to_name(err));
-        goto error;
-    }
-    ESP_LOGI(TAG, "alloc: adv configured, adv_data_pending=%d", serial_state.adv_data_pending);
-
-    /* Semaphore to wait for GATT service start. Created once, NEVER deleted:
-     * on the timeout path below, a late ESP_GATTS_START_EVT on the Bluedroid
-     * task would otherwise give a deleted handle and crash. Drain any stale
-     * give from a previous timed-out attempt instead. */
-    if(!serial_state.ready_sem) {
-        serial_state.ready_sem = xSemaphoreCreateBinary();
-    }
-    if(serial_state.ready_sem) {
-        xSemaphoreTake(serial_state.ready_sem, 0);
-    }
-
-    ESP_LOGI(TAG, "alloc: registering GATTS app (async)");
-    /* Register GATTS app — triggers async chain:
-     *   ESP_GATTS_REG_EVT → create attr table
-     *   ESP_GATTS_CREAT_ATTR_TAB_EVT → start service
-     *   ESP_GATTS_START_EVT → ready_sem signaled */
-    err = esp_ble_gatts_app_register(BLE_SERIAL_APP_ID);
-    if(err != ESP_OK) {
-        ESP_LOGE(TAG, "GATTS app register failed: %s", esp_err_to_name(err));
-        goto error;
-    }
-
-    /* Set preferred MTU */
-    esp_ble_gatt_set_local_mtu(BLE_SVC_SERIAL_DATA_LEN_MAX + 3);
-
-    /* Wait for GATT service to be fully started (up to 5 seconds) */
-    ESP_LOGI(TAG, "alloc: waiting for GATT service start...");
-    if(!serial_state.ready_sem ||
-       xSemaphoreTake(serial_state.ready_sem, pdMS_TO_TICKS(5000)) != pdTRUE) {
-        ESP_LOGE(TAG, "Timeout waiting for GATT service start! app_reg=%d svc_started=%d",
-            serial_state.app_registered, serial_state.service_started);
-        goto error;
-    }
-
-    ESP_LOGI(TAG, "Serial service ready, adv_data_pending=%d rand_addr_pending=%d",
-        serial_state.adv_data_pending, serial_state.rand_addr_pending);
     return serial;
-
-error:
-    serial_lock_global();
-    if(serial_state.active == serial) serial_state.active = NULL;
-    serial_unlock_global();
-    if(serial->mutex) vSemaphoreDelete(serial->mutex);
-    free(serial);
-    return NULL;
 }
 
 void ble_serial_free(BleSerial* serial) {
@@ -1139,30 +841,21 @@ void ble_serial_free(BleSerial* serial) {
 
     serial_lock_global();
     if(serial_state.advertising) {
-        esp_ble_gap_stop_advertising();
+        ble_gap_adv_stop();
         serial_state.advertising = false;
     }
     serial_state.advertising_requested = false;
     if(serial_state.active == serial) serial_state.active = NULL;
     serial_unlock_global();
 
-    if(serial_state.app_registered) {
-        /* Unregister is async: the Bluedroid task may still be dispatching
-         * events that captured this instance pointer at handler entry. Wait
-         * for ESP_GATTS_UNREG_EVT (the last event for this gatts_if) before
-         * freeing, or the phone disconnecting mid-teardown is a use-after-free. */
-        if(!serial_state.unreg_sem) {
-            serial_state.unreg_sem = xSemaphoreCreateBinary();
-        }
-        if(serial_state.unreg_sem) {
-            xSemaphoreTake(serial_state.unreg_sem, 0); /* drain stale give */
-        }
-        esp_ble_gatts_app_unregister(serial->gatts_if);
-        serial_state.app_registered = false;
-        if(serial_state.unreg_sem &&
-           xSemaphoreTake(serial_state.unreg_sem, pdMS_TO_TICKS(1000)) != pdTRUE) {
-            ESP_LOGW(TAG, "GATTS unregister confirm timed out");
-        }
+    /* Terminate an open connection: the DISCONNECT event arrives later on the
+     * host task and is ignored (active already NULL). */
+    serial_lock(serial);
+    bool connected = serial->connected;
+    uint16_t conn_handle = serial->conn_handle;
+    serial_unlock(serial);
+    if(connected) {
+        ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
     }
 
     if(serial->mutex) vSemaphoreDelete(serial->mutex);
@@ -1170,15 +863,17 @@ void ble_serial_free(BleSerial* serial) {
 }
 
 void ble_serial_reset_initialized(void) {
-    /* The global mutex is created lazily in ble_serial_init(). If the stack was
-     * never brought up (mutex still NULL), there is nothing to reset and taking
-     * the NULL mutex would assert in xQueueSemaphoreTake — just clear the flag. */
+    /* Called by the BT service after a full stack teardown: our services are
+     * gone with the host, so the next alloc must re-register them. */
     if(!serial_state.mutex) {
-        serial_state.initialized = false;
+        serial_state.services_registered = false;
         return;
     }
     serial_lock_global();
-    serial_state.initialized = false;
+    serial_state.services_registered = false;
+    serial_state.advertising = false;
+    serial_state.advertising_requested = false;
+    serial_state.raw_adv_len = 0;
     serial_unlock_global();
 }
 
@@ -1214,13 +909,12 @@ void ble_serial_set_event_callback(
     serial->bytes_ready = buff_size;
     serial_unlock(serial);
 
-    /* Update flow control characteristic (big-endian, like STM32) */
-    if(serial->handle_table[IDX_FLOW_VAL] && serial->connected) {
-        uint32_t flow_be = __builtin_bswap32((uint32_t)buff_size);
-        esp_ble_gatts_set_attr_value(serial->handle_table[IDX_FLOW_VAL], sizeof(flow_be), (uint8_t*)&flow_be);
-        esp_ble_gatts_send_indicate(serial->gatts_if, serial->conn_id,
-            serial->handle_table[IDX_FLOW_VAL], sizeof(flow_be), (uint8_t*)&flow_be, false);
-    }
+    /* Update flow control characteristic (big-endian, like STM32) and
+     * re-notify all subscribed peers. */
+    serial_lock_global();
+    serial_state.flow_value_be = __builtin_bswap32((uint32_t)buff_size);
+    serial_unlock_global();
+    ble_gatts_chr_updated(h_flow);
 }
 
 bool ble_serial_tx(BleSerial* serial, uint8_t* data, uint16_t size) {
@@ -1228,56 +922,51 @@ bool ble_serial_tx(BleSerial* serial, uint8_t* data, uint16_t size) {
 
     serial_lock(serial);
     bool connected = serial->connected;
-    uint16_t conn_id = serial->conn_id;
-    esp_gatt_if_t gatt_if = serial->gatts_if;
-    uint16_t tx_handle = serial->handle_table[IDX_TX_VAL];
+    uint16_t conn_handle = serial->conn_handle;
     serial_unlock(serial);
 
-    if(!connected || !tx_handle) return false;
+    if(!connected || !h_tx) return false;
 
-    /* Send as indication */
-    esp_err_t err = esp_ble_gatts_send_indicate(gatt_if, conn_id, tx_handle, size, data, true);
-    return err == ESP_OK;
+    /* Send as an indication. The client's confirm arrives as
+     * BLE_GAP_EVENT_NOTIFY_TX (status BLE_HS_EDONE) -> DataSent. */
+    struct os_mbuf* om = ble_hs_mbuf_from_flat(data, size);
+    if(!om) return false;
+    int rc = ble_gatts_indicate_custom(conn_handle, h_tx, om);
+    return rc == 0;
 }
 
 void ble_serial_set_rpc_active(BleSerial* serial, FuriHalBtSerialRpcStatus status) {
     if(!serial) return;
 
-    /* RPC Status is sent as native LE uint32_t (no byte-swap), matching STM32 behavior.
-     * Flow Control uses big-endian (REVERSE_BYTES_U32 on STM32), but RPC Status does not. */
-    uint32_t val = (uint32_t)status;
-    if(serial->handle_table[IDX_RPC_VAL]) {
-        esp_ble_gatts_set_attr_value(serial->handle_table[IDX_RPC_VAL], sizeof(val), (uint8_t*)&val);
-        if(serial->connected) {
-            esp_ble_gatts_send_indicate(serial->gatts_if, serial->conn_id,
-                serial->handle_table[IDX_RPC_VAL], sizeof(val), (uint8_t*)&val, false);
-        }
-    }
+    /* RPC Status is sent as native LE uint32 (no byte-swap), matching STM32
+     * behavior. Flow Control uses big-endian, but RPC Status does not. */
+    serial_lock_global();
+    serial_state.rpc_value = (uint32_t)status;
+    serial_unlock_global();
+    ble_gatts_chr_updated(h_rpc);
 }
 
 void ble_serial_notify_buffer_is_empty(BleSerial* serial) {
     if(!serial) return;
 
-    /* Match STM32: only send flow control update when buffer was fully consumed */
+    /* Match STM32: only send flow control update when buffer was fully
+     * consumed */
     serial_lock(serial);
     bool was_empty = (serial->bytes_ready == 0);
     if(was_empty) {
         serial->bytes_ready = serial->buff_size;
     }
-    bool connected = serial->connected;
-    uint16_t buff_size = serial->buff_size;
     serial_unlock(serial);
 
-    if(was_empty && connected && serial->handle_table[IDX_FLOW_VAL]) {
-        uint32_t flow_be = __builtin_bswap32((uint32_t)buff_size);
-        esp_ble_gatts_set_attr_value(serial->handle_table[IDX_FLOW_VAL], sizeof(flow_be), (uint8_t*)&flow_be);
-        esp_ble_gatts_send_indicate(serial->gatts_if, serial->conn_id,
-            serial->handle_table[IDX_FLOW_VAL], sizeof(flow_be), (uint8_t*)&flow_be, false);
+    if(was_empty) {
+        serial_lock_global();
+        serial_state.flow_value_be = __builtin_bswap32((uint32_t)serial->buff_size);
+        serial_unlock_global();
+        ble_gatts_chr_updated(h_flow);
     }
 }
 
 bool ble_serial_start_advertising(void) {
-    ESP_LOGI(TAG, "ble_serial_start_advertising called, active=%p", (void*)serial_state.active);
     bool accepted = false;
     serial_lock_global();
     if(serial_state.active) {
@@ -1288,7 +977,6 @@ bool ble_serial_start_advertising(void) {
         ESP_LOGW(TAG, "ble_serial_start_advertising: no active instance!");
     }
     serial_unlock_global();
-    ESP_LOGI(TAG, "ble_serial_start_advertising returning %d", accepted);
     return accepted;
 }
 
@@ -1296,24 +984,22 @@ void ble_serial_stop_advertising(void) {
     serial_lock_global();
     serial_state.advertising_requested = false;
     if(serial_state.advertising) {
-        esp_ble_gap_stop_advertising();
+        ble_gap_adv_stop();
         serial_state.advertising = false;
     }
     serial_unlock_global();
 }
 
 bool ble_serial_is_advertising(void) {
-    if(!serial_state.initialized || !serial_state.mutex) return false;
     bool adv = false;
     serial_lock_global();
-    adv = serial_state.advertising_requested && serial_state.active &&
-          !serial_state.active->connected;
+    adv = serial_state.advertising_requested && serial_state.advertising &&
+          serial_state.active && !serial_state.active->connected;
     serial_unlock_global();
     return adv;
 }
 
 bool ble_serial_is_active(void) {
-    if(!serial_state.initialized || !serial_state.mutex) return false;
     bool active = false;
     serial_lock_global();
     active = serial_state.active != NULL;
@@ -1322,18 +1008,14 @@ bool ble_serial_is_active(void) {
 }
 
 bool ble_serial_remove_pairing(void) {
-    if(!serial_state.initialized) return false;
-    int count = esp_ble_get_bond_device_num();
-    if(count <= 0) return true;
-    esp_ble_bond_dev_t* devs = calloc(count, sizeof(esp_ble_bond_dev_t));
-    if(!devs) return false;
-    int req = count;
-    esp_err_t err = esp_ble_get_bond_device_list(&req, devs);
-    if(err != ESP_OK) { free(devs); return false; }
+    /* Remove all bonds known to the NimBLE store (NVS-persisted). */
+    ble_addr_t peers[8];
+    int num_peers = 0;
+    int rc = ble_store_util_bonded_peers(peers, &num_peers, 8);
+    if(rc != 0 || num_peers <= 0) return true;
     bool ok = true;
-    for(int i = 0; i < req; i++) {
-        if(esp_ble_remove_bond_device(devs[i].bd_addr) != ESP_OK) ok = false;
+    for(int i = 0; i < num_peers; i++) {
+        if(ble_gap_unpair(&peers[i]) != 0) ok = false;
     }
-    free(devs);
     return ok;
 }

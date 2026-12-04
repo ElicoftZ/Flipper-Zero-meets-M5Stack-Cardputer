@@ -6,11 +6,13 @@
 #include "boards/board.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 
 #include <esp_adc/adc_cali.h>
 #include <esp_adc/adc_cali_scheme.h>
 #include <esp_adc/adc_oneshot.h>
+#include <esp_bt.h>
 #include <esp_err.h>
 #include <esp_log.h>
 #include <esp_sleep.h>
@@ -406,6 +408,9 @@ bool furi_hal_power_is_charging(void) {
 }
 
 bool furi_hal_power_is_charging_done(void) {
+    if(furi_hal_bq25896_is_present()) {
+        return furi_hal_bq25896_is_charging_done();
+    }
     if(!furi_hal_power.has_battery_reading) {
         return false;
     }
@@ -462,11 +467,28 @@ uint32_t furi_hal_power_get_uptime_sec(void) {
     return (uint32_t)(esp_timer_get_time() / 1000000LL);
 }
 
+static atomic_uint furi_hal_power_g0_wake;
+
+bool furi_hal_power_take_g0_wake(void) {
+    return atomic_exchange_explicit(&furi_hal_power_g0_wake, 0, memory_order_relaxed) != 0;
+}
+
 bool furi_hal_power_light_sleep(void) {
     /* Inhibit while USB is connected: keep the console / flashing port alive and
      * avoid re-enumerating the USB-Serial-JTAG on every sleep/wake cycle. */
     furi_hal_power_refresh_sample();
     if(furi_hal_power_is_usb_present()) return false;
+
+    /* Never light-sleep while the BLE controller is initialised. This build
+     * leaves CONFIG_BT_CTRL_MODEM_SLEEP off, so the controller's PHY/baseband is
+     * not parked for sleep and its state is lost across esp_light_sleep_start():
+     * the stack can assert or wedge on wake, which is the reported "slept a long
+     * time, then frozen". Bluetooth is enabled by default, so in practice the
+     * device now stays awake (idle-dimmed) rather than risking a hang; turning
+     * Bluetooth off in Settings brings light sleep back. Every other radio path
+     * in this tree already gates on this same controller status before touching
+     * the radio -- the sleep path was the one place that did not. */
+    if(esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE) return false;
 
     /* Backlight fully OFF for sleep — bypass the readable-idle floor clamp in
      * furi_hal_display_set_backlight() (which never goes below ~86%). */
@@ -478,9 +500,21 @@ bool furi_hal_power_light_sleep(void) {
      *  - keyboard controller INT (active low) → any key wakes.
      *  - BOOT / power button (active low) → reliable hardware force-wake fallback
      *    if the keyboard-INT path ever misbehaves.
-     *  - timer watchdog → bounds each sleep chunk; also force-wakes after
-     *    LS_MAX_SLEEP even if every GPIO wake path fails, so the device can never
-     *    get stuck asleep. */
+     *  - timer watchdog → bounds each sleep chunk so the loop re-checks USB
+     *    presence; any GPIO wake breaks out, so the device can never stay
+     *    asleep while a wake source is armed. */
+#ifdef KB_PIN_INT
+    /* The TCA8418 INT line is open-drain and no furi_hal GPIO init claims it,
+     * so give it input + pull-up first — otherwise the pin floats and the
+     * low-level wake either fires instantly or never registers a keypress. */
+    const gpio_config_t kb_int_cfg = {
+        .pin_bit_mask = 1ULL << KB_PIN_INT,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    gpio_config(&kb_int_cfg);
+    gpio_wakeup_enable((gpio_num_t)KB_PIN_INT, GPIO_INTR_LOW_LEVEL);
+#endif
     gpio_wakeup_enable((gpio_num_t)BOARD_PIN_BUTTON_BOOT, GPIO_INTR_LOW_LEVEL);
     esp_sleep_enable_gpio_wakeup();
 
@@ -490,7 +524,14 @@ bool furi_hal_power_light_sleep(void) {
         esp_sleep_enable_timer_wakeup(LS_WATCHDOG_US);
         if(esp_light_sleep_start() != ESP_OK) break; /* couldn't sleep → bail out */
         cause = esp_sleep_get_wakeup_cause();
-        if(cause != ESP_SLEEP_WAKEUP_TIMER) break; /* GPIO (BOOT) → real wake */
+        if(cause != ESP_SLEEP_WAKEUP_TIMER) {
+            /* G0 also controls the lock screen while awake. Leave the current
+             * press to the wake path and let the input service rearm on release. */
+            if(cause == ESP_SLEEP_WAKEUP_GPIO && gpio_get_level(BOARD_PIN_BUTTON_BOOT) == 0) {
+                atomic_store_explicit(&furi_hal_power_g0_wake, 1, memory_order_relaxed);
+            }
+            break;
+        }
         furi_hal_power_refresh_sample();
         if(furi_hal_power_is_usb_present()) break; /* plugged in → wake */
     } while(1);

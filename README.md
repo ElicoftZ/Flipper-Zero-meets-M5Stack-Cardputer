@@ -177,6 +177,16 @@ SD-card file browser with tabs per media type: Favorites, Sub-GHz, NFC, LF-RFID,
 ### ⚙ Settings & General
 Bluetooth, backlight, clock, dolphin/passport, expansion port, input, notification, power, storage, system info, factory reset. Animated dolphin desktop on idle. File-pack manifest at `/ext/Manifest` (qFlipper-style asset list — its presence suppresses the "No DB" boot animation).
 
+The Dolphin Passport shows the device name. Change it in **Momentum → Misc → Device Name**. Firmware actions that count as deeds award XP, which determines level, and can improve mood. The **Dolphin Sad Timer** controls how quickly mood declines with inactivity. **Momentum → Dolphin** shows the current level, XP and mood and lets you adjust XP and mood.
+
+On Cardputer ADV, press **G0** on the desktop to lock it. Press **G0** again to unlock or open the credential prompt. Any keyboard key still wakes the display from light sleep, and a G0 press used to wake the display leaves the lock state as it was. In **Settings → Desktop**, choose a password or a 4–10 digit PIN. Type either one on the keyboard and press **Enter**. Credential protection starts off. **Momentum → Interface → Lockscreen** provides **Lock On Boot**.
+
+Enter a new password or PIN twice, write down the recovery code, then choose **Yes** to save. If you forget the credential, hold **G0** on the lock screen and enter the three letters and three digits. A correct recovery code unlocks the desktop and removes the credential. After 10 incorrect recovery attempts, use the regular password or PIN. For a credential set by an older build, change it in Desktop settings to generate a recovery code.
+
+The welcome tour plays once on the first desktop boot, even without an SD card. Press **Enter** or **Right** to advance, **Left** to go back, or **Back** to skip. Replay it without rebooting from **Momentum → Misc → Show Momentum Intro**. In the Momentum Control Center grid, hold **Enter** on the brightness icon to open **Sound & Display**.
+
+To change the desktop animation, place a pack in `asset_packs/<pack>/Anims` on the SD card, then select it in **Momentum → Interface → Graphics → Asset Pack** and exit to apply it. The included [Cardputer Night pack](sdcard/asset_packs/Cardputer_Night/Anims) contains two example animations, one with compiled `.bm` frames and the other with 1-bit `.png` frames.
+
 ---
 
 ## How to Flash
@@ -184,8 +194,7 @@ Bluetooth, backlight, clock, dolphin/passport, expansion port, input, notificati
 ### Method 1: Web Flasher (Easiest)
 
 Connect your Cardputer over USB and use the online flasher in a Chrome/Edge browser:
-# (Coming soon)
- 👉 **[Flash via Browser]**  
+See the [Web Flasher guide](webflasher/README.md) for Beta and Stable builds, optional-app sizing, and dual-boot slot checks.
 
 ### Method 2: Flash the Merged Binary Directly
 
@@ -293,5 +302,8 @@ The firmware requires specific asset files to run Flipper Zero apps:
 * **[Sor3nt](https://github.com/Sor3nt/Flipper-Zero-ESP32-Port)** for the original Flipper Zero port for ESP32.
 * **[0xhalloween](https://github.com/0xhalloween/Flipper-Zero-ESP32-ADV)** for adding the M5Stack Cardputer support.
 * **Flipper Devices Inc.** for the original firmware and application framework.
+
+For the full attribution list — project lineage, ported projects, per-app authors and
+every bundled third-party library with its license — see **[CREDITS.md](CREDITS.md)**.
 
 

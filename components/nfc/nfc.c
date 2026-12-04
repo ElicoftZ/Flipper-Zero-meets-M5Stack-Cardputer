@@ -47,6 +47,7 @@ struct Nfc {
     NfcCommState comm_state;
     NfcConfigurationState config_state;
     NfcMode mode;
+    bool hal_acquired;
 
     uint32_t fdt_listen_fc;
     uint32_t mask_rx_time_fc;
@@ -169,12 +170,33 @@ static int32_t nfc_worker_listener(void* context) {
     return 0;
 }
 
+/* Bounded wait for the FDT (block-TX) guard timer. These loops used to wait
+ * FOREVER for the timer flag; any lost flag parked the poller for good. 200 ms
+ * is far above the longest real FDT delay, so a genuine expiry is always seen. */
+#define NFC_BLOCK_TX_WAIT_TIMEOUT_MS (200u)
+
+static void nfc_poller_wait_block_tx_expired(void) {
+    uint32_t deadline = furi_get_tick() + NFC_BLOCK_TX_WAIT_TIMEOUT_MS;
+    while(furi_hal_nfc_timer_block_tx_is_running()) {
+        FuriHalNfcEvent event =
+            furi_hal_nfc_poller_wait_event(NFC_BLOCK_TX_WAIT_TIMEOUT_MS);
+        if(event & FuriHalNfcEventTimerBlockTxExpired) return;
+        if(event == FuriHalNfcEventTimeout && (int32_t)(furi_get_tick() - deadline) >= 0) {
+            FURI_LOG_W(TAG, "Block TX timer wait timed out");
+            furi_hal_nfc_timer_block_tx_stop();
+            return;
+        }
+    }
+}
+
 bool nfc_worker_poller_start_handler(Nfc* instance) {
     furi_hal_nfc_poller_field_on();
     if(instance->guard_time_us) {
         furi_hal_nfc_timer_block_tx_start_us(instance->guard_time_us);
-        FuriHalNfcEvent event = furi_hal_nfc_poller_wait_event(FURI_HAL_NFC_EVENT_WAIT_FOREVER);
-        furi_assert(event & FuriHalNfcEventTimerBlockTxExpired);
+        /* Bounded: do not furi_assert on the flag - a stale or missed timer
+         * flag must not crash or park the worker; the guard time only spaces
+         * out the first REQA. */
+        nfc_poller_wait_block_tx_expired();
     }
     instance->poller_state = NfcPollerStateReady;
 
@@ -241,19 +263,33 @@ static int32_t nfc_worker_poller(void* context) {
     return 0;
 }
 
-Nfc* nfc_alloc(void) {
-    furi_check(furi_hal_nfc_acquire() == FuriHalNfcErrorNone);
+bool nfc_acquire(Nfc* instance) {
+    furi_check(instance);
 
+    if(instance->hal_acquired) return true;
+    if(furi_hal_nfc_acquire() != FuriHalNfcErrorNone) return false;
+
+    instance->hal_acquired = true;
+    return true;
+}
+
+Nfc* nfc_alloc(void) {
     Nfc* instance = malloc(sizeof(Nfc));
+    if(!instance) return NULL; /* out of RAM */
+    instance->hal_acquired = false;
     instance->state = NfcStateIdle;
     instance->comm_state = NfcCommStateIdle;
     instance->config_state = NfcConfigurationStateIdle;
 
-    instance->worker_thread = furi_thread_alloc();
-    furi_thread_set_name(instance->worker_thread, "NfcWorker");
-    furi_thread_set_context(instance->worker_thread, instance);
-    furi_thread_set_priority(instance->worker_thread, FuriThreadPriorityHighest);
-    furi_thread_set_stack_size(instance->worker_thread, 8 * 1024);
+    /* The worker (8 KB stack) is created on first use by nfc_start(): the start
+     * menu never needs it, and on this no-PSRAM board 8 KB is most of what is
+     * left once the BLE stack is resident. */
+    instance->worker_thread = NULL;
+
+    /* The module is hot-pluggable: a failed acquire is a normal state, not a
+     * reason to abort. nfc_scene_start polls and calls nfc_acquire() again
+     * once the unit answers. */
+    nfc_acquire(instance);
 
     return instance;
 }
@@ -262,10 +298,16 @@ void nfc_free(Nfc* instance) {
     furi_check(instance);
     furi_check(instance->state == NfcStateIdle);
 
-    furi_thread_free(instance->worker_thread);
+    if(instance->worker_thread) {
+        furi_thread_free(instance->worker_thread);
+    }
+
+    const bool hal_acquired = instance->hal_acquired;
     free(instance);
 
-    furi_hal_nfc_release();
+    if(hal_acquired) {
+        furi_hal_nfc_release();
+    }
 }
 
 void nfc_config(Nfc* instance, NfcMode mode, NfcTech tech) {
@@ -314,12 +356,23 @@ void nfc_set_mask_receive_time_fc(Nfc* instance, uint32_t mask_rx_time_fc) {
 
 void nfc_start(Nfc* instance, NfcEventCallback callback, void* context) {
     furi_check(instance);
-    furi_check(instance->worker_thread);
     furi_check(callback);
     furi_check(instance->config_state == NfcConfigurationStateDone);
 
     instance->callback = callback;
     instance->context = context;
+    if(!instance->worker_thread) {
+        instance->worker_thread = furi_thread_alloc_ex(
+            "NfcWorker", 8 * 1024, nfc_worker_poller, instance);
+        if(!instance->worker_thread) {
+            /* Out of contiguous RAM: report it instead of faulting later in
+             * furi_thread_start(). */
+            NfcEvent event = {.type = NfcEventTypeUserAbort};
+            callback(event, context);
+            return;
+        }
+        furi_thread_set_priority(instance->worker_thread, FuriThreadPriorityHighest);
+    }
     if(instance->mode == NfcModePoller) {
         furi_thread_set_callback(instance->worker_thread, nfc_worker_poller);
     } else {
@@ -377,8 +430,26 @@ static NfcError nfc_poller_trx_state_machine(Nfc* instance, uint32_t fwt_fc) {
     FuriHalNfcEvent event = 0;
     NfcError error = NfcErrorNone;
 
+    /* Bounded: the state machine used to wait FOREVER for RxStart/RxEnd. A
+     * single lost or unexpected event flag (esp_timer task racing the worker,
+     * chip in an unexpected state) then parked the poller forever and the app
+     * sat on the read popup for good. Cap the whole exchange at 100 ms - any
+     * real response arrives within one FWT (a few ms) - and time out cleanly. */
+    const uint32_t deadline = furi_get_tick() + 100;
+
     while(true) {
-        event = furi_hal_nfc_poller_wait_event(FURI_HAL_NFC_EVENT_WAIT_FOREVER);
+        event = furi_hal_nfc_poller_wait_event(50);
+        if(event == FuriHalNfcEventTimeout) {
+            if((int32_t)(furi_get_tick() - deadline) >= 0) {
+                FURI_LOG_W(TAG, "TRX state machine timeout");
+                error = NfcErrorTimeout;
+                furi_hal_nfc_timer_fwt_stop();
+                furi_hal_nfc_timer_block_tx_stop();
+                instance->comm_state = NfcCommStateReadyTx;
+                break;
+            }
+            continue;
+        }
         if(event & FuriHalNfcEventTimerBlockTxExpired) {
             if(instance->comm_state == NfcCommStateWaitBlockTxTimer) {
                 instance->comm_state = NfcCommStateReadyTx;
@@ -438,11 +509,7 @@ NfcError nfc_iso14443a_poller_trx_custom_parity(
     FuriHalNfcError error = FuriHalNfcErrorNone;
     do {
         furi_hal_nfc_trx_reset();
-        while(furi_hal_nfc_timer_block_tx_is_running()) {
-            FuriHalNfcEvent event =
-                furi_hal_nfc_poller_wait_event(FURI_HAL_NFC_EVENT_WAIT_FOREVER);
-            if(event & FuriHalNfcEventTimerBlockTxExpired) break;
-        }
+        nfc_poller_wait_block_tx_expired();
         bit_buffer_write_bytes_with_parity(
             tx_buffer, instance->tx_buffer, sizeof(instance->tx_buffer), &instance->tx_bits);
         error =
@@ -491,11 +558,7 @@ NfcError
     FuriHalNfcError error = FuriHalNfcErrorNone;
     do {
         furi_hal_nfc_trx_reset();
-        while(furi_hal_nfc_timer_block_tx_is_running()) {
-            FuriHalNfcEvent event =
-                furi_hal_nfc_poller_wait_event(FURI_HAL_NFC_EVENT_WAIT_FOREVER);
-            if(event & FuriHalNfcEventTimerBlockTxExpired) break;
-        }
+        nfc_poller_wait_block_tx_expired();
         error =
             furi_hal_nfc_poller_tx(bit_buffer_get_data(tx_buffer), bit_buffer_get_size(tx_buffer));
         if(error != FuriHalNfcErrorNone) {
@@ -556,11 +619,7 @@ NfcError nfc_iso14443a_poller_trx_short_frame(
     FuriHalNfcError error = FuriHalNfcErrorNone;
     do {
         furi_hal_nfc_trx_reset();
-        while(furi_hal_nfc_timer_block_tx_is_running()) {
-            FuriHalNfcEvent event =
-                furi_hal_nfc_poller_wait_event(FURI_HAL_NFC_EVENT_WAIT_FOREVER);
-            if(event & FuriHalNfcEventTimerBlockTxExpired) break;
-        }
+        nfc_poller_wait_block_tx_expired();
         error = furi_hal_nfc_iso14443a_poller_trx_short_frame(short_frame);
         if(error != FuriHalNfcErrorNone) {
             FURI_LOG_D(TAG, "Failed in poller TX");
@@ -603,11 +662,7 @@ NfcError nfc_iso14443a_poller_trx_sdd_frame(
     FuriHalNfcError error = FuriHalNfcErrorNone;
     do {
         furi_hal_nfc_trx_reset();
-        while(furi_hal_nfc_timer_block_tx_is_running()) {
-            FuriHalNfcEvent event =
-                furi_hal_nfc_poller_wait_event(FURI_HAL_NFC_EVENT_WAIT_FOREVER);
-            if(event & FuriHalNfcEventTimerBlockTxExpired) break;
-        }
+        nfc_poller_wait_block_tx_expired();
         error = furi_hal_nfc_iso14443a_tx_sdd_frame(
             bit_buffer_get_data(tx_buffer), bit_buffer_get_size(tx_buffer));
         if(error != FuriHalNfcErrorNone) {

@@ -8,22 +8,6 @@ partition table + app), flash at offset **`0x0`**.
 Built: 2026-07-11
 
 ## New in this build (2026-07-11)
-- **Random device name on first boot** — each unit picks a name from a built-in
-  pool (1000+ names) the first time it boots, shown as the device name in the
-  menu header, Bluetooth advertising and CLI. The pick is saved to **five hidden
-  files scattered across the SD card** plus an RTC cache and **self-heals** — if
-  a few are deleted the rest are restored on the next boot, and the name **carries
-  across firmware upgrades** (flashing doesn't touch the SD). Renaming via the
-  Name settings still overrides it.
-- **Cardputer Standard keyboard fix** — a Standard (v1.0/v1.1) unit could
-  permanently lose its keyboard after a reboot if hardware detection ever
-  mis-cached it as an ADV. Detection is now authoritative and **self-recovers**:
-  an affected unit gets its matrix keyboard back on the first boot of this build.
-- **Battery Info is alive** — the battery screen now reacts to USB (charging face
-  on plug/unplug), shows live voltage/percentage refreshed every second, and the
-  temperature tile reads the **live ESP32-S3 chip temperature** (this board has no
-  fuel-gauge IC, so that's the SoC temp, not the cell's — true battery current is
-  still unavailable).
 - **NFC over Grove — detection fixed** — the NFC HAL is now a pluggable I2C
   backend layer that auto-detects a module on the Grove port: a **PN532 (@0x24)**
   is recognized again (a regression that made it read "unavailable" is fixed),

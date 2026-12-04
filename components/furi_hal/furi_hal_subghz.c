@@ -4,15 +4,18 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <driver/gpio.h>
 #include <driver/rmt_tx.h>
 #include <esp_attr.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <furi.h>
 #include <furi_hal_spi.h>
+#include <furi_hal_spi_bus.h>
 #include <furi_hal_resources.h>
 #include <cc1101.h>
 #include "boards/board.h"
+#include "furi_hal_diag.h"
 
 static const char* TAG = "FuriHalSubGhz";
 
@@ -114,6 +117,10 @@ static FuriHalSubGhzContext furi_hal_subghz = {
 #define FURI_HAL_SUBGHZ_RMT_MAX_DURATION_TICKS (UINT16_MAX)
 
 static volatile uint32_t furi_hal_subghz_rx_irq_count = 0;
+static bool subghz_u219_cap = false;
+static uint16_t subghz_legacy_csn = UINT16_MAX;
+static uint16_t subghz_legacy_gdo0 = UINT16_MAX;
+static FuriHalSubGhzPath subghz_current_path = FuriHalSubGhzPathIsolate;
 
 static void furi_hal_subghz_capture_gpio_callback(void* context) {
     UNUSED(context);
@@ -392,8 +399,22 @@ static bool furi_hal_subghz_probe_read(FuriHalSubGhzProbe* probe, bool reset_rad
     probe->version = cc1101_get_version(&furi_hal_spi_bus_handle_subghz);
     furi_hal_spi_release(&furi_hal_spi_bus_handle_subghz);
 
-    return (probe->partnumber != 0x00 && probe->partnumber != 0xFF) ||
-           (probe->version != 0x00 && probe->version != 0xFF);
+    /* CC1101 reports chip version 0x14. Accepting any byte that is not
+     * 0x00/0xFF let a floating, contended or half-powered bus pass, which is
+     * what latched the wrong pinout on a single bad read. */
+    static int last_sig = -1;
+    const int sig = (probe->partnumber << 8) | probe->version;
+    if(sig != last_sig) {
+        last_sig = sig;
+        fw_diag_log(
+            "SG probe part=%02X ver=%02X st=%02X rst=%02X",
+            probe->partnumber,
+            probe->version,
+            probe->status.raw,
+            probe->reset_status.raw);
+    }
+
+    return probe->version == 0x14;
 }
 
 static void furi_hal_subghz_log_probe(const FuriHalSubGhzProbe* probe, bool connected) {
@@ -457,6 +478,86 @@ const GpioPin* furi_hal_subghz_get_data_gpio(void) {
     return &gpio_cc1101_g0;
 }
 
+static void furi_hal_subghz_deselect_spi3_others(void) {
+#if defined(BOARD_SUBGHZ_SPI_HOST)
+    /* Drive GPIO6 (NFC_CS / NRF24_CSN) and GPIO12 (SD_CS) HIGH so other SPI3
+     * devices do not interfere during CC1101 probing. Use gpio_set_level +
+     * gpio_set_direction to preserve any existing SPI peripheral CS routing. */
+    gpio_set_level(GPIO_NUM_6, 1);
+    gpio_set_direction(GPIO_NUM_6, GPIO_MODE_OUTPUT);
+    gpio_set_level(GPIO_NUM_12, 1);
+    gpio_set_direction(GPIO_NUM_12, GPIO_MODE_OUTPUT);
+#endif
+}
+
+static bool furi_hal_subghz_probe_auto(FuriHalSubGhzProbe* probe, bool log_result) {
+    if(subghz_legacy_csn == UINT16_MAX) {
+        subghz_legacy_csn = gpio_ext_pa4.pin;
+        subghz_legacy_gdo0 = gpio_cc1101_g0.pin;
+    }
+
+    furi_hal_subghz_deselect_spi3_others();
+
+    /* The probe deinits and re-inits the CC1101 on the SPI3 host, which the SD
+     * card and NRF24 share. furi_hal_spi_acquire() takes this same recursive
+     * global lock around every transaction precisely so multi-transaction
+     * sequences cannot be time-sliced against furi_hal_sd.c; a bare
+     * spi_bus_remove_device() here bypassed it and could run while an SD write
+     * was in flight. The lock is recursive, so probe_read's acquire nests. */
+    furi_hal_spi_bus_lock();
+
+    /* 1. Legacy Cardputer-ADV / configured module pins first. Probing the U219
+     * pinout first drives this board's GDO0 (GPIO5) as chip select against the
+     * module's output, and an ambiguous read could then latch the cap path,
+     * driving GPIO13 (the real CSN) as a push-pull output and leaving the radio
+     * dead until reboot. */
+    furi_hal_spi_bus_handle_deinit(&furi_hal_spi_bus_handle_subghz);
+    gpio_ext_pa4.pin = subghz_legacy_csn;
+    gpio_cc1101_g0.pin = subghz_legacy_gdo0;
+    furi_hal_spi_bus_handle_init(&furi_hal_spi_bus_handle_subghz);
+    if(furi_hal_subghz_probe_read(probe, true)) {
+        subghz_u219_cap = false;
+        furi_hal_spi_bus_unlock();
+        if(log_result) {
+            furi_hal_subghz_log_probe(probe, true);
+        }
+        return true;
+    }
+
+#if defined(BOARD_SUBGHZ_SPI_HOST)
+    /* 2. M5Stack Cap CC1101 & NFC (SKU: U219): CSN=GPIO5, GDO0=GPIO15, RF_SW0=GPIO13 */
+    furi_hal_spi_bus_handle_deinit(&furi_hal_spi_bus_handle_subghz);
+    gpio_ext_pa4.pin = 5;
+    gpio_cc1101_g0.pin = 15;
+    furi_hal_spi_bus_handle_init(&furi_hal_spi_bus_handle_subghz);
+    if(furi_hal_subghz_probe_read(probe, true)) {
+        subghz_u219_cap = true;
+        subghz_current_path = FuriHalSubGhzPathIsolate;
+        static const GpioPin u219_sw0 = {.port = NULL, .pin = 13};
+        furi_hal_gpio_init_simple(&u219_sw0, GpioModeOutputPushPull);
+        furi_hal_subghz_set_path(FuriHalSubGhzPath433);
+        furi_hal_spi_bus_unlock();
+        if(log_result) {
+            ESP_LOGI(TAG, "Detected M5Stack U219 Cap CC1101 (CSN=5 GDO0=15 SW0=13)");
+            furi_hal_subghz_log_probe(probe, true);
+        }
+        return true;
+    }
+#endif
+
+    /* 3. Nothing answered: restore the configured pins before returning. */
+    furi_hal_spi_bus_handle_deinit(&furi_hal_spi_bus_handle_subghz);
+    gpio_ext_pa4.pin = subghz_legacy_csn;
+    gpio_cc1101_g0.pin = subghz_legacy_gdo0;
+    furi_hal_spi_bus_handle_init(&furi_hal_spi_bus_handle_subghz);
+    subghz_u219_cap = false;
+    furi_hal_spi_bus_unlock();
+    if(log_result) {
+        furi_hal_subghz_log_probe(probe, false);
+    }
+    return false;
+}
+
 void furi_hal_subghz_init(void) {
     /* Note: BOARD_PIN_PWR_EN is set in furi_hal_init_early() */
 
@@ -473,13 +574,43 @@ void furi_hal_subghz_init(void) {
 #endif
 
     FuriHalSubGhzProbe probe = {0};
-    furi_hal_spi_bus_handle_init(&furi_hal_spi_bus_handle_subghz);
-    furi_hal_subghz.connected = furi_hal_subghz_probe_read(&probe, true);
-    furi_hal_subghz_log_probe(&probe, furi_hal_subghz.connected);
+    furi_hal_subghz.connected = furi_hal_subghz_probe_auto(&probe, true);
     furi_hal_subghz.state = FuriHalSubGhzStateIdle;
 }
 
 bool furi_hal_subghz_is_connected(void) {
+    if(!furi_hal_subghz.connected) {
+        /* Hot-plug re-probe. Each pass deinits/reinits the CC1101 on the SPI3
+         * host shared with the SD card, so it is rate-limited and backs off:
+         * 500 ms doubling to a 5 s cap. On a stock device with no SubGHz module
+         * the old fixed 500 ms meant a permanent ~2 Hz teardown/rebuild. An
+         * explicit app entry bypasses this via furi_hal_subghz_reprobe(). */
+        static uint32_t last_probe_tick = 0;
+        static uint32_t probe_interval = 500;
+        uint32_t now = furi_get_tick();
+        if(last_probe_tick == 0 || (now - last_probe_tick) >= probe_interval) {
+            if(furi_hal_subghz.state != FuriHalSubGhzStateIdle) {
+                /* Radio busy (async rx/tx): keep the last known answer instead
+                 * of reporting the module as gone. */
+                last_probe_tick = now;
+                return furi_hal_subghz.connected;
+            }
+            last_probe_tick = now;
+            FuriHalSubGhzProbe probe = {0};
+            furi_hal_subghz.connected = furi_hal_subghz_probe_auto(&probe, true);
+            probe_interval = furi_hal_subghz.connected ? 500 :
+                             (probe_interval < 5000 ? probe_interval * 2 : 5000);
+        }
+    }
+    return furi_hal_subghz.connected;
+}
+
+bool furi_hal_subghz_reprobe(void) {
+    /* Ignore the backoff. Probing reinitializes the CC1101 pins and the SPI3
+     * device, so it must not run while the radio is doing something. */
+    if(furi_hal_subghz.state != FuriHalSubGhzStateIdle) return furi_hal_subghz.connected;
+    FuriHalSubGhzProbe probe = {0};
+    furi_hal_subghz.connected = furi_hal_subghz_probe_auto(&probe, true);
     return furi_hal_subghz.connected;
 }
 
@@ -598,6 +729,7 @@ void furi_hal_subghz_reset(void) {
     cc1101_reset(&furi_hal_spi_bus_handle_subghz);
     cc1101_write_reg(&furi_hal_spi_bus_handle_subghz, CC1101_IOCFG0, CC1101IocfgHighImpedance);
     furi_hal_spi_release(&furi_hal_spi_bus_handle_subghz);
+    subghz_current_path = FuriHalSubGhzPathIsolate;
     FuriHalSubGhzProbe probe = {0};
     furi_hal_subghz.connected = furi_hal_subghz_probe_read(&probe, false);
 }
@@ -701,6 +833,44 @@ uint32_t furi_hal_subghz_set_frequency(uint32_t value) {
 }
 
 void furi_hal_subghz_set_path(FuriHalSubGhzPath path) {
+    if(subghz_u219_cap) {
+        /* M5Stack U219 Cap RF switch: RF_SW0=GPIO13, RF_SW1=CC1101 GDO2 (IOCFG2)
+         * SW0=0, GDO2=0 (0x2F) -> 315 MHz
+         * SW0=0, GDO2=1 (0x6F) -> 433 MHz
+         * SW0=1, GDO2=1 (0x6F) -> 868/915 MHz */
+        static const GpioPin u219_sw0 = {.port = NULL, .pin = 13};
+        bool sw0_level = false;
+        uint8_t iocfg2 = CC1101IocfgHW;
+        switch(path) {
+        case FuriHalSubGhzPath315:
+            sw0_level = false;
+            iocfg2 = CC1101IocfgHW;
+            break;
+        case FuriHalSubGhzPath433:
+            sw0_level = false;
+            iocfg2 = CC1101IocfgHW | CC1101_IOCFG_INV;
+            break;
+        case FuriHalSubGhzPath868:
+            sw0_level = true;
+            iocfg2 = CC1101IocfgHW | CC1101_IOCFG_INV;
+            break;
+        default:
+            sw0_level = false;
+            iocfg2 = CC1101IocfgHW;
+            break;
+        }
+        bool changed = (path != subghz_current_path);
+        furi_hal_gpio_write(&u219_sw0, sw0_level);
+        furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
+        cc1101_write_reg(&furi_hal_spi_bus_handle_subghz, CC1101_IOCFG2, iocfg2);
+        furi_hal_spi_release(&furi_hal_spi_bus_handle_subghz);
+        if(changed) {
+            furi_delay_ms(10);
+            subghz_current_path = path;
+        }
+        return;
+    }
+
 #if defined(BOARD_PIN_CC1101_SW0) && defined(BOARD_PIN_CC1101_SW1) && \
     BOARD_PIN_CC1101_SW0 != UINT16_MAX && BOARD_PIN_CC1101_SW1 != UINT16_MAX
     /* T-Embed CC1101 band-select RF switch:
@@ -709,8 +879,7 @@ void furi_hal_subghz_set_path(FuriHalSubGhzPath path) {
      * SW1=H SW0=H → 434 MHz */
     static const GpioPin sw0 = {.port = NULL, .pin = BOARD_PIN_CC1101_SW0};
     static const GpioPin sw1 = {.port = NULL, .pin = BOARD_PIN_CC1101_SW1};
-    static FuriHalSubGhzPath current_path = FuriHalSubGhzPathIsolate;
-    bool changed = (path != current_path);
+    bool changed = (path != subghz_current_path);
     switch(path) {
     case FuriHalSubGhzPath315:
         furi_hal_gpio_write(&sw1, true);
@@ -732,7 +901,7 @@ void furi_hal_subghz_set_path(FuriHalSubGhzPath path) {
     if(changed) {
         /* 10ms settlement delay for antenna impedance matching */
         furi_delay_ms(10);
-        current_path = path;
+        subghz_current_path = path;
     }
 #else
     UNUSED(path);

@@ -42,6 +42,9 @@ FURI_NORETURN void furi_hal_power_reset(void);
  */
 bool furi_hal_power_light_sleep(void);
 
+/** Consume the flag for a G0 button held when the device woke from light sleep. */
+bool furi_hal_power_take_g0_wake(void);
+
 bool furi_hal_power_enable_otg(void);
 void furi_hal_power_disable_otg(void);
 bool furi_hal_power_check_otg_fault(void);

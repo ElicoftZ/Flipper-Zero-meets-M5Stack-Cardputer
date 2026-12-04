@@ -316,6 +316,7 @@ bool qflipper_bridge_start(void) {
     if(s_bridge) return true; /* already active */
 
     UsbRpcSrv* srv = malloc(sizeof(UsbRpcSrv));
+    if(!srv) return false;
     srv->event_q = furi_message_queue_alloc(16, sizeof(UsbRpcEvent));
     srv->session = NULL;
     srv->connected = false;
@@ -326,11 +327,24 @@ bool qflipper_bridge_start(void) {
 
     srv->rpc = furi_record_open(RECORD_RPC);
 
+    /* Allocate the worker thread before touching USB: on OOM we can then
+     * unwind cleanly instead of starting a NULL thread (furi_check abort)
+     * with the composite already installed. */
+    srv->thread = furi_thread_alloc_ex("QflipperBridge", 8192, qflipper_bridge_thread, srv);
+    if(!srv->thread) {
+        FURI_LOG_E(TAG, "bridge thread alloc failed");
+        furi_record_close(RECORD_RPC);
+        furi_message_queue_free(srv->event_q);
+        free(srv);
+        return false;
+    }
+
     /* Install the composite as a real Flipper Zero (0483:5740). Idempotent if
      * another consumer (USB-Storage) already installed it. */
     if(!furi_hal_usb_composite_install(0, 0, NULL, NULL)) {
         FURI_LOG_E(TAG, "composite_install failed");
         furi_record_close(RECORD_RPC);
+        furi_thread_free(srv->thread);
         furi_message_queue_free(srv->event_q);
         free(srv);
         return false;
@@ -341,7 +355,6 @@ bool qflipper_bridge_start(void) {
      * queue (drained once the thread starts). */
     furi_hal_cdc_set_callbacks(USB_RPC_CDC_ITF, &usb_rpc_cdc_callbacks, srv);
 
-    srv->thread = furi_thread_alloc_ex("QflipperBridge", 8192, qflipper_bridge_thread, srv);
     s_bridge = srv;
     furi_thread_start(srv->thread);
 
@@ -363,14 +376,9 @@ void qflipper_bridge_stop(void) {
     furi_thread_join(srv->thread);
     furi_thread_free(srv->thread);
 
-    /* Detach the RPC bridge but LEAVE the composite installed — exactly like
-     * USB-Storage, which only toggles its MSC function. The esp_tinyusb build
-     * here can't cleanly reinstall after furi_hal_usb_composite_uninstall()
-     * (tusb_teardown is a no-op), so uninstalling here would break the next
-     * Enable. The composite stays up until reboot; re-enabling just reattaches
-     * the CDC callbacks. */
-    furi_hal_cdc_set_callbacks(USB_RPC_CDC_ITF, NULL, NULL);
     usb_rpc_session_close(srv);
+    furi_hal_usb_composite_uninstall();
+    furi_hal_cdc_set_callbacks(USB_RPC_CDC_ITF, NULL, NULL);
     furi_record_close(RECORD_RPC);
 
     furi_message_queue_free(srv->event_q);

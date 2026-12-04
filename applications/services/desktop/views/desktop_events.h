@@ -12,6 +12,8 @@ typedef enum {
     DesktopMainEventOpenMenu,
     DesktopMainEventOpenDebug,
     DesktopMainEventOpenPowerOff,
+    DesktopMainEventOpenPassport,
+    DesktopMainEventCheckIntro,
 
     DesktopDummyEventOpenLeft,
     DesktopDummyEventOpenDown,
@@ -26,11 +28,15 @@ typedef enum {
     DesktopLockedEventUpdate,
     DesktopLockedEventShowPinInput,
     DesktopLockedEventDoorsClosed,
+    DesktopLockedEventCoversClosed,
+    DesktopLockedEventOpenPowerOff,
 
     DesktopPinInputEventResetWrongPinLabel,
     DesktopPinInputEventUnlocked,
     DesktopPinInputEventUnlockFailed,
     DesktopPinInputEventBack,
+    DesktopPinInputEventRecoveryLimit,
+    DesktopPinInputEventRecoveryError,
 
     DesktopPinTimeoutExit,
 
@@ -40,10 +46,12 @@ typedef enum {
     DesktopLockMenuEventQflipperToggle,
     DesktopLockMenuEventUsbStorage,
     DesktopLockMenuEventBluetoothToggle,
-    DesktopLockMenuEventBruce,
     DesktopLockMenuEventMeshClients,
     DesktopLockMenuEventBigFapToggle,
     DesktopLockMenuEventStatusLedToggle,
+    DesktopLockMenuEventDarkModeToggle,
+    DesktopLockMenuEventOpenDisplaySettings,
+    DesktopLockMenuEventLock,
 
     DesktopMeshClientsEventPair,
     DesktopMeshClientsEventRemove,
@@ -100,6 +108,8 @@ typedef enum {
     DesktopGlobalAfterAppFinished,
     DesktopGlobalAutoLock,
     DesktopGlobalApiUnlock,
+    DesktopGlobalLockButton,
+    DesktopGlobalRecoveryButton,
     DesktopGlobalSaveSettings,
     DesktopGlobalReloadSettings,
 } DesktopEvent;

@@ -27,24 +27,28 @@ typedef struct {
 static void infrared_progress_view_draw_callback(Canvas* canvas, void* _model) {
     InfraredProgressViewModel* model = (InfraredProgressViewModel*)_model;
 
-    uint8_t x = 0;
-    uint8_t y = 25;
-    uint8_t width = 63;
-    uint8_t height = 81;
+    /* This overlay was authored for the 64x128 portrait screen of the
+     * original Flipper: a 63x81 frame starting at y=25, which on this
+     * 128x64 landscape panel is cut off below the first row. Draw it as a
+     * wide card instead so the whole progress readout stays on screen. */
+    const uint8_t x = 8;
+    const uint8_t y = 4;
+    const uint8_t width = 112;
+    const uint8_t height = 56;
 
     elements_bold_rounded_frame(canvas, x, y, width, height);
 
     canvas_set_font(canvas, FontSecondary);
     elements_multiline_text_aligned(
         canvas,
-        x + 32,
-        y + 9,
+        x + width / 2,
+        y + 11,
         AlignCenter,
         AlignCenter,
         model->is_paused ? "Paused" : "Sending...");
 
-    float progress_value = (float)model->progress / model->progress_total;
-    elements_progress_bar(canvas, x + 4, y + 19, width - 7, progress_value);
+    const float progress_value = (float)model->progress / model->progress_total;
+    elements_progress_bar(canvas, x + 6, y + 19, width - 12, progress_value);
 
     char progress_string[16] = {0};
     if(model->is_paused) {
@@ -55,26 +59,19 @@ static void infrared_progress_view_draw_callback(Canvas* canvas, void* _model) {
             model->progress,
             model->progress_total);
     } else {
-        uint8_t percent_value = 100 * model->progress / model->progress_total;
+        const uint8_t percent_value = 100 * model->progress / model->progress_total;
         snprintf(progress_string, sizeof(progress_string), "%d%%", percent_value);
     }
     elements_multiline_text_aligned(
-        canvas, x + 33, y + 37, AlignCenter, AlignCenter, progress_string);
+        canvas, x + width / 2, y + 33, AlignCenter, AlignCenter, progress_string);
 
-    uint8_t buttons_x = x + (model->is_paused ? 10 : 14);
-    uint8_t buttons_y = y + (model->is_paused ? 46 : 50);
-
-    canvas_draw_icon(canvas, buttons_x + 0, buttons_y + 0, &I_Pin_back_arrow_10x8);
-    canvas_draw_str(canvas, buttons_x + 14, buttons_y + 8, model->is_paused ? "resume" : "stop");
-
-    canvas_draw_icon(canvas, buttons_x + 1, buttons_y + 10, &I_Ok_btn_9x9);
-    canvas_draw_str(canvas, buttons_x + 14, buttons_y + 17, model->is_paused ? "send 1" : "pause");
-
-    if(model->is_paused) {
-        canvas_draw_icon(canvas, buttons_x + 2, buttons_y + 21, &I_ButtonLeftSmall_3x5);
-        canvas_draw_icon(canvas, buttons_x + 7, buttons_y + 21, &I_ButtonRightSmall_3x5);
-        canvas_draw_str(canvas, buttons_x + 14, buttons_y + 26, "select");
-    }
+    elements_multiline_text_aligned(
+        canvas,
+        x + width / 2,
+        y + 46,
+        AlignCenter,
+        AlignCenter,
+        model->is_paused ? "back resume   ok send   select" : "back stop   ok pause");
 }
 
 bool infrared_progress_view_set_progress(InfraredProgressView* instance, uint16_t progress) {

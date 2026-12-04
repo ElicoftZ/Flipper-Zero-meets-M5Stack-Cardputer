@@ -3,6 +3,7 @@
 #include <applications.h>
 #include <assets_icons.h>
 #include <loader/loader.h>
+#include <locale/locale.h>
 
 #include "../desktop_i.h"
 #include "../views/desktop_events.h"
@@ -108,6 +109,9 @@ void desktop_scene_main_on_enter(void* context) {
     desktop_main_set_callback(main_view, desktop_scene_main_callback, desktop);
 
     view_dispatcher_switch_to_view(desktop->view_dispatcher, DesktopViewIdMain);
+    if(!desktop->intro_checked) {
+        view_dispatcher_send_custom_event(desktop->view_dispatcher, DesktopMainEventCheckIntro);
+    }
 }
 
 bool desktop_scene_main_on_event(void* context, SceneManagerEvent event) {
@@ -116,6 +120,14 @@ bool desktop_scene_main_on_event(void* context, SceneManagerEvent event) {
 
     if(event.type == SceneManagerEventTypeCustom) {
         switch(event.event) {
+        case DesktopMainEventCheckIntro:
+            if(!locale_language_is_set()) {
+                loader_start_detached_with_gui_error(desktop->loader, "language", NULL);
+            } else {
+                desktop_scene_slideshow_maybe_open(desktop);
+            }
+            consumed = true;
+            break;
         case DesktopMainEventOpenMenu: {
             Loader* loader = furi_record_open(RECORD_LOADER);
             loader_show_menu(loader);
@@ -141,6 +153,12 @@ bool desktop_scene_main_on_event(void* context, SceneManagerEvent event) {
 
         case DesktopMainEventOpenArchive:
             desktop_switch_to_app(desktop, &FLIPPER_ARCHIVE);
+            consumed = true;
+            break;
+
+        case DesktopMainEventOpenPassport:
+            /* Launched by registry path, which is how external apps resolve. */
+            loader_start_detached_with_gui_error(desktop->loader, "passport", NULL);
             consumed = true;
             break;
 
@@ -171,8 +189,14 @@ bool desktop_scene_main_on_event(void* context, SceneManagerEvent event) {
             consumed = true;
             break;
         case DesktopMainEventOpenFavoriteOkLong:
-            desktop_scene_main_start_favorite(
-                desktop, &desktop->settings.favorite_apps[FavoriteAppOkLong]);
+            if(desktop->settings.hold_ok_action == DesktopHoldOkActionControlCenter) {
+                scene_manager_next_scene(desktop->scene_manager, DesktopSceneLockMenu);
+            } else if(furi_hal_rtc_is_flag_set(FuriHalRtcFlagDebug)) {
+                animation_manager_new_idle_process(desktop->animation_manager);
+            } else {
+                desktop_scene_main_start_favorite(
+                    desktop, &desktop->settings.favorite_apps[FavoriteAppOkLong]);
+            }
             consumed = true;
             break;
 

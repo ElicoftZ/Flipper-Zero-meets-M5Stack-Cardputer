@@ -4,7 +4,7 @@ App(
     apptype=FlipperAppType.MENUEXTERNAL,
     entry_point="wlan_app",
     stack_size=8 * 1024,
-    icon="A_Sub1ghz_14",
+    icon="A_Wifi_14",
     order=67,
     fap_libs=["assets"],
 )

@@ -1,0 +1,13 @@
+App(
+    appid="backup_settings",
+    name="Backup Settings",
+    apptype=FlipperAppType.SETTINGS,
+    entry_point="backup_settings_app",
+    requires=[
+        "gui",
+        "storage",
+        "dolphin",
+    ],
+    stack_size=4 * 1024,
+    order=95,
+)

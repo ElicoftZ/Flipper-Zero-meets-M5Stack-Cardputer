@@ -146,7 +146,9 @@ static int32_t subghz_tx_rx_worker_thread(void* context) {
     subghz_devices_set_frequency(instance->device, instance->frequency);
     subghz_devices_flush_rx(instance->device);
 
-    uint8_t data[SUBGHZ_TXRX_WORKER_MAX_TXRX_SIZE + 1] = {0};
+    /* The CC1101 FIFO can hand back up to 64 bytes; the chunk size used for
+     * stream transfers is smaller, so size the scratch buffer for the FIFO. */
+    uint8_t data[64] = {0};
     size_t size_tx = 0;
     uint8_t size_rx[1] = {0};
     uint8_t timeout_tx = 0;

@@ -90,6 +90,15 @@ void dolphin_flush(Dolphin* dolphin) {
     dolphin_event_send_wait(dolphin, &event);
 }
 
+void dolphin_reload_state(Dolphin* dolphin) {
+    furi_check(dolphin);
+
+    DolphinEvent event;
+    event.type = DolphinEventTypeReloadState;
+
+    dolphin_event_send_wait(dolphin, &event);
+}
+
 void dolphin_upgrade_level(Dolphin* dolphin) {
     furi_check(dolphin);
 
@@ -240,7 +249,10 @@ static void dolphin_process_event(FuriEventLoopObject* object, void* context) {
             !dolphin_state_xp_to_levelup(dolphin->state->data.icounter);
 
     } else if(event.type == DolphinEventTypeFlush) {
-        furi_event_loop_timer_start(dolphin->flush_timer, FLUSH_TIMEOUT_TICKS);
+        /* Flush means persist now. Re-arming the delay timer here used to defer
+         * the save by another 30 s, so backup software could capture stale XP. */
+        furi_event_loop_timer_stop(dolphin->flush_timer);
+        dolphin_state_save(dolphin->state);
 
     } else if(event.type == DolphinEventTypeLevel) {
         dolphin_state_increase_level(dolphin->state);

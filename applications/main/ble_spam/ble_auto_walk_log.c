@@ -230,6 +230,12 @@ BleAutoWalkLog* ble_auto_walk_log_open(BleAutoWalkSeenSet* out_seen) {
     }
 
     BleAutoWalkLog* log = malloc(sizeof(BleAutoWalkLog));
+    if(log == NULL) {
+        ESP_LOGE(TAG, "log alloc failed");
+        storage_file_free(file);
+        furi_record_close(RECORD_STORAGE);
+        return NULL;
+    }
     log->storage = storage;
     log->file = file;
 

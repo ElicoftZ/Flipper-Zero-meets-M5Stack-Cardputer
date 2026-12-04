@@ -12,6 +12,7 @@ FuriHalUsbInterface usb_cdc_single = {.name = "cdc_single"};
 FuriHalUsbInterface usb_cdc_dual = {.name = "cdc_dual"};
 FuriHalUsbInterface usb_hid = {.name = "hid"};
 FuriHalUsbInterface usb_hid_u2f = {.name = "hid_u2f"};
+FuriHalUsbInterface usb_hid_fuzz = {.name = "hid_fuzz"};
 FuriHalUsbInterface usb_ccid = {.name = "ccid"};
 
 void furi_hal_usb_init(void) {
@@ -25,27 +26,28 @@ bool furi_hal_usb_set_config(FuriHalUsbInterface* new_if, void* ctx) {
     }
 
     FuriHalUsbInterface* prev = furi_hal_usb_current;
-    furi_hal_usb_current = new_if;
-
-    if(prev == &usb_hid && new_if != &usb_hid) {
-        furi_hal_usb_hid_backend_stop();
-    }
-    if(prev == &usb_hid_u2f && new_if != &usb_hid_u2f) {
-        furi_hal_usb_hid_u2f_backend_stop();
+    if(prev != new_if) {
+        if(prev == &usb_hid && !furi_hal_usb_hid_backend_stop()) return false;
+        if(prev == &usb_hid_u2f && !furi_hal_usb_hid_u2f_backend_stop()) return false;
+        if(prev == &usb_hid_fuzz && !furi_hal_usb_hid_fuzz_backend_stop()) return false;
+        furi_hal_usb_current = NULL;
     }
 
     if(new_if == &usb_hid) {
         if(!furi_hal_usb_hid_backend_start((const FuriHalUsbHidConfig*)ctx)) {
-            furi_hal_usb_current = prev;
             return false;
         }
     } else if(new_if == &usb_hid_u2f) {
         if(!furi_hal_usb_hid_u2f_backend_start()) {
-            furi_hal_usb_current = prev;
+            return false;
+        }
+    } else if(new_if == &usb_hid_fuzz) {
+        if(!furi_hal_usb_hid_fuzz_backend_start((const FuriHalUsbHidConfig*)ctx)) {
             return false;
         }
     }
 
+    furi_hal_usb_current = new_if;
     if(furi_hal_usb_state_callback) {
         furi_hal_usb_state_callback(
             FuriHalUsbStateEventDescriptorRequest, furi_hal_usb_state_context);
@@ -75,6 +77,8 @@ void furi_hal_usb_disable(void) {
         furi_hal_usb_hid_backend_stop();
     } else if(furi_hal_usb_current == &usb_hid_u2f) {
         furi_hal_usb_hid_u2f_backend_stop();
+    } else if(furi_hal_usb_current == &usb_hid_fuzz) {
+        furi_hal_usb_hid_fuzz_backend_stop();
     }
 }
 

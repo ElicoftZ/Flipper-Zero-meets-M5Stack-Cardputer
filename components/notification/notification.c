@@ -9,7 +9,6 @@
 #include <furi_hal_power.h>
 #include <furi_hal_rtc.h>
 #include <furi_hal_speaker.h>
-#include <btshim.h>
 #include <esp_random.h>
 #include <input.h>
 #include <saved_struct.h>
@@ -24,7 +23,7 @@
 
 #define NOTIFICATION_SETTINGS_PATH    INT_PATH(".notification.settings")
 #define NOTIFICATION_SETTINGS_MAGIC   0x42
-#define NOTIFICATION_SETTINGS_VERSION 0x0A
+#define NOTIFICATION_SETTINGS_VERSION 0x0B /* 0x0B: added UI background gradient */
 
 /* Status LED enable flag — its own tiny file so toggling it never invalidates
  * (resets) the main notification settings above. */
@@ -158,6 +157,8 @@ static void night_shift_timer_callback(void* context) {
     }
 }
 
+static void notification_status_led_tick(void* context);
+
 static void notification_process_notification_message(
     NotificationApp* app,
     NotificationAppMessage* message) {
@@ -169,6 +170,7 @@ static void notification_process_notification_message(
     float speaker_volume_setting = app->settings.speaker_volume;
     bool force_volume = false;
     bool reset_display = false;
+    bool reset_led = false;
 
     while(notification_message != NULL) {
         switch(notification_message->type) {
@@ -230,19 +232,40 @@ static void notification_process_notification_message(
             break;
         case NotificationMessageTypeLedRed:
         case NotificationMessageTypeLedGreen:
-        case NotificationMessageTypeLedBlue:
+        case NotificationMessageTypeLedBlue: {
+            if(!app->status_led_on) break;
+            const unsigned channel = notification_message->type == NotificationMessageTypeLedRed ?
+                                         0 :
+                                     notification_message->type == NotificationMessageTypeLedGreen ?
+                                         1 :
+                                         2;
+            app->status_led_rgb[channel] = notification_message->data.led.value;
+            app->status_led_override = true;
+            reset_led = true;
+            notification_status_led_tick(app);
+            break;
+        }
         case NotificationMessageTypeLedBlinkStart:
+            if(app->status_led_on && notification_message->data.led_blink.period) {
+                app->status_led_blink_started = furi_get_tick();
+                app->status_led_blink = notification_message->data.led_blink;
+                reset_led = true;
+                furi_timer_start(app->status_led_timer, furi_ms_to_ticks(10));
+                notification_status_led_tick(app);
+            }
+            break;
         case NotificationMessageTypeLedBlinkStop:
+            if(app->status_led_on && app->status_led_blink.period) {
+                app->status_led_blink.period = 0;
+                furi_timer_start(app->status_led_timer, furi_ms_to_ticks(1000));
+                notification_status_led_tick(app);
+            }
+            break;
         case NotificationMessageTypeLedBlinkColor:
-            /* WS2812 ring is driven exclusively by the user's ambient color/effect
-             * settings. Per-app notification flashes are deliberately ignored here
-             * — at full PWM on 8 LEDs they were strobing painfully under high-rate
-             * callers (e.g. SubGHz frequency hopper). The visual signal in those
-             * apps already comes from on-screen UI; no LED override needed. */
-            /* Status LED mode: an app emitting an LED notification == an action in
-             * progress (scan / spam / copy / read) → show orange for a short hold. */
             if(app->status_led_on) {
-                app->status_action_until = furi_get_tick() + furi_ms_to_ticks(1500);
+                app->status_led_blink.color = notification_message->data.led_blink.color;
+                reset_led = true;
+                notification_status_led_tick(app);
             }
             break;
         case NotificationMessageTypeSoundOn:
@@ -283,6 +306,15 @@ static void notification_process_notification_message(
     }
 
     if(reset_notifications) {
+        if(reset_led && app->status_led_on) {
+            if(app->status_led_blink.period) {
+                app->status_led_blink.period = 0;
+                furi_timer_start(app->status_led_timer, furi_ms_to_ticks(1000));
+            }
+            memset(app->status_led_rgb, 0, sizeof(app->status_led_rgb));
+            app->status_led_override = false;
+            notification_status_led_tick(app);
+        }
         notification_reset_notification_layer(app, reset_display, display_brightness_setting);
     }
 }
@@ -327,8 +359,16 @@ static void notification_sleep_timer_callback(void* context) {
     furi_record_close(RECORD_LOADER);
 
     if(!app_running) {
-        /* Blocks here until a key/button (or force-wake fallback) wakes it. */
+        /* Blocks here until a key/button (or USB plug-in) wakes it. */
         furi_hal_power_light_sleep();
+        /* Light sleep darkened the WS2812 ring. Animated effects and the status
+         * LED re-light themselves via their periodic timers, but a static color
+         * has no timer — re-apply it now, unless the idle-off had already
+         * darkened the ring (the wake keypress re-lights that case via the
+         * input handler). */
+        if(!app->led_idle_off) {
+            notification_apply_led_color(app);
+        }
     }
     if(app->sleep_timer) {
         furi_timer_restart(app->sleep_timer, furi_ms_to_ticks(NOTIFICATION_SLEEP_IDLE_MS));
@@ -351,7 +391,7 @@ static void input_event_callback(const void* value, void* context) {
      * running animation back to frame 0 on every encoder tick. */
     if(app->led_idle_off) {
         notification_apply_led_color(app);
-    } else if(app->led_off_timer && app->settings.led_off_delay_ms > 0) {
+    } else if(!app->status_led_on && app->led_off_timer && app->settings.led_off_delay_ms > 0) {
         furi_timer_start(app->led_off_timer, furi_ms_to_ticks(app->settings.led_off_delay_ms));
     }
 }
@@ -663,6 +703,7 @@ void notification_apply_led_color(NotificationApp* app) {
 static void notification_led_off_timer_cb(void* context) {
     furi_assert(context);
     NotificationApp* app = context;
+    if(app->status_led_on) return;
     if(app->led_effect_timer && furi_timer_is_running(app->led_effect_timer)) {
         furi_timer_stop(app->led_effect_timer);
     }
@@ -670,35 +711,43 @@ static void notification_led_off_timer_cb(void* context) {
     app->led_idle_off = true;
 }
 
-/* ─────────────────────────── Status LED ────────────────────────────────────
- * Drive the WS2812 as a status indicator (lock-menu toggle). Priority:
- *   action(orange) > Bluetooth connecting(blue) > battery(low=red / ok=green).
- * Runs on a ~1s periodic timer while enabled; goes dark during light sleep
- * (furi_hal_power_light_sleep clears it and the CPU is halted so it stays off). */
+/* App notifications override the charging indicator until their sequence resets. */
 static void notification_status_led_tick(void* context) {
     NotificationApp* app = context;
     if(!app->status_led_on) return;
-    if(!app->status_bt_rec) app->status_bt_rec = furi_record_open(RECORD_BT);
-
     uint8_t r = 0, g = 0, b = 0;
-    if(furi_get_tick() < app->status_action_until) {
-        r = 255;
-        g = 45; /* orange = action in progress (scan / spam / copy / read) */
-    } else if(
-        bt_get_status((Bt*)app->status_bt_rec) == BtStatusAdvertising ||
-        bt_get_status((Bt*)app->status_bt_rec) == BtStatusConnected) {
-        b = 255; /* blue = Bluetooth connecting / connected */
-    } else if(furi_hal_power_get_pct() <= 20 && !furi_hal_power_is_charging()) {
-        r = 255; /* red = low battery */
+    const NotificationMessageDataLedBlink blink = app->status_led_blink;
+    if(blink.period) {
+        const uint32_t elapsed = furi_get_tick() - app->status_led_blink_started;
+        const uint32_t period = furi_ms_to_ticks(blink.period);
+        if(period && elapsed % period < furi_ms_to_ticks(blink.on_time)) {
+            r = blink.color & LightRed ? 255 : 0;
+            g = blink.color & LightGreen ? 255 : 0;
+            b = blink.color & LightBlue ? 255 : 0;
+        }
+    } else if(app->status_led_override) {
+        r = app->status_led_rgb[0];
+        g = app->status_led_rgb[1];
+        b = app->status_led_rgb[2];
     } else {
-        g = 255; /* green = battery ok / full */
+        const bool charging = furi_hal_power_is_charging();
+        const bool charged = charging ? furi_hal_power_get_pct() == 100 :
+                                        furi_hal_power_is_charging_done();
+        r = charging && !charged ? 255 : 0;
+        g = charged ? 255 : 0;
     }
-    furi_hal_light_set_rgb_all(r, g, b);
+    const float brightness = clamp01(app->settings.led_brightness);
+    furi_hal_light_set_rgb_all(
+        (uint8_t)(r * brightness), (uint8_t)(g * brightness), (uint8_t)(b * brightness));
 }
 
 void notification_status_led_set(NotificationApp* app, bool on) {
     if(!app) return;
+    if(app->status_led_on == on) return;
     app->status_led_on = on;
+    app->status_led_blink.period = 0;
+    app->status_led_override = false;
+    memset(app->status_led_rgb, 0, sizeof(app->status_led_rgb));
     uint8_t v = on ? 1 : 0;
     saved_struct_save(STATUS_LED_PATH, &v, sizeof(v), STATUS_LED_MAGIC, STATUS_LED_VERSION);
     if(on) {
@@ -780,10 +829,58 @@ static void notification_ui_spectrum_tick(void* context) {
     ui_spectrum_hue++;
 }
 
+/* Palette entries are stored pre-packed as byte-swapped RGB565, but the
+ * gradient builder interpolates in RGB888 (blending packed 565 would band
+ * badly). Unpack back to 0x00RRGGBB, scaling each channel to full range. */
+static uint32_t ui_color_to_rgb888(uint16_t swapped) {
+    const uint16_t v = (uint16_t)(((swapped & 0xFF) << 8) | (swapped >> 8));
+    const uint32_t r = (((v >> 11) & 0x1F) * 255U) / 31U;
+    const uint32_t g = (((v >> 5) & 0x3F) * 255U) / 63U;
+    const uint32_t b = ((v & 0x1F) * 255U) / 31U;
+    return (r << 16) | (g << 8) | b;
+}
+
+/* Resolve one gradient stop to RGB888, honouring the custom-color slot the
+ * same way ui_color_index does. Spectrum is animated and has no fixed value,
+ * so it falls back to the stop's custom color. */
+static uint32_t ui_gradient_stop_rgb888(const NotificationSettings* s, uint8_t stop) {
+    const uint8_t idx = s->ui_bg_stop_index[stop];
+    if(idx == UI_COLOR_CUSTOM_INDEX || idx >= UI_COLOR_SPECTRUM_INDEX) {
+        return s->ui_bg_stop_custom[stop] & 0xFFFFFF;
+    }
+    return ui_color_to_rgb888(ui_color_value[idx]);
+}
+
+/* Push the gradient (or turn it off) based on the current settings. */
+void notification_apply_ui_gradient(NotificationApp* app) {
+    if(!app) return;
+    const NotificationSettings* s = &app->settings;
+    uint8_t count = s->ui_bg_color_count;
+
+    if(count < 2) {
+        /* One stop = flat background; the HAL falls back to fg_color. */
+        furi_hal_display_set_bg_gradient(NULL, 0, 0, false);
+        return;
+    }
+    if(count > FURI_HAL_DISPLAY_GRADIENT_MAX_STOPS) {
+        count = FURI_HAL_DISPLAY_GRADIENT_MAX_STOPS;
+    }
+
+    uint32_t stops[FURI_HAL_DISPLAY_GRADIENT_MAX_STOPS];
+    for(uint8_t i = 0; i < count; i++) {
+        stops[i] = ui_gradient_stop_rgb888(s, i);
+    }
+    furi_hal_display_set_bg_gradient(stops, count, s->ui_bg_mix, s->ui_bg_horizontal);
+}
+
 void notification_apply_ui_color(NotificationApp* app) {
     if(!app) return;
     uint8_t bg_idx = app->settings.ui_color_index;
     uint8_t fg_idx = app->settings.ui_fg_color_index;
+
+    /* The gradient overrides the flat background when enabled, so keep it in
+     * sync with every color change. */
+    notification_apply_ui_gradient(app);
 
     /* Push static colors immediately; defer animated ones to the timer.
      * The custom index pulls its color from settings.ui_custom_color (0x00RRGGBB)
@@ -830,8 +927,10 @@ static NotificationApp* notification_app_alloc(void) {
         furi_timer_alloc(notification_sleep_timer_callback, FuriTimerTypeOnce, app);
     app->status_led_timer =
         furi_timer_alloc(notification_status_led_tick, FuriTimerTypePeriodic, app);
-    app->status_action_until = 0;
-    app->status_bt_rec = NULL;
+    app->status_led_on = false;
+    app->status_led_override = false;
+    app->status_led_blink = (NotificationMessageDataLedBlink){0};
+    memset(app->status_led_rgb, 0, sizeof(app->status_led_rgb));
     /* Load the persisted Status LED enable flag now (before the first ambient LED
      * apply below) so the apply-guard sees the right value. */
     {
@@ -856,6 +955,16 @@ static NotificationApp* notification_app_alloc(void) {
     app->settings.ui_fg_color_index = 0; /* Default: Black (preserves stock contrast) */
     app->settings.ui_custom_color = UI_CUSTOM_DEFAULT_RGB; /* picker start color */
     app->settings.ui_custom_color_set = false; /* no custom color defined yet */
+    /* Gradient off by default so the stock look is unchanged. The stops still
+     * get sensible starting colors so turning it on shows something useful
+     * rather than four identical blacks. */
+    app->settings.ui_bg_color_count = 1;
+    app->settings.ui_bg_mix = (uint8_t)FuriHalDisplayGradientLinear;
+    app->settings.ui_bg_horizontal = false;
+    for(uint8_t i = 0; i < FURI_HAL_DISPLAY_GRADIENT_MAX_STOPS; i++) {
+        app->settings.ui_bg_stop_index[i] = (uint8_t)(i + 1); /* spread across the palette */
+        app->settings.ui_bg_stop_custom[i] = UI_CUSTOM_DEFAULT_RGB;
+    }
     app->current_night_shift = 1.0f;
 
     /* Try to load persisted settings (NVS-backed via saved_struct).
@@ -876,8 +985,16 @@ static NotificationApp* notification_app_alloc(void) {
     furi_pubsub_subscribe(app->event_record, input_event_callback, app);
     notification_message(app, &sequence_display_backlight_on);
 
-    /* Arm the idle → light-sleep countdown (reset by input_event_callback). */
-    furi_timer_start(app->sleep_timer, furi_ms_to_ticks(NOTIFICATION_SLEEP_IDLE_MS));
+    /* Idle light sleep is deliberately NOT armed.
+     *
+     * The device halts the CPU after NOTIFICATION_SLEEP_IDLE_MS and brings it
+     * back on a keypress. On this board that wake path is not reliable: after
+     * sitting idle the panel comes back with the old frame and the keypress is
+     * swallowed, so the unit looks frozen and no input gets through.
+     * Backlight dimming and the LED idle-off still save power while awake, and
+     * skipping the halt removes a hang that costs the user the whole device.
+     * Re-arm this only together with a verified wake path (keyboard FIFO drain
+     * + full GUI repaint on resume). */
 
     /* If Status LED was left enabled, start its periodic driver (first tick ~1s
      * later opens RECORD_BT once all services are up). */

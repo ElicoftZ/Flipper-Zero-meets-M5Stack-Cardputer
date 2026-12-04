@@ -167,6 +167,21 @@ static NfcCommand
         }
     } else if(mf_ultralight_event->type == MfUltralightPollerEventTypeAuthSuccess) {
         instance->mf_ul_auth->pack = mf_ultralight_event->data->auth_context.pack;
+    } else if(mf_ultralight_event->type == MfUltralightPollerEventTypeReadFailed) {
+        /* The card stopped answering (or was HALTed by a failed version
+         * probe). Without this branch the worker looped ReadFailed forever
+         * while the popup waited. Keep partial data and report. */
+        nfc_device_set_data(
+            instance->nfc_device, NfcProtocolMfUltralight, nfc_poller_get_data(instance->poller));
+        const MfUltralightData* fail_data =
+            nfc_device_get_data(instance->nfc_device, NfcProtocolMfUltralight);
+        if(fail_data->pages_read > 0) {
+            view_dispatcher_send_custom_event(
+                instance->view_dispatcher, NfcCustomEventPollerIncomplete);
+        } else {
+            view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventCardLost);
+        }
+        return NfcCommandStop;
     }
 
     return NfcCommandContinue;

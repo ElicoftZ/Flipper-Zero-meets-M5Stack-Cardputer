@@ -24,6 +24,30 @@ void name_generator_make_auto_datetime(
 // Generate name without prefix in random names
 void name_generator_make_auto_basic(char* name, size_t max_name_size, const char* prefix);
 
+/** Selects the name used for suggested file names.
+ *
+ * Empty/NULL restores the built-in fixed list of 100 names. Set from the
+ * Momentum settings (Device Name) so the user controls what their saves are
+ * called instead of a random adjective/noun pair being invented each time.
+ *
+ * @param[in]  name  the name to use, or NULL/"" for the built-in list
+ */
+void name_generator_set_name(const char* name);
+
+/** Gets the user-selected name.
+ *
+ * @return     the selected name, or NULL when the built-in list is in use
+ */
+const char* name_generator_get_name(void);
+
+/** Gets the built-in name list (exactly 100 entries).
+ *
+ * @param[out] count  number of entries
+ *
+ * @return     pointer to the static name table
+ */
+const char* const* name_generator_get_names(size_t* count);
+
 /** Generates random name
  *
  * @param      name           buffer to write random name

@@ -32,6 +32,13 @@ const SubGhzProtocol* const subghz_protocol_registry_items[] = {
     &tpms_protocol_schrader_gg4, &tpms_protocol_ford,
     &tpms_protocol_renault,      &tpms_protocol_citroen,
     &tpms_protocol_pmv107j,
+    &subghz_protocol_allstar_firefly,
+    &subghz_protocol_nord_ice,
+    &subghz_protocol_hormann_bisecur,
+    &subghz_protocol_pocsag,
+    &subghz_protocol_x10,
+    &subghz_protocol_holtek_ht6p20b,
+    &subghz_protocol_agilize_key_pro,
 };
 
 const SubGhzProtocolRegistry subghz_protocol_registry = {

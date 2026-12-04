@@ -6,7 +6,8 @@ App(
     cdefines=["APP_TAMAGOTCHI_P1"],
     requires=["gui", "storage"],
     stack_size=1 * 1024,
-    icon="A_Plugins_14",
+    # Menu icon reuses the app's bundled 14x14 happy status icon (icons/icon_1.png).
+    icon="I_icon_1",
     fap_version=(0,1),
     fap_category="Games",
     fap_description="Tamagotchi P1 emulator",

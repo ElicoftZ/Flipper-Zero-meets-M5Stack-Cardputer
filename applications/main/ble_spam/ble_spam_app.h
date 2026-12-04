@@ -24,6 +24,9 @@ typedef enum {
     BleSpamAttackPairSpam,
     BleSpamAttackPairSpamRickroll,
     BleSpamAttackPairSpamCustom,
+    // Rotates every brand family in one cycle. Appended last so the existing
+    // mode values are unchanged.
+    BleSpamAttackKitchenSink,
     BleSpamAttackCount,
 } BleSpamAttackType;
 
@@ -31,6 +34,7 @@ typedef enum {
     BleSpamCustomEventToggle = 100,
     BleSpamCustomEventSpeedUp,
     BleSpamCustomEventSpeedDown,
+    BleSpamCustomEventRadioFailed,
 } BleSpamCustomEvent;
 
 typedef enum {

@@ -1,0 +1,10 @@
+# Name,   Type, SubType, Offset,   Size,     Flags
+# 8 MB Cardputer ADV dual-boot: Flipper port + Bruce 1.17 + small LittleFS.
+# ota_0 = this Flipper port, ota_1 = Bruce, spiffs = Bruce LittleFS config.
+nvs,      data, nvs,     0x9000,   0x6000,
+otadata,  data, ota,     0xf000,   0x2000,
+phy_init, data, phy,     0x11000,  0x1000,
+ota_0,    app,  ota_0,   0x20000,  0x330000,
+ota_1,    app,  ota_1,   0x350000, 0x460000,
+spiffs,   data, spiffs,  0x7b0000, 0x40000,
+coredump, data, coredump,0x7f0000, 0x10000,

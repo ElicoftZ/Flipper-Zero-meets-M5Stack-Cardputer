@@ -2,6 +2,8 @@
 #include <furi_hal.h>
 #include <gui/scene_manager.h>
 #include <gui/view_stack.h>
+#include <loader/loader.h>
+#include <momentum/momentum.h>
 #include <stdint.h>
 
 #include "../desktop.h"
@@ -44,23 +46,24 @@ void desktop_scene_locked_on_enter(void* context) {
     uint32_t state = scene_manager_get_scene_state(desktop->scene_manager, DesktopSceneLocked);
     if(state == DesktopSceneLockedStateFirstEnter) {
         view_port_enabled_set(desktop->lock_icon_viewport, true);
+        gui_set_status_bar_hidden(desktop->gui, !momentum_settings.lockscreen_statusbar);
         Gui* gui = furi_record_open(RECORD_GUI);
         gui_set_lockdown(gui, true);
         furi_record_close(RECORD_GUI);
 
-        if(desktop_pin_code_is_set()) {
-            desktop_view_locked_lock(desktop->locked_view, true);
+        if(desktop_credential_required()) {
+            desktop_view_locked_lock(desktop->locked_view, true, desktop_recovery_available());
             uint32_t pin_timeout = desktop_pin_lock_get_fail_timeout();
             if(pin_timeout > 0) {
                 scene_manager_set_scene_state(
                     desktop->scene_manager, DesktopScenePinTimeout, pin_timeout);
                 switch_to_timeout_scene = true;
             } else {
-                desktop_view_locked_close_doors(desktop->locked_view);
+                desktop_view_locked_close_cover(desktop->locked_view);
             }
         } else {
-            desktop_view_locked_lock(desktop->locked_view, false);
-            desktop_view_locked_close_doors(desktop->locked_view);
+            desktop_view_locked_lock(desktop->locked_view, false, false);
+            desktop_view_locked_close_cover(desktop->locked_view);
         }
         scene_manager_set_scene_state(
             desktop->scene_manager, DesktopSceneLocked, DesktopSceneLockedStateRepeatEnter);
@@ -79,12 +82,20 @@ bool desktop_scene_locked_on_event(void* context, SceneManagerEvent event) {
 
     if(event.type == SceneManagerEventTypeCustom) {
         switch(event.event) {
-        case DesktopLockedEventUnlocked:
-        case DesktopGlobalApiUnlock:
-            desktop_unlock(desktop);
+        case DesktopLockedEventOpenPowerOff:
+            if(momentum_settings.lockscreen_poweroff) {
+                loader_start_detached_with_gui_error(desktop->loader, "Power", "off");
+            }
             consumed = true;
             break;
-        case DesktopLockedEventDoorsClosed:
+        case DesktopLockedEventUnlocked:
+        case DesktopGlobalApiUnlock:
+            if(!desktop_credential_required()) {
+                desktop_unlock(desktop);
+            }
+            consumed = true;
+            break;
+        case DesktopLockedEventCoversClosed:
             notification_message(desktop->notification, &sequence_display_backlight_off);
             consumed = true;
             break;
@@ -96,7 +107,9 @@ bool desktop_scene_locked_on_event(void* context, SceneManagerEvent event) {
             consumed = true;
             break;
         case DesktopLockedEventShowPinInput:
-            scene_manager_next_scene(desktop->scene_manager, DesktopScenePinInput);
+            if(scene_manager_get_current_scene(desktop->scene_manager) == DesktopSceneLocked) {
+                scene_manager_next_scene(desktop->scene_manager, DesktopScenePinInput);
+            }
             consumed = true;
             break;
         case DesktopAnimationEventNewIdleAnimation:

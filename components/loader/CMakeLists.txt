@@ -3,7 +3,9 @@ idf_component_register(
         "loader.c"
         "loader_menu.c"
         "loader_applications.c"
+        "menu_custom.c"
         "apps/about_app.c"
     INCLUDE_DIRS "."
-    REQUIRES furi gui toolbox assets storage archive dialogs flipper_application
+    PRIV_INCLUDE_DIRS ".."
+    REQUIRES furi furi_hal gui toolbox assets storage archive dialogs flipper_application momentum spi_flash locale
 )

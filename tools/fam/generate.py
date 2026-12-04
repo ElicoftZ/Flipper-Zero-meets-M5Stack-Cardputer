@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -162,6 +163,73 @@ def render_icon(icon_name: str | None) -> str:
     return f"&{icon_name}" if icon_name else "NULL"
 
 
+GENERIC_MENU_ICON = "A_Plugins_14"
+
+# Apps with neither a dedicated firmware icon nor a fap_icon: point them at the
+# closest existing icon instead of the generic plugin fallback.
+FALLBACK_APP_ICONS = {
+    "animation_customize": "A_Settings_14",
+    "spoofing_settings": "A_Settings_14",
+    "passport": "A_Settings_14",
+}
+
+
+def png_icon_payload(icon_path: Path) -> str | None:
+    """Encode a fap_icon PNG as a 10x10 1-bit icon frame, or None if unsupported."""
+    try:
+        from compile_icons import png_to_icon_payload
+    except Exception as exc:  # Pillow missing or tools unavailable
+        print(f"warning: cannot embed '{icon_path}': {exc}", file=sys.stderr)
+        return None
+
+    try:
+        width, height, payload = png_to_icon_payload(icon_path)
+    except Exception as exc:
+        print(f"warning: cannot embed '{icon_path}': {exc}", file=sys.stderr)
+        return None
+
+    if (width, height) != (10, 10):
+        print(
+            f"warning: ignoring '{icon_path}': expected 10x10, got {width}x{height}",
+            file=sys.stderr,
+        )
+        return None
+    return payload
+
+
+def resolve_icon(app: FlipperApplication, definitions: dict[str, str]) -> str:
+    """Return the registry icon expression, embedding fap_icon when needed.
+
+    Internalized EXTERNAL apps are launched from the firmware registry, which
+    only knows firmware-side Icon symbols. Their .fap manifest icon (fap_icon)
+    is otherwise lost, so encode it here and reference the generated symbol.
+    """
+    icon = app.icon
+    if icon in (None, GENERIC_MENU_ICON) and app.fap_icon:
+        icon_path = Path(app._apppath) / app.fap_icon
+        if icon_path.is_file():
+            payload = png_icon_payload(icon_path)
+            if payload is not None:
+                suffix = re.sub(r"[^0-9A-Za-z_]", "_", app.appid)
+                symbol = f"FapIcon_{suffix}"
+                if symbol not in definitions:
+                    data_symbol = f"fap_icon_data_{suffix}"
+                    definitions[symbol] = (
+                        f"static const uint8_t {data_symbol}_0[] = {payload};\n"
+                        f"static const uint8_t* const {data_symbol}[] = {{{data_symbol}_0}};\n"
+                        f"static const Icon {symbol} = {{.width=10,.height=10,"
+                        f".frame_count=1,.frame_rate=0,.frames={data_symbol}}};\n"
+                    )
+                return f"&{symbol}"
+
+    if icon is None:
+        fallback = FALLBACK_APP_ICONS.get(app.appid)
+        if fallback:
+            return render_icon(fallback)
+
+    return render_icon(icon)
+
+
 def render_flags(flags: Iterable[str]) -> str:
     rendered = [f"FlipperInternalApplicationFlag{flag}" for flag in flags]
     return "|".join(rendered) if rendered else "FlipperInternalApplicationFlagDefault"
@@ -171,7 +239,7 @@ def render_flags(flags: Iterable[str]) -> str:
 ESP32_MIN_STACK_SIZE = 4096
 
 
-def render_internal_entry(app: FlipperApplication) -> str:
+def render_internal_entry(app: FlipperApplication, icon_expression: str) -> str:
     stack = max(app.stack_size, ESP32_MIN_STACK_SIZE)
     return (
         "    {"
@@ -179,17 +247,17 @@ def render_internal_entry(app: FlipperApplication) -> str:
         f'.name = "{app.name}", '
         f'.appid = "{app.appid}", '
         f".stack_size = {stack}, "
-        f".icon = {render_icon(app.icon)}, "
+        f".icon = {icon_expression}, "
         f".flags = {render_flags(app.flags)}"
         "}"
     )
 
 
-def render_external_entry(app: FlipperApplication) -> str:
+def render_external_entry(app: FlipperApplication, icon_expression: str) -> str:
     return (
         "    {"
         f'.name = "{app.name}", '
-        f".icon = {render_icon(app.icon)}, "
+        f".icon = {icon_expression}, "
         f'.path = "{app.appid}"'
         "}"
     )
@@ -226,13 +294,24 @@ def generate_registry(buildset: AppBuildset, autorun_app: str) -> str:
     menu_external_apps = buildset.get_apps_of_type(FlipperAppType.MENUEXTERNAL)
     settings_external_apps = buildset.get_apps_of_type(FlipperAppType.EXTSETTINGS)
 
+    icon_definitions: dict[str, str] = {}
+    resolved_icons = {
+        app.appid: resolve_icon(app, icon_definitions) for app in buildset.apps
+    }
+
     contents = [
         '#include "applications.h"',
         "#include <assets_icons.h>",
-        "",
-        f'const char* FLIPPER_AUTORUN_APP_NAME = "{autorun_app}";',
-        "",
     ]
+    if icon_definitions:
+        contents.append("#include <icon_i.h>")
+    contents.extend(
+        [
+            "",
+            f'const char* FLIPPER_AUTORUN_APP_NAME = "{autorun_app}";',
+            "",
+        ]
+    )
 
     internal_forwarded = sorted_unique_apps(
         services
@@ -249,12 +328,17 @@ def generate_registry(buildset: AppBuildset, autorun_app: str) -> str:
     contents.append("")
 
     # Declare all referenced icons as extern const Icon
-    all_referenced_icons = set()
-    for app in buildset.apps:
-        if app.icon:
-            all_referenced_icons.add(app.icon)
+    all_referenced_icons = {
+        expression[1:]
+        for expression in resolved_icons.values()
+        if expression.startswith("&") and not expression.startswith("&FapIcon_")
+    }
     for icon in sorted(all_referenced_icons):
         contents.append(f"extern const Icon {icon};")
+    contents.append("")
+
+    for symbol in sorted(icon_definitions):
+        contents.append(icon_definitions[symbol])
     contents.append("")
 
     registry_sections = (
@@ -271,14 +355,17 @@ def generate_registry(buildset: AppBuildset, autorun_app: str) -> str:
         if entry_type == "FlipperInternalOnStartHook":
             contents.extend(f"    {app.entry_point}," for app in apps)
         else:
-            contents.extend(render_internal_entry(app) + "," for app in apps)
+            contents.extend(
+                render_internal_entry(app, resolved_icons[app.appid]) + "," for app in apps
+            )
         contents.append("};")
         contents.append(f"const size_t {entry_name}_COUNT = COUNT_OF({entry_name});")
         contents.append("")
 
     if archive_apps:
         contents.append(
-            f"const FlipperInternalApplication FLIPPER_ARCHIVE = {render_internal_entry(archive_apps[0])};"
+            "const FlipperInternalApplication FLIPPER_ARCHIVE = "
+            f"{render_internal_entry(archive_apps[0], resolved_icons[archive_apps[0].appid])};"
         )
     else:
         contents.append("const FlipperInternalApplication FLIPPER_ARCHIVE = {0};")
@@ -290,7 +377,9 @@ def generate_registry(buildset: AppBuildset, autorun_app: str) -> str:
         ("FLIPPER_INTERNAL_EXTERNAL_APPS", internal_external_apps),
     ):
         contents.append(f"const FlipperExternalApplication {entry_name}[] = {{")
-        contents.extend(render_external_entry(app) + "," for app in apps)
+        contents.extend(
+            render_external_entry(app, resolved_icons[app.appid]) + "," for app in apps
+        )
         contents.append("};")
         contents.append(f"const size_t {entry_name}_COUNT = COUNT_OF({entry_name});")
         contents.append("")

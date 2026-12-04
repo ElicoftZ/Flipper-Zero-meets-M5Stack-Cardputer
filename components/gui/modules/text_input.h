@@ -37,6 +37,9 @@ void text_input_free(TextInput* text_input);
  */
 void text_input_reset(TextInput* text_input);
 
+/** Mask the entered characters while drawing. */
+void text_input_set_masked(TextInput* text_input, bool masked);
+
 /** Get text input view
  *
  * @param      text_input  TextInput instance

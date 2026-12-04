@@ -29,6 +29,11 @@ struct Loader {
     Gui* gui;
     ViewHolder* view_holder;
     Loading* loading;
+
+    /* A menu app starts its child while it is still running and then exits.
+     * The request is parked here and started once that app has gone. */
+    char* pending_name;
+    char* pending_args;
 };
 
 typedef enum {

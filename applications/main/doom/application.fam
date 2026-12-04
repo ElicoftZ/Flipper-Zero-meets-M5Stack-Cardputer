@@ -6,7 +6,8 @@ App(
     requires=["gui", "input"],
     stack_size=32 * 1024,
     order=90,
-    icon="A_Plugins_14",
+    # Not A_Plugins_14: that glyph belongs to the Applications tile.
+    icon="A_Doom_14",
     fap_icon="doom_10px.png",
     fap_category="Games",
     cdefines=[

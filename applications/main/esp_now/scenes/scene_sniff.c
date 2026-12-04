@@ -34,7 +34,9 @@ static void esp_now_sniff_start(EspNowApp* app) {
     ESP_LOGI(TAG, "Starting WiFi + ESP-NOW");
 
     esp_netif_init();
-    esp_event_loop_create_default();
+    /* The default event loop is process-global and may already exist (WiFi
+     * service, wlan_app). Creating it twice is harmless; deleting it is not. */
+    (void)esp_event_loop_create_default();
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     esp_wifi_init(&cfg);
@@ -61,7 +63,8 @@ static void esp_now_sniff_stop(EspNowApp* app) {
     esp_now_deinit();
     esp_wifi_stop();
     esp_wifi_deinit();
-    esp_event_loop_delete_default();
+    /* Do not delete the default event loop: it is shared with every other WiFi
+     * user in the firmware. */
 
     app->sniffing = false;
 }

@@ -8,7 +8,6 @@
 #include <esp_system.h>
 #include <dialogs/dialogs.h>
 #include <storage/storage.h>
-#include <furi_hal_big_fap.h>
 
 /* The WiFi app allocates ~40 KB of views/records and then esp_wifi_init needs
  * ~40 KB more. On this no-PSRAM board, if another radio app (e.g. BLE Spam) has
@@ -327,9 +326,10 @@ void wlan_app_portal_views_restore(WlanApp* app) {
     view_dispatcher_add_view(app->view_dispatcher, WlanAppViewSdUpdate, app->view_sd_update);
 }
 
-/* Flush + unmount the SD so no captured data (pcaps, creds, passwords) or
- * settings write is lost, THEN soft-reset. The reset hands the BLE controller
- * RAM (released for WiFi) back for the next boot so Bluetooth works again. */
+/* Last-resort reset, used ONLY when Bluetooth can no longer be restarted in this
+ * boot because the BLE controller's reserved RAM had to be released for WiFi.
+ * Flush + unmount the SD first so captured data (pcaps, creds, passwords) and
+ * settings writes are not lost, then restart so the next boot has BLE back. */
 static void wlan_app_flush_and_reset(void) {
     Storage* storage = furi_record_open(RECORD_STORAGE);
     storage_sd_unmount(storage);
@@ -341,43 +341,9 @@ static void wlan_app_flush_and_reset(void) {
 int32_t wlan_app(void* args) {
     UNUSED(args);
 
-    /* One-time warning: on this no-PSRAM board the WiFi app releases the BLE
-     * controller RAM on entry and soft-resets on exit to give Bluetooth its RAM
-     * back — so opening WiFi can reboot the device. Warn before we release any
-     * RAM so the user can back out cleanly. */
-    {
-        DialogsApp* dialogs = furi_record_open(RECORD_DIALOGS);
-        DialogMessage* msg = dialog_message_alloc();
-        dialog_message_set_header(msg, "WiFi", 64, 8, AlignCenter, AlignTop);
-        dialog_message_set_text(
-            msg, "This app can trigger\na soft reset.", 64, 34, AlignCenter, AlignCenter);
-        dialog_message_set_buttons(msg, "Back", NULL, "OK");
-        DialogMessageButton res = dialog_message_show(dialogs, msg);
-        dialog_message_free(msg);
-        furi_record_close(RECORD_DIALOGS);
-        if(res != DialogMessageButtonRight) {
-            /* Back or timeout — leave without touching the radios. */
-            return 0;
-        }
-    }
-
-    /* Big FAP Mode blocks the radios so heavy apps keep the heap. */
-    if(furi_hal_big_fap_is_active()) {
-        DialogsApp* dialogs = furi_record_open(RECORD_DIALOGS);
-        DialogMessage* msg = dialog_message_alloc();
-        dialog_message_set_header(msg, "Big FAP Mode", 64, 8, AlignCenter, AlignTop);
-        dialog_message_set_text(
-            msg, "Big FAP Mode active -\nonly apps can run.", 64, 34, AlignCenter, AlignCenter);
-        dialog_message_set_buttons(msg, NULL, NULL, "OK");
-        dialog_message_show(dialogs, msg);
-        dialog_message_free(msg);
-        furi_record_close(RECORD_DIALOGS);
-        return 0;
-    }
-
-    /* Fully release Bluetooth FIRST (reclaims ~64 KB incl. the deinit residual)
-     * so the free-RAM gate below passes even right after Bluetooth was used —
-     * this is the "using WiFi shuts Bluetooth down fully" behaviour. */
+    /* Release Bluetooth for WiFi. This is the reversible teardown now, so it is
+     * safe to do before the gate: bailing out here leaves BLE restartable and
+     * must NOT reboot the device. */
     wlan_hal_release_bt();
 
     /* Bail cleanly if the heap is too depleted to allocate the app safely
@@ -400,9 +366,8 @@ int32_t wlan_app(void* args) {
         dialog_message_show(dialogs, msg);
         dialog_message_free(msg);
         furi_record_close(RECORD_DIALOGS);
-        /* We already released the BLE controller RAM at entry, so soft-reset to
-         * bring it (and Bluetooth) back for the next boot. */
-        wlan_app_flush_and_reset();
+        /* Nothing one-way has happened yet — BLE is still restartable, so just
+         * return instead of rebooting the device. */
         return 0;
     }
 
@@ -411,11 +376,16 @@ int32_t wlan_app(void* args) {
     view_dispatcher_run(app->view_dispatcher);
     wlan_app_free(app);
 
-    /* Leaving WiFi: we mem_release()'d the BLE controller on entry, so Bluetooth
-     * cannot re-init this boot. Soft-reset so the next boot has all the radio RAM
-     * back and BLE works again — the clean way to alternate WiFi and Bluetooth on
-     * this no-PSRAM board (the user asked for this explicitly). */
-    FURI_LOG_I("WlanApp", "WiFi closed — flush SD + soft reset to restore BLE RAM");
-    wlan_app_flush_and_reset();
+    /* WiFi is fully deinitialised by wlan_hal_stop() inside wlan_app_free(), so
+     * its driver RAM is already back in the heap. Bluetooth only needs a reboot
+     * if WiFi could not start without the BLE controller's reserved region — in
+     * the normal case the user simply re-enables Bluetooth from Settings. */
+    if(wlan_hal_bt_mem_released()) {
+        FURI_LOG_I(
+            "WlanApp", "WiFi closed — BLE RAM was released for WiFi, reset to restore Bluetooth");
+        wlan_app_flush_and_reset();
+        return 0;
+    }
+    FURI_LOG_I("WlanApp", "WiFi closed — WiFi RAM released, Bluetooth can be re-enabled");
     return 0;
 }

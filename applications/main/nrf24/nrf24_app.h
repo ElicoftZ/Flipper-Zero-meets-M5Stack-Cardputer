@@ -13,6 +13,7 @@
 
 #include "views/nrf24_spectrum_view.h"
 #include "views/nrf24_jam_view.h"
+#include "views/nrf24_sentinel_view.h"
 #include "views/nrf24_scan_view.h"
 #include "views/nrf24_mj_scan_view.h"
 #include "views/nrf24_mj_attack_view.h"
@@ -29,6 +30,7 @@ typedef enum {
     Nrf24ViewJamConfig,
     Nrf24ViewMjScan,
     Nrf24ViewMjAttack,
+    Nrf24ViewSentinel,
 } Nrf24View;
 
 #define NRF24_WIFI_SCAN_MAX 24
@@ -48,6 +50,7 @@ typedef struct Nrf24App {
     View* scan_view; /* activity-scan progress */
     View* mj_scan_view;
     View* mj_attack_view;
+    View* sentinel_view; /* passive 2.4 GHz jammer/interference detector */
 
     /* Unified jammer selection / scan-cache state */
     Nrf24JamState jam;

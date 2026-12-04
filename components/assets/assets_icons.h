@@ -278,3 +278,38 @@ extern const Icon A_settings_button;
 extern const Icon I_menu;
 extern const Icon I_playback;
 extern const Icon I_settings;
+extern const Icon I_Lockscreen;
+
+/* Ported from ElicoftZ/Momuntum_Flipper_For_T_Embed, GPLv3. */
+extern const Icon A_Momentum_14;
+extern const Icon A_Wifi_14;
+extern const Icon A_Bluetooth_14;
+extern const Icon A_Nrf24_14;
+extern const Icon A_Wardriving_14;
+extern const Icon A_Mp3_14;
+extern const Icon A_Doom_14;
+extern const Icon A_Recorder_14;
+extern const Icon I_BleDetector_14;
+
+/* Streaming app tile. */
+extern const Icon I_Streaming_14;
+
+/* Control Centre tile icons (16x16) ported from
+ * ElicoftZ/Momuntum_Flipper_For_T_Embed, GPLv3. */
+extern const Icon I_CC_Bluetooth_16x16;
+extern const Icon I_CC_Brightness_16x16;
+extern const Icon I_CC_DarkMode_16x16;
+extern const Icon I_CC_DualBoot_16x16;
+extern const Icon I_CC_LefthandedMode_16x16;
+extern const Icon I_CC_Lock_16x16;
+extern const Icon I_CC_Mesh_16x16;
+extern const Icon I_CC_Momentum_16x16;
+extern const Icon I_CC_Qflipper_16x16;
+extern const Icon I_CC_Settings_16x16;
+extern const Icon I_CC_UsbStorage_16x16;
+extern const Icon I_CC_Volume_16x16;
+extern const Icon I_CC_Wake_16x16;
+extern const Icon I_CC_Wifi_16x16;
+
+#define I_CC_ICONS_COUNT 14
+extern const Icon* const I_CC_Icons[I_CC_ICONS_COUNT];

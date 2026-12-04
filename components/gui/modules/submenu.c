@@ -3,6 +3,7 @@
 #include <assets_icons.h>
 #include "../elements.h"
 #include <furi.h>
+#include <locale/locale.h>
 #include <m-array.h>
 
 struct Submenu {
@@ -103,7 +104,11 @@ static void submenu_view_draw_callback(Canvas* canvas, void* _model) {
 
     if(!furi_string_empty(model->header)) {
         canvas_set_font(canvas, FontPrimary);
-        if(model->header_centered) {
+        const char* header_text = locale_translate(furi_string_get_cstr(model->header));
+        if(locale_str_is_cjk(header_text)) {
+            canvas_draw_str_cjk(canvas, 4, 12, header_text);
+            canvas_set_font(canvas, FontPrimary);
+        } else if(model->header_centered) {
             canvas_draw_str_aligned(
                 canvas,
                 canvas_width(canvas) / 2,
@@ -158,26 +163,32 @@ static void submenu_view_draw_callback(Canvas* canvas, void* _model) {
                     &I_Lock_7x8);
             }
 
-            FuriString* disp_str = furi_string_alloc_set(SubmenuItemArray_cref(it)->label);
-            elements_string_fit_width(canvas, disp_str, item_width - (is_locked ? 21 : 11));
-
-            if(SubmenuItemArray_cref(it)->centered) {
-                canvas_draw_str_aligned(
-                    canvas,
-                    item_width / 2,
-                    y_offset + (item_position * item_height) + item_height - 4,
-                    AlignCenter,
-                    AlignBottom,
-                    furi_string_get_cstr(disp_str));
+            const char* translated_label = locale_translate(furi_string_get_cstr(SubmenuItemArray_cref(it)->label));
+            if(locale_str_is_cjk(translated_label)) {
+                canvas_draw_str_cjk(canvas, 6, y_offset + (item_position * item_height) + item_height - 4, translated_label);
+                canvas_set_font(canvas, FontSecondary);
             } else {
+                FuriString* disp_str = furi_string_alloc_set(SubmenuItemArray_cref(it)->label);
+                elements_string_fit_width(canvas, disp_str, item_width - (is_locked ? 21 : 11));
+                
+                if(SubmenuItemArray_cref(it)->centered) {
+                canvas_draw_str_aligned(
+                canvas,
+                item_width / 2,
+                y_offset + (item_position * item_height) + item_height - 4,
+                AlignCenter,
+                AlignBottom,
+                furi_string_get_cstr(disp_str));
+                } else {
                 canvas_draw_str(
-                    canvas,
-                    6,
-                    y_offset + (item_position * item_height) + item_height - 4,
-                    furi_string_get_cstr(disp_str));
+                canvas,
+                6,
+                y_offset + (item_position * item_height) + item_height - 4,
+                furi_string_get_cstr(disp_str));
+                }
+                
+                furi_string_free(disp_str);
             }
-
-            furi_string_free(disp_str);
         }
 
         position++;

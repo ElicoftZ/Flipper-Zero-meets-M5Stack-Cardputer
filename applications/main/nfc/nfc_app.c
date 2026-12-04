@@ -5,6 +5,9 @@
 
 #include <dolphin/dolphin.h>
 #include <loader/firmware_api/firmware_api.h>
+#include <btshim.h>
+#include <esp_heap_caps.h>
+#include <furi_hal_diag.h>
 
 bool nfc_custom_event_callback(void* context, uint32_t event) {
     furi_assert(context);
@@ -51,6 +54,14 @@ NfcApp* nfc_app_alloc(void) {
         instance->view_dispatcher, nfc_back_event_callback);
 
     instance->nfc = nfc_alloc();
+    if(!instance->nfc) {
+        /* nfc_alloc() is the only pointer handed out before this one that can
+         * fail on its own, and it fails only when the board is out of RAM. */
+        scene_manager_free(instance->scene_manager);
+        view_dispatcher_free(instance->view_dispatcher);
+        free(instance);
+        return NULL;
+    }
 
     instance->api_resolver = composite_api_resolver_alloc();
     composite_api_resolver_add(instance->api_resolver, firmware_api_interface);
@@ -458,28 +469,6 @@ void nfc_append_filename_string_when_present(NfcApp* instance, FuriString* strin
     }
 }
 
-static bool nfc_is_hal_ready(void) {
-    if(furi_hal_nfc_is_hal_ready() != FuriHalNfcErrorNone) {
-        // No connection to the chip, show an error screen
-        DialogsApp* dialogs = furi_record_open(RECORD_DIALOGS);
-        DialogMessage* message = dialog_message_alloc();
-        dialog_message_set_header(message, "NFC Not Available", 64, 8, AlignCenter, AlignTop);
-        dialog_message_set_text(
-            message,
-            "No NFC module detected.\nConnect an M5Unit NFC/RFID2\nmodule to the Grove port.",
-            64,
-            34,
-            AlignCenter,
-            AlignCenter);
-        dialog_message_show(dialogs, message);
-        dialog_message_free(message);
-        furi_record_close(RECORD_DIALOGS);
-        return false;
-    } else {
-        return true;
-    }
-}
-
 static void nfc_show_initial_scene_for_device(NfcApp* nfc) {
     NfcProtocol prot = nfc_device_get_protocol(nfc->nfc_device);
     uint32_t scene = nfc_protocol_support_has_feature(
@@ -515,11 +504,82 @@ void nfc_app_run_external(NfcApp* nfc, const char* app_path) {
     view_dispatcher_stop(nfc->view_dispatcher);
 }
 
+/* On-screen reason instead of a silent reboot: the serial log is unreadable
+ * on this board, so the dialog is the only place the user can see why the app
+ * did not open. */
+static void nfc_app_show_ram_error(size_t free_bytes, size_t big_bytes) {
+    char text[96];
+    snprintf(
+        text,
+        sizeof(text),
+        "%u KB free, %u KB largest.\nClose Bluetooth or reboot.",
+        (unsigned)(free_bytes / 1024),
+        (unsigned)(big_bytes / 1024));
+
+    DialogsApp* dialogs = furi_record_open(RECORD_DIALOGS);
+    DialogMessage* message = dialog_message_alloc();
+    dialog_message_set_header(message, "Not enough RAM", 64, 4, AlignCenter, AlignTop);
+    dialog_message_set_text(message, text, 64, 30, AlignCenter, AlignCenter);
+    dialog_message_set_buttons(message, NULL, NULL, "OK");
+    dialog_message_show(dialogs, message);
+    dialog_message_free(message);
+    furi_record_close(RECORD_DIALOGS);
+}
+
 int32_t nfc_app(void* p) {
-    if(!nfc_is_hal_ready()) return 0;
+    const char* args = p;
+    /* The app no longer refuses to start without the Grove module: the start
+     * scene shows "NFC not attached" and unlocks itself when the unit is
+     * plugged in, so a missing or momentarily-undetected module can never eject
+     * the user back to the main menu. */
+    /* Same no-PSRAM trade-off as Sub-GHz: with the BLE stack up this app runs on
+     * the leftovers. Release the radio for the session and restore it on exit. */
+    Bt* bt = furi_record_open(RECORD_BT);
+    const BtStatus bt_status = bt_get_status(bt);
+    const bool bt_up =
+        bt_status == BtStatusAdvertising || bt_status == BtStatusConnected;
+    /* A launch with "RPC " arguments comes from the phone. Tearing the BLE stack
+     * down then disconnects the only thing controlling this app, which is what
+     * "NFC does not load when Bluetooth is on" looks like from the handset. The
+     * phone path therefore keeps the radio; only a local launch may reclaim
+     * it. */
+    const bool launched_over_rpc = args && strncmp(args, "RPC ", 4) == 0;
+    const bool bt_released = bt_up && !launched_over_rpc &&
+                             heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < (56 * 1024);
+    if(bt_released) {
+        FURI_LOG_I("NfcApp", "Releasing BLE stack to free RAM for NFC");
+        bt_stop_stack(bt);
+    }
+
+    fw_diag_log(
+        "NFC start bt=%d free=%u",
+        bt_up ? 1 : 0,
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+
+    /* Refuse politely instead of faulting: with the BLE stack resident this
+     * app allocates ~14 KB in small pieces, and the GUI strings it grows on
+     * the way in abort the firmware if a realloc fails. The loader has
+     * already taken its own share, so check what is actually left. */
+    const size_t ram_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const size_t ram_big = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if(ram_free < (48 * 1024) || ram_big < (12 * 1024)) {
+        nfc_app_show_ram_error(ram_free, ram_big);
+        furi_record_close(RECORD_BT);
+        return 0;
+    }
 
     NfcApp* nfc = nfc_app_alloc();
-    const char* args = p;
+    if(!nfc) {
+        nfc_app_show_ram_error(ram_free, ram_big);
+        furi_record_close(RECORD_BT);
+        return 0;
+    }
+
+    /* TEMP diag: what the app itself costs while the BLE stack is resident. */
+    fw_diag_log(
+        "NFC alloc free=%u big=%u",
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
     if(args && strlen(args)) {
         if(sscanf(args, "RPC %p", &nfc->rpc_ctx) == 1) {
@@ -555,6 +615,15 @@ int32_t nfc_app(void* p) {
     }
 
     nfc_app_free(nfc);
+
+    fw_diag_log(
+        "NFC free free=%u",
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+
+    if(bt_released) {
+        bt_start_stack_async(bt);
+    }
+    furi_record_close(RECORD_BT);
 
     return 0;
 }

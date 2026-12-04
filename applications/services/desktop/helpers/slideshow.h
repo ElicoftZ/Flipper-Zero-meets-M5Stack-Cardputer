@@ -8,6 +8,7 @@ Slideshow* slideshow_alloc(void);
 
 void slideshow_free(Slideshow* slideshow);
 bool slideshow_load(Slideshow* slideshow, const char* fspath);
+bool slideshow_load_builtin(Slideshow* slideshow);
 bool slideshow_is_loaded(Slideshow* slideshow);
 bool slideshow_is_one_page(Slideshow* slideshow);
 void slideshow_goback(Slideshow* slideshow);

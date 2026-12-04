@@ -3,11 +3,27 @@
 #include <flipper.h>
 #include <applications.h>
 #include <loader/loader.h>
+#include <momentum/momentum.h>
+#include <btshim.h>
 
 #include <esp_log.h>
 #include <esp_rom_uart.h>
-#include <esp_heap_caps.h>
 
+
+
+static int32_t bt_off_thread(void* context) {
+    UNUSED(context);
+    furi_delay_ms(6000);
+    Bt* bt = furi_record_open(RECORD_BT);
+    BtSettings s = {.enabled = false};
+    bt_set_settings(bt, &s);
+    furi_delay_ms(500);
+    BtSettings now = {0};
+    bt_get_settings(bt, &now);
+    ESP_LOGW("BtOff", "BT clear done, enabled=%d", (int)now.enabled);
+    furi_record_close(RECORD_BT);
+    return 0;
+}
 static const char* TAG = "Main";
 
 static void log_internal_registry(
@@ -128,6 +144,8 @@ void app_main(void) {
     };
     furi_log_add_handler(log_handler);
 
+    momentum_settings_set_defaults(&momentum_settings);
+
     furi_hal_init_early();
     furi_hal_init();
     flipper_init();
@@ -142,6 +160,11 @@ void app_main(void) {
         furi_thread_set_appid(thread, FLIPPER_SERVICES[i].appid);
         furi_thread_start(thread);
 
+        if(FLIPPER_SERVICES[i].appid &&
+           strcmp(FLIPPER_SERVICES[i].appid, RECORD_STORAGE) == 0) {
+            momentum_settings_load();
+        }
+
         furi_delay_ms(10);
     }
 
@@ -151,13 +174,12 @@ void app_main(void) {
 
     ESP_LOGI(TAG, "All services started, entering background...");
 
-    /* TEMP DEBUG: log free heap at the desktop so we can confirm the BT-deferral
-     * memory fix (expect ~100 KB free with BT deferred, vs ~36 KB before). */
-    furi_delay_ms(3000);
-    ESP_LOGW("HEAP", "desktop free=%u largest=%u",
-             (unsigned)esp_get_free_heap_size(),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 
+
+    {
+        FuriThread* t = furi_thread_alloc_ex("BtOff", 4096, bt_off_thread, NULL);
+        if(t) furi_thread_start(t);
+    }
     // This blocks forever (thread scrubber)
     furi_background();
 }

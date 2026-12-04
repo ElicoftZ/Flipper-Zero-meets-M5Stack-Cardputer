@@ -1,5 +1,6 @@
 #include "environment.h"
 #include "registry.h"
+#include "keeloq_mfcodes_builtin.h"
 
 struct SubGhzEnvironment {
     SubGhzKeystore* keystore;
@@ -36,7 +37,19 @@ void subghz_environment_free(SubGhzEnvironment* instance) {
 
 bool subghz_environment_load_keystore(SubGhzEnvironment* instance, const char* filename) {
     furi_check(instance);
-    return subghz_keystore_load(instance->keystore, filename);
+    bool loaded = subghz_keystore_load(instance->keystore, filename);
+
+    /* Both keystore files (keeloq_mfcodes and keeloq_mfcodes_user) are looked up
+     * under EXT_PATH, i.e. on the SD card, and the built-in one is an AES-256
+     * encrypted keystore. On a board with no card that means zero manufacturer
+     * keys, so KeeLoq decoding can never name a remote. Seed the compiled-in
+     * table whenever a load leaves the store empty; the follow-up load attempt
+     * in the callers then finds it non-empty and seeds nothing twice. */
+    if(SubGhzKeyArray_size(*subghz_keystore_get_data(instance->keystore)) == 0) {
+        keeloq_mfcodes_add_builtin(instance->keystore);
+    }
+
+    return loaded;
 }
 
 SubGhzKeystore* subghz_environment_get_keystore(SubGhzEnvironment* instance) {

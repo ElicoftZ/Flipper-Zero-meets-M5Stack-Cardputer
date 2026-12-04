@@ -1,0 +1,15 @@
+App(
+    appid="hotspot_arcade",
+    name="Hotspot Arcade",
+    apptype=FlipperAppType.EXTERNAL,  # hidden from the menu until it opens reliably
+    entry_point="hotspot_arcade_app",
+    requires=[
+        "gui",
+        "loader",
+    ],
+    stack_size=8 * 1024,
+    icon="I_Streaming_14",
+    order=68,
+    fap_description="Offline multiplayer party games over a built-in WiFi AP + captive portal (20 games, phones are the controllers)",
+    fap_version="1.0",
+)

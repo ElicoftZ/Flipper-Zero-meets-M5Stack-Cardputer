@@ -103,35 +103,15 @@ static const NfcSupportedCardsPlugin* nfc_supported_cards_get_plugin(
     NfcSupportedCardsLoadContext* instance,
     const char* name,
     const ElfApiInterface* api_interface) {
-    furi_assert(instance);
-    furi_assert(name);
+    /* Supported-cards plugins are FAPs mapped from the SD card into executable
+     * RAM, which this board cannot do (no PSRAM, no spare internal RAM). Never
+     * attempt the load: a NULL plugin just means "no extra info for this card",
+     * which the callers already handle. */
+    UNUSED(instance);
+    UNUSED(name);
+    UNUSED(api_interface);
 
-    const NfcSupportedCardsPlugin* plugin = NULL;
-    FuriString* plugin_path = furi_string_alloc_printf(
-        "%s/%s%s", NFC_SUPPORTED_CARDS_PLUGINS_PATH, name, NFC_SUPPORTED_CARDS_PLUGIN_SUFFIX);
-    do {
-        if(instance->app) flipper_application_free(instance->app);
-        instance->app = flipper_application_alloc(instance->storage, api_interface);
-
-        if(flipper_application_preload(instance->app, furi_string_get_cstr(plugin_path)) !=
-           FlipperApplicationPreloadStatusSuccess)
-            break;
-        if(!flipper_application_is_plugin(instance->app)) break;
-        if(flipper_application_map_to_memory(instance->app) != FlipperApplicationLoadStatusSuccess)
-            break;
-        const FlipperAppPluginDescriptor* descriptor =
-            flipper_application_plugin_get_descriptor(instance->app);
-
-        if(descriptor == NULL) break;
-
-        if(strcmp(descriptor->appid, NFC_SUPPORTED_CARD_PLUGIN_APP_ID) != 0) break;
-        if(descriptor->ep_api_version != NFC_SUPPORTED_CARD_PLUGIN_API_VERSION) break;
-
-        plugin = descriptor->entry_point;
-    } while(false);
-    furi_string_free(plugin_path);
-
-    return plugin;
+    return NULL;
 }
 
 static const NfcSupportedCardsPlugin* nfc_supported_cards_get_next_plugin(

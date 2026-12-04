@@ -14,7 +14,11 @@
 #define TAG "SubGhzProtocolBinRaw"
 
 //change very carefully, RAM ends at the most inopportune moment
-#define BIN_RAW_BUF_RAW_SIZE  2048
+/* The classification step only ever looks at the first 512 entries
+ * (see the data_raw_ind < 512 check below), so half of this buffer was never
+ * read. Halving it returns 5 KB of internal RAM, which this no-PSRAM board
+ * needs while the BLE stack is up. */
+#define BIN_RAW_BUF_RAW_SIZE  1024
 #define BIN_RAW_BUF_DATA_SIZE 512
 
 #define BIN_RAW_THRESHOLD_RSSI     -85.0f

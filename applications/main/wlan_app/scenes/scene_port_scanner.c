@@ -36,7 +36,10 @@ static bool s_thread_running = false;
 static volatile bool s_scanning = false;
 static volatile bool s_scan_complete = false;
 static volatile uint8_t s_progress = 0;
-static WlanPortscanEntry s_open_ports[WLAN_PORTSCAN_MAX_OPEN];
+/* The open-port table is ~2.5 KB. It used to be file-scope so it stayed in
+ * internal .bss forever; it is only needed while a scan runs, so it is heap
+ * allocated when a scan starts and released once the worker is joined. */
+static WlanPortscanEntry* s_open_ports;
 static volatile uint8_t s_open_count = 0;
 
 static const char* port_service_name(uint16_t port) {
@@ -183,7 +186,7 @@ static void* portscan_thread(void* arg) {
         char banner[64];
         if(probe_port(ip, SCAN_PORTS[i], banner, sizeof(banner))) {
             uint8_t idx = s_open_count;
-            if(idx < WLAN_PORTSCAN_MAX_OPEN) {
+            if(idx < WLAN_PORTSCAN_MAX_OPEN && s_open_ports) {
                 WlanPortscanEntry* e = &s_open_ports[idx];
                 e->port = SCAN_PORTS[i];
                 strncpy(e->service, port_service_name(SCAN_PORTS[i]),
@@ -264,6 +267,11 @@ static void portscan_worker_stop(void) {
         s_thread_running = false;
         s_scan_thread = 0;
     }
+    /* Nobody can read the table any more: the worker is joined and the scene
+     * clears s_scanning, so hand the ~2.5 KB back to the heap. */
+    free(s_open_ports);
+    s_open_ports = NULL;
+    s_open_count = 0;
 }
 
 static void portscan_start_scan(WlanApp* app, uint32_t ip) {
@@ -274,13 +282,22 @@ static void portscan_start_scan(WlanApp* app, uint32_t ip) {
     s_progress = 0;
     s_open_count = 0;
     s_scan_complete = false;
-    memset(s_open_ports, 0, sizeof(s_open_ports));
+    s_open_ports = malloc(sizeof(WlanPortscanEntry) * WLAN_PORTSCAN_MAX_OPEN);
 
     WlanPortscanViewModel* model = view_get_model(app->view_portscan);
     memset(model, 0, sizeof(*model));
     snprintf(model->target_ip, sizeof(model->target_ip), "%u.%u.%u.%u",
         (unsigned)(ip & 0xFF), (unsigned)((ip >> 8) & 0xFF),
         (unsigned)((ip >> 16) & 0xFF), (unsigned)((ip >> 24) & 0xFF));
+    if(!s_open_ports) {
+        model->scanning = false;
+        snprintf(model->status, sizeof(model->status), "Out of memory");
+        view_commit_model(app->view_portscan, true);
+        view_dispatcher_switch_to_view(app->view_dispatcher, WlanAppViewPortscan);
+        s_scan_complete = true;
+        return;
+    }
+    memset(s_open_ports, 0, sizeof(WlanPortscanEntry) * WLAN_PORTSCAN_MAX_OPEN);
     model->scanning = true;
     snprintf(model->status, sizeof(model->status), "Scanning ...");
     view_commit_model(app->view_portscan, true);
@@ -372,7 +389,7 @@ bool wlan_app_scene_port_scanner_on_event(void* context, SceneManagerEvent event
         model->scanning = !s_scan_complete;
         model->progress = s_progress;
         model->count = s_open_count;
-        for(uint8_t i = 0; i < s_open_count && i < WLAN_PORTSCAN_MAX_OPEN; i++) {
+        for(uint8_t i = 0; s_open_ports && i < s_open_count && i < WLAN_PORTSCAN_MAX_OPEN; i++) {
             model->ports[i] = s_open_ports[i];
         }
         if(s_scan_complete) {

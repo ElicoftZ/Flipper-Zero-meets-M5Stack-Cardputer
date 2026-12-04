@@ -131,6 +131,18 @@ typedef enum {
 Nfc* nfc_alloc(void);
 
 /**
+ * @brief Acquire the NFC hardware session if it is not already held.
+ *
+ * The NFC frontend is hot-pluggable, so this may be called repeatedly: it is a
+ * no-op once the session is held, and it re-probes the hardware after a failed
+ * or released acquire.
+ *
+ * @param[in,out] instance Nfc instance.
+ * @returns true if the session is held on return.
+ */
+bool nfc_acquire(Nfc* instance);
+
+/**
  * @brief Delete an Nfc instance.
  *
  * Will release the NFC HAL lock, making it available for use by others.

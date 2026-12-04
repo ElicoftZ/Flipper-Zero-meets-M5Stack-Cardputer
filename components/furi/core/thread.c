@@ -207,6 +207,9 @@ void furi_thread_scrub(void) {
 FuriThread* furi_thread_alloc(void) {
     /* FuriThread contains StaticTask_t (TCB) which FreeRTOS requires in internal RAM */
     FuriThread* thread = heap_caps_calloc(1, sizeof(FuriThread), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if(!thread) {
+        return NULL;
+    }
 
     furi_thread_init_common(thread);
 
@@ -240,8 +243,21 @@ FuriThread* furi_thread_alloc_ex(
     FuriThreadCallback callback,
     void* context) {
     FuriThread* thread = furi_thread_alloc();
+    if(!thread) {
+        return NULL;
+    }
     furi_thread_set_name(thread, name);
     furi_thread_set_stack_size(thread, stack_size);
+    if(!thread->stack_buffer) {
+        /* Out of memory for the stack: hand NULL back so callers of
+         * furi_thread_alloc_ex can report the failure instead of the whole
+         * system panicking inside furi_thread_set_stack_size. Callers that use
+         * bare furi_thread_alloc + furi_thread_set_stack_size without checking
+         * are still guarded by the stack_buffer furi_check in
+         * furi_thread_start. */
+        furi_thread_free(thread);
+        return NULL;
+    }
     furi_thread_set_callback(thread, callback);
     furi_thread_set_context(thread, context);
     return thread;
@@ -310,12 +326,22 @@ void furi_thread_set_stack_size(FuriThread* thread, size_t stack_size) {
     if(!thread->stack_buffer) {
         thread->stack_buffer = heap_caps_malloc(stack_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
-    /* Out of memory for the stack: fail with a clear, logged panic instead of
-     * leaving stack_buffer NULL. furi_thread_start would otherwise hand
-     * xTaskCreateStatic a NULL stack and fault cryptically inside the loader's
-     * app-start path — the "crashes the loader" symptom when a heavy app (e.g.
-     * BLE Spam, 8 KB stack) is launched on a tight heap. */
-    furi_check(thread->stack_buffer, "Out of memory: thread stack allocation failed");
+    if(!thread->stack_buffer) {
+        /* Out of memory for the stack: leave stack_buffer NULL and stack_size
+         * unset instead of panicking here. furi_thread_alloc_ex turns this into
+         * a NULL return its callers can handle (freeing the thread cleanly);
+         * furi_thread_start still furi_checks the buffer so callers of bare
+         * furi_thread_alloc + furi_thread_set_stack_size that never check fail
+         * with a clear, logged panic rather than handing xTaskCreateStatic a
+         * NULL stack and faulting cryptically inside the loader's app-start
+         * path — the "crashes the loader" symptom when a heavy app (e.g. BLE
+         * Spam, 8 KB stack) is launched on a tight heap. */
+        FURI_LOG_E(
+            TAG,
+            "Out of memory: thread stack allocation failed (%zu bytes)",
+            (size_t)stack_size);
+        return;
+    }
     thread->stack_size = stack_size;
 }
 
@@ -403,6 +429,9 @@ void furi_thread_start(FuriThread* thread) {
     furi_check(thread->callback);
     furi_check(thread->state == FuriThreadStateStopped);
     furi_check(thread->stack_size > 0);
+    /* set_stack_size can now fail softly under OOM; never hand
+     * xTaskCreateStatic a NULL stack. */
+    furi_check(thread->stack_buffer, "thread stack not allocated");
 
     furi_thread_set_state(thread, FuriThreadStateStarting);
 

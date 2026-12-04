@@ -187,6 +187,15 @@ void canvas_set_custom_u8g2_font(Canvas* canvas, const uint8_t* font);
  */
 void canvas_draw_str(Canvas* canvas, int32_t x, int32_t y, const char* str);
 
+/** Draw UTF-8 string with the CJK font at position defined by x,y.
+ *
+ * @param canvas Canvas instance
+ * @param x x coordinate
+ * @param y y coordinate
+ * @param str C-string
+ */
+void canvas_draw_str_cjk(Canvas* canvas, int32_t x, int32_t y, const char* str);
+
 /** Draw aligned string defined by x, y.
  *
  * Align calculated from position of baseline, string width and ascent (height
@@ -268,6 +277,14 @@ void canvas_draw_icon_animation(
     Canvas* canvas,
     int32_t x,
     int32_t y,
+    IconAnimation* icon_animation);
+
+void canvas_draw_icon_animation_ex(
+    Canvas* canvas,
+    int32_t x,
+    int32_t y,
+    int32_t width_scale,
+    int32_t height_scale,
     IconAnimation* icon_animation);
 
 /** Draw icon at position defined by x,y.

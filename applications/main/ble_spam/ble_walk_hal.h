@@ -2,8 +2,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
-#include <esp_gap_ble_api.h>
-#include <esp_gattc_api.h>
+#include "ble_types_compat.h"
 
 #define BLE_WALK_MAX_DEVICES    32
 #define BLE_WALK_MAX_SERVICES   16

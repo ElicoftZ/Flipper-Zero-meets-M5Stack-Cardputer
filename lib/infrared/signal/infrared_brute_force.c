@@ -195,6 +195,12 @@ bool infrared_brute_force_send(InfraredBruteForce* brute_force, uint32_t signal_
            infrared_signal_read_body(brute_force->current_signal, brute_force->ff)))
         return false;
 
+    /* A TV that is already busy drops the first burst, and a handheld
+     * emitter aimed at an angle loses frames, so a single transmit often
+     * looks like "nothing happened". Send the frame twice with a short gap,
+     * which is also what a real remote does when a key is held. */
+    infrared_signal_transmit(brute_force->current_signal);
+    furi_delay_ms(30);
     infrared_signal_transmit(brute_force->current_signal);
     return true;
 }

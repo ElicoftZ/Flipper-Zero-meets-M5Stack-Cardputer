@@ -5,7 +5,10 @@
 #include <lib/toolbox/path.h>
 #include <float_tools.h>
 #include <esp_heap_caps.h>
+#include <btshim.h>
+#include <furi_hal_diag.h>
 #include "subghz_i.h"
+#include <furi_hal_subghz_i.h>
 
 #define TAG "SubGhzApp"
 
@@ -32,6 +35,12 @@ static void subghz_rpc_command_callback(const RpcAppSystemEvent* event, void* co
     SubGhz* subghz = context;
 
     furi_assert(subghz->rpc_ctx);
+
+    /* TEMP diag: which RPC event arrives before a crash. */
+    fw_diag_log(
+        "SG rpc t=%d free=%u",
+        (int)event->type,
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
     if(event->type == RpcAppEventTypeSessionClose) {
         view_dispatcher_send_custom_event(
@@ -427,26 +436,75 @@ void subghz_free(SubGhz* subghz, bool alloc_for_tx_only) {
 }
 
 int32_t subghz_app(void* p) {
-    /* No CC1101 radio detected at boot (e.g. no external SubGHz module on this
-     * board): show a clear "not available" message and exit, instead of opening
-     * an app that cannot work and would allocate the ~16 KB capture buffer. */
-    if(!furi_hal_subghz_is_connected()) {
+    /* Detect the CC1101 on launch instead of trusting the cached boot-time
+     * answer. A single transient probe failure (for example while the BLE stack
+     * is initialising and holding internal heap, or the SPI3 host is momentarily
+     * busy) used to leave the flag false, and then this check refused to open
+     * the app until the next periodic retry -- which is exactly how "turning
+     * Bluetooth on makes Sub-GHz fail" looks. An explicit launch must probe. */
+    /* The CC1101 read is occasionally all-ones (a single bad SPI transaction on
+     * the shared SPI3 bus -- observed at boot and on app launch while the BLE
+     * stack was up). One bad read must not latch "no radio": retry a few times
+     * before refusing to open the app. */
+    bool radio_ok = furi_hal_subghz_is_connected();
+    for(uint8_t attempt = 0; !radio_ok && attempt < 4; attempt++) {
+        furi_delay_ms(80);
+        radio_ok = furi_hal_subghz_reprobe();
+        if(!radio_ok) FURI_LOG_W(TAG, "CC1101 probe retry %u failed", attempt + 1);
+    }
+    if(!radio_ok) {
         FURI_LOG_W(TAG, "SubGHz: no CC1101 detected, aborting app launch");
+        char reason[96];
+        snprintf(
+            reason,
+            sizeof(reason),
+            "No CC1101 radio detected.\nConnect a SubGHz module.\n%u KB free",
+            (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
         DialogsApp* dialogs = furi_record_open(RECORD_DIALOGS);
         DialogMessage* message = dialog_message_alloc();
         dialog_message_set_header(message, "Sub-GHz Not Available", 64, 8, AlignCenter, AlignTop);
-        dialog_message_set_text(
-            message,
-            "No CC1101 radio detected.\nConnect a SubGHz module.",
-            64,
-            34,
-            AlignCenter,
-            AlignCenter);
+        dialog_message_set_text(message, reason, 64, 34, AlignCenter, AlignCenter);
         dialog_message_set_buttons(message, NULL, NULL, "OK");
         dialog_message_show(dialogs, message);
         dialog_message_free(message);
         furi_record_close(RECORD_DIALOGS);
         return 0;
+    }
+
+    /* This board has no PSRAM. With the BLE stack up only ~49 KB of internal RAM
+     * is left before this app allocates anything, which is under the floor the
+     * history needs (it warns and stops recording below 20 KB). Release the
+     * radio for the app's lifetime and restore it on exit -- the mirror image
+     * of what the BLE apps do when they borrow the stack. */
+    Bt* bt = furi_record_open(RECORD_BT);
+    const BtStatus bt_status = bt_get_status(bt);
+    const bool bt_up =
+        bt_status == BtStatusAdvertising || bt_status == BtStatusConnected;
+    /* A launch that carries arguments comes from the phone (RPC) or the CLI.
+     * When the phone is the one driving this app, tearing the BLE stack down to
+     * reclaim RAM disconnects the only thing that can control it: the app would
+     * keep running with the phone gone and the user sees "it froze". The phone
+     * path therefore never releases the radio; the trimmed buffers and the
+     * history floor have to make the two fit. */
+    const bool launched_over_rpc = p && strncmp(p, "RPC ", 4) == 0;
+    /* Coexistence first: the phone app drives Sub-GHz over BLE, so BLE must stay
+     * up whenever the heap can carry both. Only reclaim the radio for a local
+     * launch, where nothing depends on the link. */
+    const bool bt_released = bt_up && !launched_over_rpc &&
+                             heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < (56 * 1024);
+    if(bt_up && !bt_released) {
+        FURI_LOG_I(
+            TAG,
+            "BLE stays up, free=%u",
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    }
+    if(bt_released) {
+        FURI_LOG_I(TAG, "Releasing BLE stack to free RAM for Sub-GHz");
+        bt_stop_stack(bt);
+        FURI_LOG_I(
+            TAG,
+            "heap after BLE release: internal=%u",
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     }
 
     bool alloc_for_tx;
@@ -463,6 +521,12 @@ int32_t subghz_app(void* p) {
         heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
     SubGhz* subghz = subghz_alloc(alloc_for_tx);
+
+    /* TEMP diag: how much the Sub-GHz app itself consumes. */
+    fw_diag_log(
+        "SG alloc free=%u big=%u",
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
     FURI_LOG_I(
         TAG,
@@ -524,6 +588,11 @@ int32_t subghz_app(void* p) {
     furi_hal_power_suppress_charge_exit();
 
     subghz_free(subghz, alloc_for_tx);
+
+    if(bt_released) {
+        bt_start_stack_async(bt);
+    }
+    furi_record_close(RECORD_BT);
 
     return 0;
 }

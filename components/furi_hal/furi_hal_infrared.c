@@ -7,6 +7,7 @@
  */
 
 #include <furi_hal_infrared.h>
+#include <furi_hal_m5unit.h>
 #include <furi.h>
 
 #include <freertos/FreeRTOS.h>
@@ -18,6 +19,7 @@
 #include <driver/gptimer.h>
 #include <driver/gpio.h>
 #include <esp_heap_caps.h>
+#include <stdlib.h>
 
 #include BOARD_INCLUDE
 #include "furi_hal_resources.h"
@@ -81,7 +83,7 @@ typedef enum {
 static struct {
     rmt_channel_handle_t channel;
     rmt_receive_config_t rx_config;
-    rmt_symbol_word_t symbols[IR_RMT_RX_MAX_SYMBOLS];
+    rmt_symbol_word_t* symbols;
     FuriHalInfraredRxCaptureCallback capture_callback;
     void* capture_context;
     FuriHalInfraredRxTimeoutCallback timeout_callback;
@@ -175,8 +177,12 @@ static bool IRAM_ATTR ir_rmt_rx_done_callback(rmt_channel_handle_t channel,
     }
 
     /* Re-start receiving for next burst */
-    if(ir_state == InfraredStateAsyncRx) {
-        rmt_receive(channel, ir_rx.symbols, sizeof(ir_rx.symbols), &ir_rx.rx_config);
+    if(ir_state == InfraredStateAsyncRx && ir_rx.symbols) {
+        rmt_receive(
+            channel,
+            ir_rx.symbols,
+            IR_RMT_RX_MAX_SYMBOLS * sizeof(rmt_symbol_word_t),
+            &ir_rx.rx_config);
     }
 
     return false;
@@ -188,6 +194,14 @@ void furi_hal_infrared_async_rx_start(void) {
     FURI_LOG_E("IR", "Board has no IR support");
     return;
 #endif
+
+    if(!ir_rx.symbols) {
+        ir_rx.symbols = calloc(IR_RMT_RX_MAX_SYMBOLS, sizeof(rmt_symbol_word_t));
+        if(!ir_rx.symbols) {
+            FURI_LOG_E("IR", "Failed to allocate IR RX symbol buffer");
+            return;
+        }
+    }
 
     /* Route RX to the active input: the Grove M5Unit TSOP when an external
      * module is selected, otherwise the board's internal IR RX pin. */
@@ -231,7 +245,11 @@ void furi_hal_infrared_async_rx_start(void) {
     ir_state = InfraredStateAsyncRx;
 
     /* Start receiving */
-    ESP_ERROR_CHECK(rmt_receive(ir_rx.channel, ir_rx.symbols, sizeof(ir_rx.symbols), &ir_rx.rx_config));
+    ESP_ERROR_CHECK(rmt_receive(
+        ir_rx.channel,
+        ir_rx.symbols,
+        IR_RMT_RX_MAX_SYMBOLS * sizeof(rmt_symbol_word_t),
+        &ir_rx.rx_config));
 }
 
 void furi_hal_infrared_async_rx_stop(void) {
@@ -245,6 +263,9 @@ void furi_hal_infrared_async_rx_stop(void) {
     rmt_disable(ir_rx.channel);
     rmt_del_channel(ir_rx.channel);
     ir_rx.channel = NULL;
+
+    free(ir_rx.symbols);
+    ir_rx.symbols = NULL;
 
     /* Stop and delete timeout timer if active */
     if(ir_rx.timeout_timer) {
@@ -401,12 +422,21 @@ static void ir_tx_task(void* arg) {
 
         if(sym_count > 0) {
             /* Transmit the whole packet in a single (gapless) transaction */
-            ESP_ERROR_CHECK(rmt_transmit(
-                ir_tx.channel, ir_tx.copy_encoder,
-                symbols, sym_count * sizeof(rmt_symbol_word_t),
-                &tx_config));
-            /* Wait for transmission to complete */
-            ESP_ERROR_CHECK(rmt_tx_wait_all_done(ir_tx.channel, portMAX_DELAY));
+            esp_err_t err = rmt_transmit(
+                ir_tx.channel,
+                ir_tx.copy_encoder,
+                symbols,
+                sym_count * sizeof(rmt_symbol_word_t),
+                &tx_config);
+            if(err == ESP_OK) {
+                /* Wait for transmission to complete */
+                err = rmt_tx_wait_all_done(ir_tx.channel, portMAX_DELAY);
+            }
+            if(err != ESP_OK) {
+                /* A driver hiccup must end the signal, not reboot the device. */
+                FURI_LOG_E("IR", "IR TX failed: %s", esp_err_to_name(err));
+                break;
+            }
         }
 
         if(packet_end) {
@@ -544,62 +574,23 @@ bool furi_hal_infrared_is_busy(void) {
 
 FuriHalInfraredTxPin furi_hal_infrared_detect_tx_output(void) {
     /*
-     * Hardware loopback probe for the M5Unit IR module on the Grove connector.
-     * Grove SDA (G2) feeds the module's IR LED; Grove SCL (G1) is the TSOP
-     * receiver output (active-LOW when it sees a 38 kHz carrier). Emit ~20
-     * cycles of 38 kHz on G2 and watch G1: if it pulls LOW the module is
-     * present -> use the Grove/external TX; otherwise fall back to the internal
-     * LED (G44). No module -> behaves exactly like the old stub (Internal).
+     * The Grove-port probe lives in furi_hal_m5unit.c: it is the single owner
+     * of the external Grove bus and caches one result for every consumer
+     * (NFC, SubGHz, nRF24 and IR). It ACK-probes the M5 unit catalogue there and
+     * falls back to the 38 kHz loopback on Grove G2/G1, which is how an M5Unit
+     * IR module is recognised (see m5unit_grove_ir_loopback()).
+     *
+     * A detected IR unit means the IR LED/TSOP of that module is wired to the
+     * Grove pins, so TX and RX must go there instead of the internal LED (G44).
+     * When the probe is inconclusive (bus owned by the NFC HAL, or no Grove
+     * connector on this board) the internal LED is reported, exactly as the
+     * previous in-place probe did.
      */
-#if defined(BOARD_PIN_QWIIC_SDA) && defined(BOARD_PIN_QWIIC_SCL)
-    gpio_config_t tx_cfg = {
-        .pin_bit_mask = (1ULL << IR_GROVE_TX_GPIO),
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&tx_cfg);
-
-    gpio_config_t rx_cfg = {
-        .pin_bit_mask = (1ULL << IR_GROVE_RX_GPIO),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&rx_cfg);
-
-    gpio_set_level(IR_GROVE_TX_GPIO, 0);
-    furi_delay_ms(2);
-
-    bool module_detected = false;
-    for(int i = 0; i < 20 && !module_detected; i++) {
-        gpio_set_level(IR_GROVE_TX_GPIO, 1);
-        furi_delay_us(13); /* ~38 kHz half-period */
-        gpio_set_level(IR_GROVE_TX_GPIO, 0);
-        furi_delay_us(13);
-        if(gpio_get_level(IR_GROVE_RX_GPIO) == 0) {
-            module_detected = true;
-        }
-    }
-
-    /* Restore both pins to Hi-Z so the RMT RX/TX HAL can reclaim them. */
-    gpio_config_t restore_cfg = {
-        .pin_bit_mask = (1ULL << IR_GROVE_TX_GPIO) | (1ULL << IR_GROVE_RX_GPIO),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    gpio_config(&restore_cfg);
-
-    if(module_detected) {
-        FURI_LOG_I("IR", "M5Unit IR module detected on Grove (G2/G1) - using external TX");
+    if(furi_hal_m5unit_is_present(FuriHalM5UnitIr)) {
+        FURI_LOG_I("IR", "M5Unit IR module on Grove (G2/G1) - using external TX");
         return FuriHalInfraredTxPinExtPA7;
     }
     FURI_LOG_I("IR", "No IR module on Grove - using internal LED (G44)");
-#endif
     return FuriHalInfraredTxPinInternal;
 }
 

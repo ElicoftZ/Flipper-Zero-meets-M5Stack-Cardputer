@@ -61,6 +61,12 @@ typedef enum {
 
 /* ---- Static state ---- */
 static FuriMutex* speaker_mutex = NULL;
+/* HAL bring-up state. While a FAP owns I2S_NUM_0 (furi_hal_speaker_deinit)
+ * this is false: the mutex stays allocated so a concurrent owner can still
+ * release it, acquire() refuses cleanly, and only the pre-teardown owner
+ * keeps seeing itself as owner (is_mine) — non-owners never touch the
+ * torn-down I2S state. */
+static bool speaker_inited = false;
 static i2s_chan_handle_t i2s_tx_handle = NULL;
 static bool i2s_channel_enabled = false;
 
@@ -287,8 +293,13 @@ static int32_t speaker_writer_thread(void* context) {
 /* ---- Public API ---- */
 
 void furi_hal_speaker_init(void) {
-    furi_assert(speaker_mutex == NULL);
-    speaker_mutex = furi_mutex_alloc(FuriMutexTypeNormal);
+    furi_check(!speaker_inited);
+    if(speaker_mutex == NULL) {
+        /* The mutex is deliberately kept across deinit/init cycles: an app or
+         * the notification service may hold it while the HAL is torn down
+         * (a tone in flight), and must not release a freed mutex. */
+        speaker_mutex = furi_mutex_alloc(FuriMutexTypeNormal);
+    }
 
     /* Release pin 40 from LCD RST usage — the display driver only pulses it
      * during init and does not need it afterwards. */
@@ -349,12 +360,15 @@ void furi_hal_speaker_init(void) {
     speaker_thread_run = true;
     furi_thread_start(speaker_thread);
 
+    speaker_inited = true;
+
     FURI_LOG_I(TAG, "Init OK (I2S, BCLK=%d WS=%d DOUT=%d)",
                BOARD_PIN_SPEAKER_BCLK, BOARD_PIN_SPEAKER_WCLK, BOARD_PIN_SPEAKER_DOUT);
 }
 
 void furi_hal_speaker_deinit(void) {
-    furi_check(speaker_mutex != NULL);
+    furi_check(speaker_inited);
+    speaker_inited = false;
 
     /* Stop writer thread */
     speaker_thread_run = false;
@@ -384,13 +398,13 @@ void furi_hal_speaker_deinit(void) {
         wave_buffer = NULL;
     }
 
-    furi_mutex_free(speaker_mutex);
-    speaker_mutex = NULL;
+    /* speaker_mutex stays allocated (see furi_hal_speaker_init). */
 }
 
 bool furi_hal_speaker_acquire(uint32_t timeout) {
     furi_check(!FURI_IS_IRQ_MODE());
 
+    if(!speaker_inited) return false;
     if(furi_mutex_acquire(speaker_mutex, timeout) == FuriStatusOk) {
         /* Enable I2S channel on first acquire */
         if(!i2s_channel_enabled) {
@@ -409,18 +423,37 @@ bool furi_hal_speaker_acquire(uint32_t timeout) {
 
 void furi_hal_speaker_release(void) {
     furi_check(!FURI_IS_IRQ_MODE());
-    furi_check(furi_hal_speaker_is_mine());
+    furi_check(speaker_mutex != NULL);
 
+    if(!speaker_inited) {
+        /* The HAL was torn down (a FAP owns I2S) while this owner held the
+         * mutex. The mutex survives deinit — give it back instead of
+         * asserting on the stale state. */
+        furi_check(furi_mutex_release(speaker_mutex) == FuriStatusOk);
+        return;
+    }
+
+    furi_check(furi_hal_speaker_is_mine());
     furi_hal_speaker_stop();
     furi_check(furi_mutex_release(speaker_mutex) == FuriStatusOk);
 }
 
 bool furi_hal_speaker_is_mine(void) {
-    return (FURI_IS_IRQ_MODE()) ||
-           (furi_mutex_get_owner(speaker_mutex) == furi_thread_get_current_id());
+    if(FURI_IS_IRQ_MODE()) return true;
+    if(!speaker_inited) {
+        /* Torn down (a FAP owns I2S): the mutex survives, so the pre-teardown
+         * owner is still the owner. Report that so its release() (e.g.
+         * notification SoundOff) hands the mutex back instead of skipping and
+         * leaving it stale-owned across the next init. Non-owners still get
+         * false and never touch the torn-down I2S state. */
+        return speaker_mutex != NULL &&
+               furi_mutex_get_owner(speaker_mutex) == furi_thread_get_current_id();
+    }
+    return furi_mutex_get_owner(speaker_mutex) == furi_thread_get_current_id();
 }
 
 void furi_hal_speaker_start(float frequency, float volume) {
+    if(!speaker_inited) return; /* HAL torn down (a FAP owns I2S): stay silent */
     furi_check(furi_hal_speaker_is_mine());
 
     if(volume <= 0.0f) {
@@ -435,6 +468,7 @@ void furi_hal_speaker_start(float frequency, float volume) {
 }
 
 void furi_hal_speaker_start_gdo_mirror(const GpioPin* gdo_pin, float volume) {
+    if(!speaker_inited) return; /* HAL torn down (a FAP owns I2S): stay silent */
     furi_check(furi_hal_speaker_is_mine());
     furi_check(gdo_pin);
     furi_check(gdo_pin->pin < GPIO_NUM_MAX);
@@ -450,6 +484,7 @@ void furi_hal_speaker_start_gdo_mirror(const GpioPin* gdo_pin, float volume) {
 }
 
 void furi_hal_speaker_set_volume(float volume) {
+    if(!speaker_inited) return; /* HAL torn down (a FAP owns I2S): stay silent */
     furi_check(furi_hal_speaker_is_mine());
 
     if(volume <= 0.0f) {
@@ -464,6 +499,7 @@ void furi_hal_speaker_set_volume(float volume) {
 }
 
 void furi_hal_speaker_stop(void) {
+    if(!speaker_inited) return; /* HAL torn down (a FAP owns I2S): nothing to stop */
     furi_check(furi_hal_speaker_is_mine());
     speaker_mode = SpeakerModeIdle;
 }

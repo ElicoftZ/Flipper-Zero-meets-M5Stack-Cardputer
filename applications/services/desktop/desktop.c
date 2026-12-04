@@ -8,6 +8,7 @@
 #include <gui/gui_i.h>
 
 #include <locale/locale.h>
+#include <momentum/settings.h>
 #include <storage/storage.h>
 
 #include <assets_icons.h>
@@ -86,9 +87,11 @@ static void desktop_mesh_client_name(const uint8_t mac[MESH_MAC_LEN], char* out,
  * Thread → Storage erlaubt), bestätigen (Buddy löscht es dann), Overlay zeigen.
  * Dedup gegen Wiederholungen (Buddy sendet bis Ack erneut). */
 static void desktop_mesh_on_result(Desktop* desktop) {
-    /* pcap-Blob im PSRAM (einmalig, lazy) — spart internes DRAM. */
-    static uint8_t* blob = NULL;
-    if(!blob) blob = heap_caps_malloc(1400, MALLOC_CAP_SPIRAM);
+    /* pcap-Blob: kurzfristig alloziert und am Ende wieder freigegeben — der
+     * Puffer wird nur für die Dauer des Empfangs gebraucht und darf dem Heap
+     * nicht dauerhaft fehlen. */
+    uint8_t* blob = heap_caps_malloc(1400, MALLOC_CAP_SPIRAM);
+    if(!blob) blob = malloc(1400);
     if(!blob) return;
     uint8_t mac[MESH_MAC_LEN];
     uint8_t id = 0;
@@ -114,6 +117,8 @@ static void desktop_mesh_on_result(Desktop* desktop) {
         if(desktop->mesh_overlay_timer)
             furi_timer_start(desktop->mesh_overlay_timer, furi_ms_to_ticks(MESH_OVERLAY_MS));
     }
+
+    free(blob);
 }
 
 static void desktop_auto_lock_arm(Desktop*);
@@ -128,7 +133,12 @@ static void desktop_loader_callback(const void* message, void* context) {
 
     if(event->type == LoaderEventTypeApplicationBeforeLoad) {
         view_dispatcher_send_custom_event(desktop->view_dispatcher, DesktopGlobalBeforeAppStarted);
-        furi_check(furi_semaphore_acquire(desktop->animation_semaphore, 3000) == FuriStatusOk);
+        /* Das Desktop-Thread kann beim Abbau eines vorherigen Apps (Mesh,
+         * Animation, Laden) laenger beschaftigt sein als 3 s. Ein Timeout darf
+         * hier nicht das ganze Geraet neu starten. */
+        if(furi_semaphore_acquire(desktop->animation_semaphore, 3000) != FuriStatusOk) {
+            FURI_LOG_W(TAG, "Animation semaphore timeout, continuing app start");
+        }
     } else if(event->type == LoaderEventTypeNoMoreAppsInQueue) {
         view_dispatcher_send_custom_event(desktop->view_dispatcher, DesktopGlobalAfterAppFinished);
     }
@@ -202,7 +212,7 @@ static void desktop_clock_draw_callback(Canvas* canvas, void* context) {
             hour -= 12;
         }
         if(hour == 0) {
-            hour = 12;
+            hour = momentum_settings.midnight_format_00 ? 0 : 12;
         }
     }
 
@@ -253,7 +263,29 @@ static bool desktop_custom_event_callback(void* context, uint32_t event) {
         animation_manager_load_and_continue_animation(desktop->animation_manager);
         desktop_auto_lock_arm(desktop);
         desktop->app_running = false;
+        desktop_scene_slideshow_maybe_open(desktop);
 
+    } else if(event == DesktopGlobalLockButton || event == DesktopGlobalRecoveryButton) {
+        const uint32_t scene = scene_manager_get_current_scene(desktop->scene_manager);
+        const bool recovery = event == DesktopGlobalRecoveryButton;
+        if(desktop->locked) {
+            if(recovery && desktop_recovery_available() &&
+               (scene == DesktopSceneLocked ||
+                (scene == DesktopScenePinInput && !desktop->recovery_entry))) {
+                if(scene == DesktopScenePinInput) scene_manager_previous_scene(desktop->scene_manager);
+                desktop->recovery_entry = true;
+                scene_manager_next_scene(desktop->scene_manager, DesktopScenePinInput);
+            } else if(!recovery && scene == DesktopSceneLocked) {
+                if(desktop_credential_required()) {
+                    scene_manager_next_scene(desktop->scene_manager, DesktopScenePinInput);
+                } else {
+                    desktop_unlock(desktop);
+                }
+            }
+        } else if(!desktop->app_running &&
+                  (scene == DesktopSceneMain || scene == DesktopSceneLockMenu)) {
+            desktop_lock(desktop);
+        }
     } else if(event == DesktopGlobalAutoLock) {
         if(!desktop->app_running && !desktop->locked) {
             // Disable AutoLock if usb_inhibit_autolock option enabled and device have active USB session.
@@ -274,7 +306,9 @@ static bool desktop_custom_event_callback(void* context, uint32_t event) {
     } else if(event == DesktopMeshEventClientPairRequest) {
         /* Auch im Lock-Menü/anderen Scenes Pair-Confirm zeigen. Push eine neue
          * Scene; bei Yes/No navigiert die zurück zur Main-Scene (search). */
-        scene_manager_next_scene(desktop->scene_manager, DesktopSceneMeshPair);
+        if(!desktop->locked) {
+            scene_manager_next_scene(desktop->scene_manager, DesktopSceneMeshPair);
+        }
 
     } else if(event == DesktopMeshEventClientDisconnect) {
         /* Silent: Master hat das Pairing beendet. master.txt entfernen, keine
@@ -314,7 +348,12 @@ static void desktop_input_event_callback(const void* value, void* context) {
     furi_assert(context);
     const InputEvent* event = value;
     Desktop* desktop = context;
-    if(event->type == InputTypePress) {
+    if(event->type == InputTypeLock || event->type == InputTypeLockHold) {
+        view_dispatcher_send_custom_event(
+            desktop->view_dispatcher,
+            event->type == InputTypeLock ? DesktopGlobalLockButton : DesktopGlobalRecoveryButton);
+    } else if(event->type == InputTypePress && !desktop->locked && !desktop->app_running &&
+              desktop->settings.auto_lock_delay_ms) {
         desktop_start_auto_lock_timer(desktop);
     }
 }
@@ -336,20 +375,12 @@ static void desktop_stop_auto_lock_timer(Desktop* desktop) {
 
 static void desktop_auto_lock_arm(Desktop* desktop) {
     if(desktop->settings.auto_lock_delay_ms) {
-        if(!desktop->input_events_subscription) {
-            desktop->input_events_subscription = furi_pubsub_subscribe(
-                desktop->input_events_pubsub, desktop_input_event_callback, desktop);
-        }
         desktop_start_auto_lock_timer(desktop);
     }
 }
 
 static void desktop_auto_lock_inhibit(Desktop* desktop) {
     desktop_stop_auto_lock_timer(desktop);
-    if(desktop->input_events_subscription) {
-        furi_pubsub_unsubscribe(desktop->input_events_pubsub, desktop->input_events_subscription);
-        desktop->input_events_subscription = NULL;
-    }
 }
 
 static void desktop_clock_timer_callback(void* context) {
@@ -394,6 +425,8 @@ static void desktop_init_settings(Desktop* desktop) {
 
 static Desktop* desktop_alloc(void) {
     Desktop* desktop = malloc(sizeof(Desktop));
+    memset(&desktop->settings, 0, sizeof(desktop->settings));
+    desktop->settings.control_center_style = DesktopControlCenterStyleMomentum;
 
     desktop->animation_semaphore = furi_semaphore_alloc(1, 0);
     desktop->animation_manager = animation_manager_alloc();
@@ -427,6 +460,7 @@ static Desktop* desktop_alloc(void) {
     desktop->popup = popup_alloc();
     desktop->locked_view = desktop_view_locked_alloc();
     desktop->pin_input_view = desktop_view_pin_input_alloc();
+    desktop->password_input = text_input_alloc();
     desktop->pin_timeout_view = desktop_view_pin_timeout_alloc();
     desktop->slideshow_view = desktop_view_slideshow_alloc();
 
@@ -499,6 +533,10 @@ static Desktop* desktop_alloc(void) {
         desktop_view_pin_input_get_view(desktop->pin_input_view));
     view_dispatcher_add_view(
         desktop->view_dispatcher,
+        DesktopViewIdPasswordInput,
+        text_input_get_view(desktop->password_input));
+    view_dispatcher_add_view(
+        desktop->view_dispatcher,
         DesktopViewIdSlideshow,
         desktop_view_slideshow_get_view(desktop->slideshow_view));
 
@@ -508,6 +546,7 @@ static Desktop* desktop_alloc(void) {
     view_port_draw_callback_set(
         desktop->lock_icon_viewport, desktop_lock_icon_draw_callback, desktop);
     view_port_enabled_set(desktop->lock_icon_viewport, false);
+    gui_set_status_bar_hidden(desktop->gui, false);
     gui_add_view_port(desktop->gui, desktop->lock_icon_viewport, GuiLayerStatusBarLeft);
 
     // Dummy mode icon (disabled — no dummy mode on ESP32 port)
@@ -539,6 +578,9 @@ static Desktop* desktop_alloc(void) {
     desktop->storage = furi_record_open(RECORD_STORAGE);
     desktop->notification = furi_record_open(RECORD_NOTIFICATION);
     desktop->input_events_pubsub = furi_record_open(RECORD_INPUT_EVENTS);
+    desktop->locked = false;
+    desktop->recovery_entry = false;
+    desktop->intro_checked = false;
 
     desktop->auto_lock_timer =
         furi_timer_alloc(desktop_auto_lock_timer_callback, FuriTimerTypeOnce, desktop);
@@ -549,6 +591,8 @@ static Desktop* desktop_alloc(void) {
         furi_timer_alloc(desktop_clock_timer_callback, FuriTimerTypePeriodic, desktop);
 
     desktop->app_running = loader_is_locked(desktop->loader);
+    desktop->input_events_subscription = furi_pubsub_subscribe(
+        desktop->input_events_pubsub, desktop_input_event_callback, desktop);
 
     furi_record_create(RECORD_DESKTOP, desktop);
 
@@ -560,29 +604,26 @@ static Desktop* desktop_alloc(void) {
  */
 
 void desktop_lock(Desktop* desktop) {
-    furi_assert(!desktop->locked);
-
-    furi_hal_rtc_set_flag(FuriHalRtcFlagLock);
-
-    if(desktop_pin_code_is_set()) {
+    if(desktop->locked) return;
+    desktop->locked = true;
+    desktop_auto_lock_inhibit(desktop);
+    const bool protected = desktop_credential_required();
+    if(protected) {
+        furi_hal_rtc_set_flag(FuriHalRtcFlagLock);
         CliVcp* cli_vcp = furi_record_open(RECORD_CLI_VCP);
         cli_vcp_disable(cli_vcp);
         furi_record_close(RECORD_CLI_VCP);
     }
-
-    desktop_auto_lock_inhibit(desktop);
     scene_manager_set_scene_state(
         desktop->scene_manager, DesktopSceneLocked, DesktopSceneLockedStateFirstEnter);
     scene_manager_next_scene(desktop->scene_manager, DesktopSceneLocked);
-
     DesktopStatus status = {.locked = true};
     furi_pubsub_publish(desktop->status_pubsub, &status);
-
-    desktop->locked = true;
 }
 
 void desktop_unlock(Desktop* desktop) {
     furi_assert(desktop->locked);
+    const bool was_protected = furi_hal_rtc_is_flag_set(FuriHalRtcFlagLock);
 
     view_port_enabled_set(desktop->lock_icon_viewport, false);
     Gui* gui = furi_record_open(RECORD_GUI);
@@ -590,11 +631,13 @@ void desktop_unlock(Desktop* desktop) {
     furi_record_close(RECORD_GUI);
     desktop_view_locked_unlock(desktop->locked_view);
     scene_manager_search_and_switch_to_previous_scene(desktop->scene_manager, DesktopSceneMain);
+    desktop->locked = false;
+    desktop->recovery_entry = false;
     desktop_auto_lock_arm(desktop);
     furi_hal_rtc_reset_flag(FuriHalRtcFlagLock);
     furi_hal_rtc_set_pin_fails(0);
 
-    if(desktop_pin_code_is_set()) {
+    if(was_protected) {
         CliVcp* cli_vcp = furi_record_open(RECORD_CLI_VCP);
         cli_vcp_enable(cli_vcp);
         furi_record_close(RECORD_CLI_VCP);
@@ -603,7 +646,6 @@ void desktop_unlock(Desktop* desktop) {
     DesktopStatus status = {.locked = false};
     furi_pubsub_publish(desktop->status_pubsub, &status);
 
-    desktop->locked = false;
 }
 
 void desktop_set_dummy_mode_state(Desktop* desktop, bool enabled) {
@@ -632,11 +674,12 @@ void desktop_set_stealth_mode_state(Desktop* desktop, bool enabled) {
 
 bool desktop_api_is_locked(Desktop* instance) {
     furi_assert(instance);
-    return furi_hal_rtc_is_flag_set(FuriHalRtcFlagLock);
+    return instance->locked;
 }
 
 void desktop_api_unlock(Desktop* instance) {
     furi_assert(instance);
+    if(!instance->locked || desktop_credential_required()) return;
     view_dispatcher_send_custom_event(instance->view_dispatcher, DesktopGlobalApiUnlock);
 }
 
@@ -688,16 +731,10 @@ int32_t desktop_srv(void* p) {
 
     scene_manager_next_scene(desktop->scene_manager, DesktopSceneMain);
 
-    if(desktop_pin_code_is_set()) {
-        desktop_lock(desktop);
-    } else {
+    {
         CliVcp* cli_vcp = furi_record_open(RECORD_CLI_VCP);
         cli_vcp_enable(cli_vcp);
         furi_record_close(RECORD_CLI_VCP);
-    }
-
-    if(storage_file_exists(desktop->storage, SLIDESHOW_FS_PATH)) {
-        scene_manager_next_scene(desktop->scene_manager, DesktopSceneSlideshow);
     }
 
     if(!furi_hal_version_do_i_belong_here()) {
@@ -722,6 +759,15 @@ int32_t desktop_srv(void* p) {
     // Special case: autostart application is already running
     if(desktop->app_running && animation_manager_is_animation_loaded(desktop->animation_manager)) {
         animation_manager_unload_and_stall_animation(desktop->animation_manager);
+    }
+
+    const bool was_locked = furi_hal_rtc_is_flag_set(FuriHalRtcFlagLock);
+    if(was_locked || momentum_settings.lock_on_boot) {
+        if(desktop_credential_required()) {
+            desktop_lock(desktop);
+        } else if(was_locked) {
+            furi_hal_rtc_reset_flag(FuriHalRtcFlagLock);
+        }
     }
 
     view_dispatcher_run(desktop->view_dispatcher);

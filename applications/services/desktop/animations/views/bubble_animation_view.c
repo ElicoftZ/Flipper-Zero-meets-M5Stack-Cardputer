@@ -31,6 +31,8 @@ struct BubbleAnimationView {
     FuriTimer* timer;
     BubbleAnimationInteractCallback interact_callback;
     void* interact_callback_context;
+    /* True while a blocking animation is waiting to be dismissed. */
+    bool interact_pending;
 };
 
 static void bubble_animation_activate(BubbleAnimationView* view, bool force);
@@ -132,7 +134,20 @@ static bool bubble_animation_input_callback(InputEvent* event, void* context) {
         bubble_animation_activate(animation_view, false);
     }
 
-    if(event->key == InputKeyRight && event->type == InputTypeShort) {
+    /* Right short is the original gesture; this board has no reachable Right,
+     * so a plain OK stands in -- but only while something is actually waiting
+     * to be claimed.
+     *
+     * The gate is what makes a SHORT press safe here. This view sits ABOVE the
+     * desktop main view in the view stack, so an ungated OK would swallow the
+     * main menu for the rest of the session. With the flag, OK is borrowed for
+     * exactly as long as the blocking animation is on screen and hands itself
+     * straight back afterwards. */
+    const bool interact_key =
+        (event->key == InputKeyRight && event->type == InputTypeShort) ||
+        (event->key == InputKeyOk && event->type == InputTypeShort &&
+         animation_view->interact_pending);
+    if(interact_key) {
         /* Right button reserved for animation activation, so consume */
         consumed = true;
         if(animation_view->interact_callback) {
@@ -262,6 +277,7 @@ static Icon* bubble_animation_clone_first_frame(const Icon* icon_orig) {
     furi_assert(icon_orig->frames[0]);
 
     Icon* icon_clone = malloc(sizeof(Icon));
+    if(!icon_clone) return NULL;
     memcpy(icon_clone, icon_orig, sizeof(Icon));
 
     icon_clone->frames = malloc(sizeof(uint8_t*));
@@ -271,7 +287,14 @@ static Icon* bubble_animation_clone_first_frame(const Icon* icon_orig) {
      * for compressed header
      */
     size_t max_bitmap_size = ROUND_UP_TO(icon_orig->width, 8) * icon_orig->height + 1;
-    FURI_CONST_ASSIGN_PTR(icon_clone->frames[0], malloc(max_bitmap_size));
+    void* bitmap = malloc(max_bitmap_size);
+    if(!icon_clone->frames || !bitmap) {
+        free(icon_clone->frames);
+        free(bitmap);
+        free(icon_clone);
+        return NULL;
+    }
+    FURI_CONST_ASSIGN_PTR(icon_clone->frames[0], bitmap);
     memcpy((void*)icon_clone->frames[0], icon_orig->frames[0], max_bitmap_size);
     FURI_CONST_ASSIGN(icon_clone->frame_count, 1);
 
@@ -315,6 +338,7 @@ BubbleAnimationView* bubble_animation_view_alloc(void) {
     BubbleAnimationView* view = malloc(sizeof(BubbleAnimationView));
     view->view = view_alloc();
     view->interact_callback = NULL;
+    view->interact_pending = false;
     view->timer = furi_timer_alloc(bubble_animation_timer_callback, FuriTimerTypePeriodic, view);
 
     view_allocate_model(view->view, ViewModelTypeLocking, sizeof(BubbleAnimationViewModel));
@@ -385,7 +409,14 @@ void bubble_animation_freeze(BubbleAnimationView* view) {
     BubbleAnimationViewModel* model = view_get_model(view->view);
     furi_assert(model->current);
     furi_assert(!model->freeze_frame);
-    model->freeze_frame = bubble_animation_clone_first_frame(&model->current->icon_animation);
+    Icon* frozen = bubble_animation_clone_first_frame(&model->current->icon_animation);
+    if(frozen) {
+        model->freeze_frame = frozen;
+    }
+    /* current is dropped in BOTH cases: the caller frees the BubbleAnimation
+     * right after this returns, so keeping the pointer would dangle. On OOM
+     * (clone failed) the view draws nothing until load_and_continue selects
+     * a fresh idle animation. */
     model->current = NULL;
     view_commit_model(view->view, false);
     furi_timer_stop(view->timer);
@@ -396,10 +427,16 @@ void bubble_animation_unfreeze(BubbleAnimationView* view) {
     uint8_t frame_rate;
 
     BubbleAnimationViewModel* model = view_get_model(view->view);
-    furi_assert(model->freeze_frame);
-    bubble_animation_release_frame(&model->freeze_frame);
-    furi_assert(model->current);
-    frame_rate = model->current->icon_animation.frame_rate;
+    if(model->freeze_frame) {
+        bubble_animation_release_frame(&model->freeze_frame);
+    }
+    /* frame_rate 0 when freeze ran under OOM and never captured an
+     * animation — no timer is restarted and load_and_continue immediately
+     * selects a new idle. */
+    frame_rate = 0;
+    if(model->current) {
+        frame_rate = model->current->icon_animation.frame_rate;
+    }
     view_commit_model(view->view, true);
 
     furi_timer_start(view->timer, 1000 / frame_rate);
@@ -410,4 +447,9 @@ View* bubble_animation_get_view(BubbleAnimationView* view) {
     furi_assert(view);
 
     return view->view;
+}
+
+void bubble_animation_view_set_interact_pending(BubbleAnimationView* view, bool pending) {
+    furi_assert(view);
+    view->interact_pending = pending;
 }

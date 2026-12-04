@@ -20,13 +20,25 @@ extern "C" {
 
 #define RECORD_BT "bt"
 
-/* Minimum free internal RAM required before bringing up the BLE stack. The
- * controller + Bluedroid reserve ~64 KB the moment the radio starts; on this
- * no-PSRAM board (~200 KB total) starting below this threshold OOM-aborts
- * *inside* ESP-IDF and reboots the firmware. Every enable path checks this and
- * refuses gracefully instead. Tune on hardware. */
-#define BT_MIN_FREE_INTERNAL (72 * 1024)
-#define BT_MIN_LARGEST_INTERNAL (24 * 1024)
+/* Minimum free internal RAM / largest free block required before bringing up
+ * the BLE stack. Memory budget (cardputer_adv, serial capture 2026-07-02, see
+ * ble_spam_hal.c): the controller + Bluedroid consume ~36 KB from the moment
+ * the radio starts and bring-up allocations accumulate monotonically, so the
+ * gates must guarantee free >= ~36 KB consumption + a floor for whatever runs
+ * afterwards, and largest >= the biggest single init allocation (BTU task
+ * stack 4096 B, controller task stack 3584 B, BTC task stack 3072 B -- a
+ * 12 KB largest-block guard is ~2-3x that). 56 KB free keeps ~20 KB of
+ * post-start headroom while still passing after a BLE session (~54-66 KB
+ * left: the first Bluedroid init leaks ~13 KB of one-time persistent globals
+ * on this no-PSRAM IDF build, plus ~7 KB per further init/deinit cycle), so
+ * Settings -> Bluetooth keeps working after BLE Spam / BLE Detector ran. The
+ * old 72 KB / 24 KB gates were calibrated before the BLE footprint was
+ * shrunk; at 72 KB they silently refused to start after any BLE app session.
+ * Every enable path checks this and refuses gracefully instead. Starting
+ * below the free threshold OOM-aborts *inside* ESP-IDF and reboots the
+ * firmware. Tune on hardware. */
+#define BT_MIN_FREE_INTERNAL (56 * 1024)
+#define BT_MIN_LARGEST_INTERNAL (12 * 1024)
 
 typedef struct Bt Bt;
 
@@ -121,8 +133,60 @@ void bt_set_settings(Bt* bt, const BtSettings* settings);
 /** Stop BLE stack completely (blocking). Frees ~60KB internal RAM for WiFi. */
 void bt_stop_stack(Bt* bt);
 
-/** Restart BLE stack (blocking). Only starts if BT is enabled in settings. */
+/** Restart BLE stack (blocking). Only starts if BT is enabled in settings.
+ *  Blocks the CALLING thread until Bluedroid has fully re-initialised -- this
+ *  is the expensive (~1-2 s) path. Prefer bt_start_stack_async() where the
+ *  caller does not need BT immediately. */
 void bt_start_stack(Bt* bt);
+
+/** Asynchronous variant of bt_start_stack(): posts the start request and
+ *  returns immediately, so the loader/UI thread never blocks while Bluedroid
+ *  is brought back up (~1-2 s on this no-PSRAM board).
+ *
+ *  RACE GUARANTEE: every BT stack state transition is serialized through the
+ *  single BT service message queue (FIFO). Any later synchronous
+ *  bt_start_stack()/bt_stop_stack() posted from another thread is queued
+ *  strictly BEHIND this request and its caller blocks on the api_lock until
+ *  the service has fully processed it -- so a caller that truly needs BT
+ *  right now can never observe a half-initialised stack; it just waits.
+ *  Callers that drive the controller directly (BLE Spam/Walk/Detector) always
+ *  call the blocking bt_stop_stack() first, which serializes them the same
+ *  way. Poll bt_start_async_pending() to know when the restore finished. */
+void bt_start_stack_async(Bt* bt);
+
+/** true while an async start posted via bt_start_stack_async() has not yet
+ *  been fully processed by the BT service thread. Cheap volatile read. */
+bool bt_start_async_pending(void);
+
+/** Wall time in ms of the most recent bt_handle_stop_stack() / start_stack()
+ *  service-side execution (includes Bluedroid + controller transitions).
+ *  Refused/short-circuited runs report their (small) real duration. */
+uint32_t bt_get_last_stop_ms(void);
+uint32_t bt_get_last_start_ms(void);
+
+/** Bounded wait (5 ms steps) until the BT controller is IDLE and Bluedroid is
+ *  UNINITIALIZED, i.e. the radio is fully quiet and its RAM reclaimed.
+ *  Returns true if reached within timeout_ms, false if still busy. Replaces
+ *  the old blind furi_delay_ms(100) "just in case" waits in radio borrowers. */
+bool bt_wait_radio_idle(uint32_t timeout_ms);
+
+/** Fully tear down Bluedroid + the BT controller from any state using bounded
+ *  status polling (no blind delays): disable/deinit Bluedroid if initialized,
+ *  disable/deinit the controller if not IDLE. Returns true if the radio ended
+ *  up fully quiet within the per-step poll caps. Safe to call when already
+ *  down. Use after bt_stop_stack() only for stacks that bypass the BT service
+ *  (e.g. a partial BLE app start that left the controller INITED). */
+bool bt_radio_teardown(uint32_t timeout_ms);
+
+/** Reclaim the ~64 KB the BLE stack holds so a heavy external FAP can start.
+ *  Reversible: it only stops the stack, it does not release the controller's
+ *  reserved RAM, so bt_resume_after_heavy_app() can bring Bluetooth back with
+ *  no reboot. No-op if the stack is already down. Idempotent. */
+void bt_suspend_for_heavy_app(void);
+
+/** Undo bt_suspend_for_heavy_app(): restart the stack if we were the ones who
+ *  stopped it. No-op if nothing was suspended. Never reboots. */
+void bt_resume_after_heavy_app(void);
 
 /** Latch set by the WiFi app after it esp_bt_controller_mem_release()'s the BLE
  * controller to reclaim RAM. Once set, esp_bt_controller_init() would fault

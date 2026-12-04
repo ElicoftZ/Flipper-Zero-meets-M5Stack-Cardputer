@@ -49,6 +49,10 @@ static NfcCommand nfc_scene_read_poller_callback_slix(NfcGenericEvent event, voi
             instance->nfc_device, NfcProtocolSlix, nfc_poller_get_data(instance->poller));
         view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventPollerSuccess);
         return NfcCommandStop;
+    } else if(slix_event->type == SlixPollerEventTypeError) {
+        /* Card lost / read failed: report instead of looping forever. */
+        view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventCardLost);
+        return NfcCommandStop;
     }
 
     return NfcCommandContinue;

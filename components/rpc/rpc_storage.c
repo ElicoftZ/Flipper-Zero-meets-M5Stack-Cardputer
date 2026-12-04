@@ -8,6 +8,8 @@
 #include <toolbox/md5_calc.h>
 #include <toolbox/path.h>
 
+#include <string.h>
+
 #include <pb_decode.h>
 #include <storage.pb.h>
 #include <flipper.pb.h>
@@ -179,7 +181,7 @@ static void rpc_system_storage_stat_process(const PB_Main* request, void* contex
 
     rpc_system_storage_reset_state(rpc_storage, session, true);
 
-    PB_Main* response = malloc(sizeof(PB_Main));
+    PB_Main* response = calloc(1, sizeof(PB_Main));
     response->command_id = request->command_id;
 
     const char* path = request->content.storage_stat_request.path;
@@ -192,6 +194,7 @@ static void rpc_system_storage_stat_process(const PB_Main* request, void* contex
     if(error == FSE_OK) {
         response->which_content = PB_Main_storage_stat_response_tag;
         response->content.storage_stat_response.has_file = true;
+        response->content.storage_stat_response.file.name = strdup(path);
         response->content.storage_stat_response.file.type = file_info_is_dir(&fileinfo) ?
                                                                 PB_Storage_File_FileType_DIR :
                                                                 PB_Storage_File_FileType_FILE;
@@ -354,7 +357,7 @@ static void rpc_system_storage_read_process(const PB_Main* request, void* contex
     rpc_system_storage_reset_state(rpc_storage, session, true);
 
     /* use same message memory to send response */
-    PB_Main* response = malloc(sizeof(PB_Main));
+    PB_Main* response = calloc(1, sizeof(PB_Main));
     const char* path = request->content.storage_read_request.path;
     File* file = storage_file_alloc(rpc_storage->api);
     bool fs_operation_success = storage_file_open(file, path, FSAM_READ, FSOM_OPEN_EXISTING);
@@ -365,6 +368,8 @@ static void rpc_system_storage_read_process(const PB_Main* request, void* contex
             response->command_id = request->command_id;
             response->which_content = PB_Main_storage_read_response_tag;
             response->command_status = PB_CommandStatus_OK;
+            response->content.storage_read_response.has_file = false;
+            response->content.storage_read_response.file.name = strdup(path);
 
             size_t read_size = MIN(size_left, MAX_DATA_SIZE);
             if(read_size) {

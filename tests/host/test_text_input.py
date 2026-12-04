@@ -136,6 +136,21 @@ int main(void) {
     CHECK(send(&m, InputKeyLeft, InputTypeShort)); CHECK(m.cursor_pos == 0);
     CHECK(send(&m, InputKeyRight, InputTypeShort)); CHECK(m.cursor_pos == 0);
     CHECK(send(&m, InputKeyOk, InputTypeShort)); CHECK(m.clear_default_text);
+    for(unsigned kb = 0; kb < 2; kb++) {
+        char credential[12] = "";
+        m = fresh(credential, sizeof(credential));
+        m.masked = true;
+        m.selected_keyboard = kb;
+        m.minimum_length = 4;
+        m.callback = save;
+        m.callback_context = &saves;
+        for(const char* digit = "0123"; *digit; digit++) {
+            CHECK(send(&m, (InputKey)*digit, InputTypeText));
+        }
+        CHECK(strcmp(credential, "0123") == 0);
+        CHECK(get_selected_char(&m) == ENTER_KEY);
+        CHECK(send(&m, InputKeyOk, InputTypeShort)); CHECK(saves == 2 + kb);
+    }
     printf("PASS: %u assertions (real production handlers and input callback)\n", checks);
 }
 '''

@@ -39,4 +39,9 @@ typedef enum {
     NfcCustomEventChameleonConnected,
     NfcCustomEventChameleonFailed,
     NfcCustomEventChameleonCardRead,
+    NfcCustomEventReadTick,
+
+    // Repeating presence poll while the start scene waits for the Grove module
+    // to be attached (the app no longer exits when it is missing).
+    NfcCustomEventModuleCheck,
 } NfcCustomEvent;

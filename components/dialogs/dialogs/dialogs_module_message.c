@@ -3,6 +3,7 @@
 #include <gui/view_holder.h>
 #include <toolbox/api_lock.h>
 #include <gui/modules/dialog_ex.h>
+#include <furi_hal_diag.h>
 
 typedef struct {
     FuriApiLock lock;
@@ -58,6 +59,11 @@ DialogMessageButton dialogs_app_process_module_message(const DialogsAppMessageDa
     DialogMessageButton ret = DialogMessageButtonBack;
     Gui* gui = furi_record_open(RECORD_GUI);
     const DialogMessage* message = data->message;
+    /* TEMPORARY bring-up diagnostic: record what the user is being shown. */
+    fw_diag_log(
+        "DLG hdr=%.20s txt=%.28s",
+        message->header_text ? message->header_text : "-",
+        message->dialog_text ? message->dialog_text : "-");
     DialogsAppMessageContext* message_context = malloc(sizeof(DialogsAppMessageContext));
     message_context->lock = api_lock_alloc_locked();
 

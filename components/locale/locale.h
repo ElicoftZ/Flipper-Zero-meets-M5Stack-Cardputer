@@ -19,11 +19,22 @@ typedef enum {
 } LocaleTimeFormat;
 
 typedef enum {
+    LocaleLanguageEnglish = 0,
+    LocaleLanguageChinese = 1,
+} LocaleLanguage;
+
+typedef enum {
     LocaleDateFormatDMY = 0,
     LocaleDateFormatMDY = 1,
     LocaleDateFormatYMD = 2,
 } LocaleDateFormat;
 
+bool locale_language_is_set(void);
+LocaleLanguage locale_language_get(void);
+void locale_language_set(LocaleLanguage language);
+const char* locale_translate(const char* text);
+const char* locale_app_name(const char* appid, const char* fallback);
+bool locale_str_is_cjk(const char* text);
 LocaleMeasurementUnits locale_get_measurement_unit(void);
 void locale_set_measurement_unit(LocaleMeasurementUnits format);
 float locale_fahrenheit_to_celsius(float temp_f);

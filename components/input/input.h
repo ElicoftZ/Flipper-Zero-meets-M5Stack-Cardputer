@@ -49,6 +49,8 @@ typedef enum {
     InputTypeRepeat, /**< Repeat event, emitted with INPUT_LONG_PRESS_COUNTS period after InputTypeLong event */
     InputTypeMAX, /**< Special value for exceptional; equals the count of RPC-mapped types (rpc_gui.c asserts InputTypeMAX==5) */
     InputTypeText, /**< Printable character typed on a physical keyboard (Cardputer-ADV); ASCII carried in InputEvent.key. Placed AFTER InputTypeMAX to preserve the protobuf contract; not sent over RPC. Consumers MUST check type==InputTypeText before reading key as a character. */
+    InputTypeLock, /**< Physical lock button. Handled by Desktop, not forwarded to views. */
+    InputTypeLockHold, /**< Long press of the physical lock button. */
 } InputType;
 
 /** Input Event, dispatches with FuriPubSub */

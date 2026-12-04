@@ -3,6 +3,7 @@
 
 #include "../elements.h"
 #include <assets_icons.h>
+#include <momentum/settings.h>
 #include <path.h>
 
 #include <furi.h>
@@ -23,6 +24,16 @@
 #define ITEM_LIST_LEN_MAX 50
 
 #define CUSTOM_ICON_MAX_SIZE 32
+
+#ifndef STORAGE_EXT_PATH_PREFIX
+#define STORAGE_EXT_PATH_PREFIX "/ext"
+#endif
+#define BROWSER_ROOT STORAGE_EXT_PATH_PREFIX
+
+/* Momentum settings snapshot, read once per browser open in
+ * file_browser_configure(). The item comparator below runs for every sorted
+ * item, so it must not re-read the settings on the hot path. */
+static bool file_browser_sort_dirs_first = true;
 
 #define SCROLL_INTERVAL (333)
 #define SCROLL_DELAY    (2)
@@ -57,7 +68,9 @@ static void BrowserItem_t_init_set(BrowserItem_t* obj, const BrowserItem_t* src)
     obj->display_name = furi_string_alloc_set(src->display_name);
     if(src->custom_icon_data) {
         obj->custom_icon_data = malloc(CUSTOM_ICON_MAX_SIZE);
-        memcpy(obj->custom_icon_data, src->custom_icon_data, CUSTOM_ICON_MAX_SIZE);
+        if(obj->custom_icon_data) {
+            memcpy(obj->custom_icon_data, src->custom_icon_data, CUSTOM_ICON_MAX_SIZE);
+        }
     } else {
         obj->custom_icon_data = NULL;
     }
@@ -84,18 +97,21 @@ static void BrowserItem_t_clear(BrowserItem_t* obj) {
 }
 
 static int BrowserItem_t_cmp(const BrowserItem_t* a, const BrowserItem_t* b) {
-    // Back indicator comes before everything, then folders, then all other files.
+    // Back indicator comes before everything, then (if enabled) folders, then
+    // all other files; with sort_dirs_first off everything mixes alphabetically.
     if(a->type == BrowserItemTypeBack) {
         return -1;
     }
     if(b->type == BrowserItemTypeBack) {
         return 1;
     }
-    if(a->type == BrowserItemTypeFolder && b->type != BrowserItemTypeFolder) {
-        return -1;
-    }
-    if(a->type != BrowserItemTypeFolder && b->type == BrowserItemTypeFolder) {
-        return 1;
+    if(file_browser_sort_dirs_first) {
+        if(a->type == BrowserItemTypeFolder && b->type != BrowserItemTypeFolder) {
+            return -1;
+        }
+        if(a->type != BrowserItemTypeFolder && b->type == BrowserItemTypeFolder) {
+            return 1;
+        }
     }
 
     return furi_string_cmpi(a->path, b->path);
@@ -135,6 +151,12 @@ struct FileBrowser {
 
 typedef struct {
     items_array_t items;
+
+    /* Current folder, tracked for the optional path header. Mirrors the
+     * worker's path: seeded at start, extended on folder enter and trimmed on
+     * folder exit, all from the input path the worker was actually given. */
+    FuriString* path;
+    BrowserPathMode path_mode;
 
     bool is_root;
     bool folder_loading;
@@ -216,7 +238,14 @@ FileBrowser* file_browser_alloc(FuriString* result_path) {
     browser->result_path = result_path;
 
     with_view_model(
-        browser->view, FileBrowserModel * model, { items_array_init(model->items); }, false);
+        browser->view,
+        FileBrowserModel * model,
+        {
+            items_array_init(model->items);
+            model->path = furi_string_alloc();
+            model->path_mode = BrowserPathOff;
+        },
+        false);
 
     return browser;
 }
@@ -227,7 +256,13 @@ void file_browser_free(FileBrowser* browser) {
     furi_timer_free(browser->scroll_timer);
 
     with_view_model(
-        browser->view, FileBrowserModel * model, { items_array_clear(model->items); }, false);
+        browser->view,
+        FileBrowserModel * model,
+        {
+            items_array_clear(model->items);
+            furi_string_free(model->path);
+        },
+        false);
 
     view_free(browser->view);
     free(browser);
@@ -252,7 +287,10 @@ void file_browser_configure(
     browser->skip_assets = skip_assets;
     browser->hide_ext = hide_ext;
     browser->base_path = base_path;
-    browser->hide_dot_files = hide_dot_files;
+    /* "Show Hidden Files" in Momentum settings is a user override: when it is
+     * on, dot entries are listed even in browsers that asked to hide them. */
+    browser->hide_dot_files = hide_dot_files && !momentum_settings.show_hidden_files;
+    file_browser_sort_dirs_first = momentum_settings.sort_dirs_first;
 
     with_view_model(
         browser->view,
@@ -260,6 +298,7 @@ void file_browser_configure(
         {
             model->file_icon = file_icon;
             model->hide_ext = hide_ext;
+            model->path_mode = momentum_settings.browser_path_mode;
         },
         false);
 }
@@ -267,6 +306,22 @@ void file_browser_configure(
 void file_browser_start(FileBrowser* browser, FuriString* path) {
     furi_check(browser);
     file_browser_trace("start");
+    /* Seed the path header with the start folder. The start argument may be a
+     * file to preselect, so cut it down to its folder like the worker does. */
+    with_view_model(
+        browser->view,
+        FileBrowserModel * model,
+        {
+            furi_string_set(model->path, path);
+            size_t slash = furi_string_search_rchar(model->path, '/');
+            if(slash != FURI_STRING_FAILURE) {
+                furi_string_left(model->path, slash);
+            }
+            if(furi_string_empty(model->path)) {
+                furi_string_set_str(model->path, BROWSER_ROOT);
+            }
+        },
+        false);
     browser->worker = file_browser_worker_alloc(
         path,
         browser->base_path,
@@ -315,6 +370,12 @@ void file_browser_set_item_callback(
     browser->item_callback = callback;
 }
 
+/* Rows the list shows. With a path header enabled (browser_path_mode != Off)
+ * the top line is reserved for the path, so one row fewer is visible. */
+static uint8_t browser_visible_rows(const FileBrowserModel* model) {
+    return model->path_mode == BrowserPathOff ? LIST_ITEMS : LIST_ITEMS - 1;
+}
+
 static bool browser_is_item_in_array(FileBrowserModel* model, uint32_t idx) {
     size_t array_size = items_array_size(model->items);
 
@@ -356,14 +417,14 @@ static void browser_update_offset(FileBrowser* browser) {
         browser->view,
         FileBrowserModel * model,
         {
-            uint16_t bounds = model->item_cnt > (LIST_ITEMS - 1) ? 2 : model->item_cnt;
+            uint8_t rows = browser_visible_rows(model);
+            uint16_t bounds = model->item_cnt > (rows - 1) ? 2 : model->item_cnt;
 
-            if((model->item_cnt > (LIST_ITEMS - 1)) &&
-               (model->item_idx >= ((int32_t)model->item_cnt - 1))) {
-                model->list_offset = model->item_idx - (LIST_ITEMS - 1);
+            if((model->item_cnt > (rows - 1)) && (model->item_idx >= ((int32_t)model->item_cnt - 1))) {
+                model->list_offset = model->item_idx - (rows - 1);
             } else if(model->list_offset < model->item_idx - bounds) {
                 model->list_offset = CLAMP(
-                    model->item_idx - (int32_t)(LIST_ITEMS - 2),
+                    model->item_idx - (int32_t)(rows - 2),
                     (int32_t)model->item_cnt - bounds,
                     0);
             } else if(model->list_offset > model->item_idx - bounds) {
@@ -458,7 +519,8 @@ static void browser_list_item_cb(
             item.type = BrowserItemTypeFile;
             if(browser->item_callback) {
                 item.custom_icon_data = malloc(CUSTOM_ICON_MAX_SIZE);
-                if(!browser->item_callback(
+                if(item.custom_icon_data &&
+                   !browser->item_callback(
                        item_path,
                        browser->item_context,
                        &item.custom_icon_data,
@@ -527,20 +589,19 @@ static void browser_long_load_cb(void* context) {
         browser->view, FileBrowserModel * model, { model->folder_loading = true; }, true);
 }
 
-static void browser_draw_frame(Canvas* canvas, uint16_t idx, bool scrollbar) {
+static void browser_draw_frame(Canvas* canvas, uint16_t idx, uint8_t y_top, bool scrollbar) {
     canvas_set_color(canvas, ColorBlack);
-    canvas_draw_box(
-        canvas, 0, Y_OFFSET + idx * FRAME_HEIGHT, (scrollbar ? 122 : 127), FRAME_HEIGHT);
+    canvas_draw_box(canvas, 0, y_top + idx * FRAME_HEIGHT, (scrollbar ? 122 : 127), FRAME_HEIGHT);
 
     canvas_set_color(canvas, ColorWhite);
-    canvas_draw_dot(canvas, 0, Y_OFFSET + idx * FRAME_HEIGHT);
-    canvas_draw_dot(canvas, 1, Y_OFFSET + idx * FRAME_HEIGHT);
-    canvas_draw_dot(canvas, 0, (Y_OFFSET + idx * FRAME_HEIGHT) + 1);
+    canvas_draw_dot(canvas, 0, y_top + idx * FRAME_HEIGHT);
+    canvas_draw_dot(canvas, 1, y_top + idx * FRAME_HEIGHT);
+    canvas_draw_dot(canvas, 0, (y_top + idx * FRAME_HEIGHT) + 1);
 
-    canvas_draw_dot(canvas, 0, (Y_OFFSET + idx * FRAME_HEIGHT) + (FRAME_HEIGHT - 1));
-    canvas_draw_dot(canvas, scrollbar ? 121 : 126, Y_OFFSET + idx * FRAME_HEIGHT);
+    canvas_draw_dot(canvas, 0, (y_top + idx * FRAME_HEIGHT) + (FRAME_HEIGHT - 1));
+    canvas_draw_dot(canvas, scrollbar ? 121 : 126, y_top + idx * FRAME_HEIGHT);
     canvas_draw_dot(
-        canvas, scrollbar ? 121 : 126, (Y_OFFSET + idx * FRAME_HEIGHT) + (FRAME_HEIGHT - 1));
+        canvas, scrollbar ? 121 : 126, (y_top + idx * FRAME_HEIGHT) + (FRAME_HEIGHT - 1));
 }
 
 static void browser_draw_loading(Canvas* canvas, FileBrowserModel* model) {
@@ -552,14 +613,51 @@ static void browser_draw_loading(Canvas* canvas, FileBrowserModel* model) {
     canvas_draw_icon(canvas, x, y, &A_Loading_24);
 }
 
+/* Path header for the browser_path_mode setting: Current shows just the
+ * folder name, Brief the path without the storage root, Full everything. */
+static void browser_draw_path(Canvas* canvas, FileBrowserModel* model, bool scrollbar) {
+    FuriString* path = furi_string_alloc();
+
+    if(model->path_mode == BrowserPathCurrent) {
+        path_extract_basename(furi_string_get_cstr(model->path), path);
+    } else {
+        furi_string_set(path, model->path);
+        if((model->path_mode == BrowserPathBrief) &&
+           furi_string_start_with_str(path, STORAGE_EXT_PATH_PREFIX "/")) {
+            furi_string_right(path, strlen(STORAGE_EXT_PATH_PREFIX));
+        }
+    }
+
+    if(!furi_string_empty(path)) {
+        canvas_set_color(canvas, ColorBlack);
+        canvas_set_font(canvas, FontSecondary);
+        elements_scrollable_text_line(
+            canvas,
+            2,
+            Y_OFFSET + 7,
+            scrollbar ? MAX_LEN_PX : (MAX_LEN_PX + 6),
+            path,
+            model->scroll_counter,
+            false);
+    }
+
+    furi_string_free(path);
+}
+
 static void browser_draw_list(Canvas* canvas, FileBrowserModel* model) {
     uint32_t array_size = items_array_size(model->items);
-    bool show_scrollbar = model->item_cnt > LIST_ITEMS;
+    uint8_t rows = browser_visible_rows(model);
+    uint8_t y_top = (rows == LIST_ITEMS) ? Y_OFFSET : FRAME_HEIGHT;
+    bool show_scrollbar = model->item_cnt > rows;
 
     FuriString* filename;
     filename = furi_string_alloc();
 
-    for(uint32_t i = 0; i < MIN(model->item_cnt, LIST_ITEMS); i++) {
+    if(rows != LIST_ITEMS) {
+        browser_draw_path(canvas, model, show_scrollbar);
+    }
+
+    for(uint32_t i = 0; i < MIN(model->item_cnt, (uint32_t)rows); i++) {
         int32_t idx = CLAMP((uint32_t)(i + model->list_offset), model->item_cnt, 0u);
 
         BrowserItemType item_type;
@@ -589,7 +687,7 @@ static void browser_draw_list(Canvas* canvas, FileBrowserModel* model) {
 
         size_t scroll_counter = model->scroll_counter;
         if(model->item_idx == idx) {
-            browser_draw_frame(canvas, i, show_scrollbar);
+            browser_draw_frame(canvas, i, y_top, show_scrollbar);
             if(scroll_counter < SCROLL_DELAY) {
                 scroll_counter = 0;
             } else {
@@ -603,17 +701,17 @@ static void browser_draw_list(Canvas* canvas, FileBrowserModel* model) {
         if(custom_icon_data) { //-V547
             // Currently only 10*10 icons are supported
             canvas_draw_bitmap(
-                canvas, 2, Y_OFFSET + 1 + i * FRAME_HEIGHT, 10, 10, custom_icon_data);
+                canvas, 2, y_top + 1 + i * FRAME_HEIGHT, 10, 10, custom_icon_data);
         } else if((item_type == BrowserItemTypeFile) && (model->file_icon)) {
-            canvas_draw_icon(canvas, 2, Y_OFFSET + 1 + i * FRAME_HEIGHT, model->file_icon);
+            canvas_draw_icon(canvas, 2, y_top + 1 + i * FRAME_HEIGHT, model->file_icon);
         } else if(BrowserItemIcons[item_type] != NULL) {
             canvas_draw_icon(
-                canvas, 2, Y_OFFSET + 1 + i * FRAME_HEIGHT, BrowserItemIcons[item_type]);
+                canvas, 2, y_top + 1 + i * FRAME_HEIGHT, BrowserItemIcons[item_type]);
         }
         elements_scrollable_text_line(
             canvas,
             15,
-            Y_OFFSET + 9 + i * FRAME_HEIGHT,
+            y_top + 9 + i * FRAME_HEIGHT,
             (show_scrollbar ? MAX_LEN_PX - 6 : MAX_LEN_PX),
             filename,
             scroll_counter,
@@ -624,8 +722,8 @@ static void browser_draw_list(Canvas* canvas, FileBrowserModel* model) {
         elements_scrollbar_pos(
             canvas,
             126,
-            Y_OFFSET,
-            canvas_height(canvas) - Y_OFFSET,
+            y_top,
+            canvas_height(canvas) - y_top,
             model->item_idx,
             model->item_cnt);
     }
@@ -653,6 +751,24 @@ static void file_browser_view_draw_callback(Canvas* canvas, void* _model) {
     } else {
         browser_draw_list(canvas, model);
     }
+}
+
+/* Parent of the tracked folder, with the root as the floor. Used when the
+ * worker goes up one level so the path header follows it. */
+static void browser_view_path_trim(FileBrowser* browser) {
+    with_view_model(
+        browser->view,
+        FileBrowserModel * model,
+        {
+            size_t slash = furi_string_search_rchar(model->path, '/');
+            if(slash != FURI_STRING_FAILURE) {
+                furi_string_left(model->path, slash);
+            }
+            if(furi_string_empty(model->path)) {
+                furi_string_set_str(model->path, BROWSER_ROOT);
+            }
+        },
+        true);
 }
 
 static bool file_browser_view_input_callback(InputEvent* event, void* context) {
@@ -757,6 +873,11 @@ static bool file_browser_view_input_callback(InputEvent* event, void* context) {
                 if(selected_item->type == BrowserItemTypeBack) {
                     file_browser_worker_folder_exit(browser->worker);
                 } else if(selected_item->type == BrowserItemTypeFolder) {
+                    with_view_model(
+                        browser->view,
+                        FileBrowserModel * model,
+                        { furi_string_set(model->path, selected_item->path); },
+                        false);
                     file_browser_worker_folder_enter(
                         browser->worker, selected_item->path, select_index);
                 } else if(selected_item->type == BrowserItemTypeFile) {
@@ -774,6 +895,7 @@ static bool file_browser_view_input_callback(InputEvent* event, void* context) {
             with_view_model(
                 browser->view, FileBrowserModel * model, { is_root = model->is_root; }, false);
             if(!is_root) {
+                browser_view_path_trim(browser);
                 file_browser_worker_folder_exit(browser->worker);
             }
             consumed = true;
@@ -786,6 +908,7 @@ static bool file_browser_view_input_callback(InputEvent* event, void* context) {
 
             if(!is_root && !file_browser_worker_is_in_start_folder(browser->worker)) {
                 consumed = true;
+                browser_view_path_trim(browser);
                 file_browser_worker_folder_exit(browser->worker);
             }
         }

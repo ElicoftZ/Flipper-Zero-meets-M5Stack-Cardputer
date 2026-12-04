@@ -26,6 +26,7 @@ typedef struct {
     size_t text_buffer_size;
     size_t minimum_length;
     bool clear_default_text;
+    bool masked;
 
     bool cursor_select;
     size_t cursor_pos;
@@ -224,7 +225,7 @@ static void text_input_backspace_cb(TextInputModel* model) {
 
 static void text_input_view_draw_callback(Canvas* canvas, void* _model) {
     TextInputModel* model = _model;
-    uint8_t text_length = model->text_buffer ? strlen(model->text_buffer) : 0;
+    size_t text_length = model->text_buffer ? strlen(model->text_buffer) : 0;
     uint8_t needed_string_width = canvas_width(canvas) - 8;
     uint8_t start_pos = 4;
 
@@ -237,10 +238,13 @@ static void text_input_view_draw_callback(Canvas* canvas, void* _model) {
     canvas_draw_str(canvas, 2, 8, model->header);
     elements_slightly_rounded_frame(canvas, 1, 12, 126, 15);
 
-    char buf[text_length + 1];
-    if(model->text_buffer) {
-        strlcpy(buf, model->text_buffer, sizeof(buf));
+    char buf[text_length + 5];
+    if(model->masked) {
+        memset(buf, '*', text_length);
+    } else if(text_length) {
+        memcpy(buf, model->text_buffer, text_length);
     }
+    buf[text_length] = '\0';
     char* str = buf;
 
     if(model->clear_default_text) {
@@ -481,6 +485,18 @@ static bool text_input_view_input_callback(InputEvent* event, void* context) {
         char ch = (char)event->key;
         if(ch >= 0x20 && ch < 0x7F) {
             text_input_insert_char(model, ch);
+            if(model->masked && !model->cursor_select) {
+                /* Let the physical Enter key submit a typed credential. */
+                const uint8_t row = keyboard_row_count - 1;
+                const TextInputKey* keys = get_row(model, row);
+                for(uint8_t column = 0; column < get_row_size(model, row); column++) {
+                    if(keys[column].text == ENTER_KEY) {
+                        model->selected_row = row;
+                        model->selected_column = column;
+                        break;
+                    }
+                }
+            }
             consumed = true;
         }
         view_commit_model(text_input->view, consumed);
@@ -638,6 +654,7 @@ void text_input_reset(TextInput* text_input) {
             model->selected_keyboard = 0;
             model->minimum_length = 1;
             model->clear_default_text = false;
+            model->masked = false;
             model->cursor_pos = 0;
             model->cursor_select = false;
             model->text_buffer = NULL;
@@ -650,6 +667,12 @@ void text_input_reset(TextInput* text_input) {
             model->validator_message_visible = false;
         },
         true);
+}
+
+void text_input_set_masked(TextInput* text_input, bool masked) {
+    furi_check(text_input);
+    with_view_model(
+        text_input->view, TextInputModel * model, { model->masked = masked; }, true);
 }
 
 View* text_input_get_view(TextInput* text_input) {

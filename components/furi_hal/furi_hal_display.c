@@ -66,6 +66,26 @@ static const char* TAG = "FuriHalDisplay";
 static uint16_t fg_color;
 static uint16_t bg_color;
 
+/* Background gradient. The LUT spans the FULL panel extent, not just the
+ * scaled canvas, so the centering margins continue the same ramp instead
+ * of showing a flat band at top and bottom. Rebuilt only when the setting
+ * changes, so rendering costs one array read per row/column. */
+#define GRAD_LUT_SIZE ((LCD_H_RES) > (LCD_V_RES) ? (LCD_H_RES) : (LCD_V_RES))
+/* RGB565 gives red/blue only 32 levels, so a ramp across ~135-240px lands on
+ * the same packed value for several pixels in a row and the steps read as hard
+ * lines. Each ramp position therefore stores 4 ordered-dither variants; the
+ * render picks one by pixel coordinate, which scatters each step boundary
+ * across neighbouring pixels and reads as a smooth blend. */
+/* Ordered dither LUT, one entry per panel row/column along the ramp axis.
+ * Allocated on demand in furi_hal_display_set_bg_gradient() and released when
+ * no gradient is configured: 1,920 bytes of internal .bss were permanently
+ * reserved even for users who never enable a background gradient. */
+#define GRAD_DITHER 4
+static uint16_t (*grad_lut)[GRAD_DITHER];
+static bool grad_enabled = false;
+/* false = ramp runs down the panel (indexed by y), true = across it (by x). */
+static bool grad_horizontal = false;
+
 /* SPI configuration from board config */
 #define LCD_SPI_HOST   BOARD_LCD_SPI_HOST
 #define LCD_SPI_FREQ   BOARD_LCD_SPI_FREQ_HZ
@@ -77,10 +97,24 @@ static uint16_t bg_color;
 #define STRIPE_HEIGHT 8
 
 static esp_lcd_panel_handle_t panel_handle = NULL;
+static esp_lcd_panel_io_handle_t lcd_io_handle = NULL;
 static uint16_t* rgb565_buf = NULL; // STRIPE_HEIGHT lines only
 static SemaphoreHandle_t lcd_flush_done = NULL;
 static uint8_t x_scale_lut[SCALED_WIDTH];
 static uint8_t y_scale_lut[SCALED_HEIGHT];
+
+/* True from furi_hal_display_sleep() until furi_hal_display_wake() completes.
+ * Drawing into the panel in that window would push commands at a panel that is
+ * in (or leaving) SLPOUT, so every draw entry point bails out while it is set. */
+static volatile bool panel_suspended = false;
+
+/* Last committed u8g2 tile buffer. Kept only as a pointer (the GUI's buffer is
+ * static) so the panel can be fully repainted after a light-sleep wake: the
+ * commit that was in flight when the system suspended is aborted mid-stripe,
+ * and because the GUI only commits when the canvas is dirtied, that torn stripe
+ * would otherwise stay on screen until something happened to redraw it. */
+static const uint8_t* last_frame = NULL;
+static uint32_t last_frame_size = 0;
 
 static bool furi_hal_display_flush_done_callback(
     esp_lcd_panel_io_handle_t panel_io,
@@ -136,20 +170,146 @@ static void display_fill_color(uint16_t color) {
     free(line);
 }
 
-/* Paint a solid-color rectangle using rgb565_buf as scratch. Caller must hold
- * the SPI bus lock. Chunks vertically at STRIPE_HEIGHT to stay within the
- * buffer's capacity (STRIPE_HEIGHT rows × SCALED_WIDTH cols). Used by the
- * commit path to keep the LCD margins in sync with fg_color changes. */
-static void display_paint_rect(
-    size_t x, size_t y, size_t w, size_t h, uint16_t color) {
+/* RGB888 -> RGB565 with the ESP32-S3 SPI byte swap. Mirrors
+ * ui_color_pack_swap() in components/notification/notification.c. */
+static inline uint16_t display_pack_swap(uint8_t r, uint8_t g, uint8_t b) {
+    uint16_t v = ((uint16_t)(r & 0xF8) << 8) | ((uint16_t)(g & 0xFC) << 3) | (b >> 3);
+    return ((v & 0xFF) << 8) | (v >> 8);
+}
+
+/* Background color for one panel row: the gradient when enabled, else the
+ * flat UI Background. phase = pixel coordinate along the orthogonal axis. */
+static inline uint16_t display_row_color(size_t panel_y, size_t phase) {
+    if(!grad_enabled || grad_horizontal) return fg_color;
+    if(panel_y >= LCD_V_RES) panel_y = LCD_V_RES - 1;
+    return grad_lut[panel_y][phase & (GRAD_DITHER - 1)];
+}
+
+/* Column colour for the horizontal ramp. */
+static inline uint16_t display_col_color(size_t panel_x, size_t phase) {
+    if(!grad_enabled || !grad_horizontal) return fg_color;
+    if(panel_x >= LCD_H_RES) panel_x = LCD_H_RES - 1;
+    return grad_lut[panel_x][phase & (GRAD_DITHER - 1)];
+}
+
+void furi_hal_display_set_bg_gradient(
+    const uint32_t* stops_rgb888, uint8_t count, uint8_t mode, bool horizontal) {
+    /* Serialize LUT updates with display rendering. */
+    furi_hal_spi_bus_lock();
+    /* Fewer than two stops is not a gradient -- fall back to the flat color. */
+    if(!stops_rgb888 || count < 2) {
+        grad_enabled = false;
+        if(grad_lut) {
+            free(grad_lut);
+            grad_lut = NULL;
+        }
+        furi_hal_spi_bus_unlock();
+        return;
+    }
+    if(count > FURI_HAL_DISPLAY_GRADIENT_MAX_STOPS) {
+        count = FURI_HAL_DISPLAY_GRADIENT_MAX_STOPS;
+    }
+
+    if(!grad_lut) {
+        grad_lut = heap_caps_malloc(
+            GRAD_LUT_SIZE * GRAD_DITHER * sizeof(uint16_t),
+            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if(!grad_lut) {
+            /* Out of memory: keep the flat background instead of crashing.
+             * Identical visuals to "gradient disabled" in the settings. */
+            ESP_LOGE(TAG, "Failed to allocate gradient LUT (%d bytes)",
+                     (int)(GRAD_LUT_SIZE * GRAD_DITHER * sizeof(uint16_t)));
+            furi_hal_spi_bus_unlock();
+            return;
+        }
+    }
+
+    grad_horizontal = horizontal;
+    const size_t extent = horizontal ? LCD_H_RES : LCD_V_RES;
+
+    for(size_t y = 0; y < extent; y++) {
+        /* t = position along the ramp axis, 0..255 fixed point. */
+        uint32_t t = (extent > 1) ? (uint32_t)(y * 255U) / (extent - 1) : 0;
+
+        if(mode == FuriHalDisplayGradientMirror) {
+            /* Ramp down to the middle and back, so top and bottom edges match. */
+            t = (t <= 127) ? (t * 2) : ((255 - t) * 2);
+            if(t > 255) t = 255;
+        }
+
+        uint8_t r, g, b;
+        if(mode == FuriHalDisplayGradientBands) {
+            /* Hard steps: N equal bands, no blending at all. */
+            uint32_t idx = (t * count) / 256;
+            if(idx >= count) idx = count - 1;
+            uint32_t c = stops_rgb888[idx];
+            r = (c >> 16) & 0xFF;
+            g = (c >> 8) & 0xFF;
+            b = c & 0xFF;
+        } else {
+            uint32_t span = count - 1;    /* number of segments */
+            uint32_t pos = t * span;      /* 0 .. 255*span */
+            uint32_t i = pos / 256;
+            if(i >= span) i = span - 1;
+            uint32_t f = pos - (i * 256); /* blend factor in segment, 0..255 */
+            if(f > 255) f = 255;
+
+            if(mode == FuriHalDisplayGradientSmooth) {
+                /* smoothstep f^2*(3-2f): colors linger near each stop. */
+                f = (f * f * (3 * 255 - 2 * f)) / (255 * 255);
+                if(f > 255) f = 255;
+            }
+
+            uint32_t c0 = stops_rgb888[i];
+            uint32_t c1 = stops_rgb888[i + 1];
+            r = (uint8_t)((((c0 >> 16) & 0xFF) * (255 - f) + ((c1 >> 16) & 0xFF) * f) / 255);
+            g = (uint8_t)((((c0 >> 8) & 0xFF) * (255 - f) + ((c1 >> 8) & 0xFF) * f) / 255);
+            b = (uint8_t)(((c0 & 0xFF) * (255 - f) + (c1 & 0xFF) * f) / 255);
+        }
+        /* Ordered dither: nudge each channel by a fraction of one
+         * quantisation step before packing. Red/blue quantise to 8/255,
+         * green to 4/255, so the offsets are scaled per channel. */
+        static const uint8_t bayer[GRAD_DITHER] = {0, 2, 1, 3};
+        for(size_t d = 0; d < GRAD_DITHER; d++) {
+            uint32_t rd = r + bayer[d] * 2; /* 5-bit channel: step 8 -> 0,4,2,6 */
+            uint32_t gd = g + bayer[d];     /* 6-bit channel: step 4 -> 0,2,1,3 */
+            uint32_t bd = b + bayer[d] * 2;
+            if(rd > 255) rd = 255;
+            if(gd > 255) gd = 255;
+            if(bd > 255) bd = 255;
+            grad_lut[y][d] = display_pack_swap((uint8_t)rd, (uint8_t)gd, (uint8_t)bd);
+        }
+    }
+    grad_enabled = true;
+    furi_hal_spi_bus_unlock();
+}
+
+/* Paint a rectangle with the background: one gradient row/col per pixel when
+ * the gradient is on, otherwise a flat fill. Chunks vertically at STRIPE_HEIGHT
+ * to stay within the buffer capacity. Caller must hold the SPI bus lock. */
+static void display_paint_bg_rect(size_t x, size_t y, size_t w, size_t h) {
     if(w == 0 || h == 0 || w > LCD_H_RES) return;
 
     for(size_t y_off = 0; y_off < h; y_off += STRIPE_HEIGHT) {
         size_t chunk_h = h - y_off;
         if(chunk_h > STRIPE_HEIGHT) chunk_h = STRIPE_HEIGHT;
 
-        const size_t px_count = w * chunk_h;
-        for(size_t i = 0; i < px_count; i++) rgb565_buf[i] = color;
+        for(size_t row = 0; row < chunk_h; row++) {
+            uint16_t* dst = &rgb565_buf[row * w];
+            const size_t panel_y = y + y_off + row;
+            if(grad_enabled && grad_horizontal) {
+                /* Ramp varies across the row; dither phase comes from y. */
+                for(size_t i = 0; i < w; i++) {
+                    dst[i] = display_col_color(x + i, panel_y);
+                }
+            } else if(grad_enabled) {
+                for(size_t i = 0; i < w; i++) {
+                    dst[i] = display_row_color(panel_y, x + i);
+                }
+            } else {
+                for(size_t i = 0; i < w; i++) dst[i] = fg_color;
+            }
+        }
 
         furi_hal_display_prepare_flush();
         esp_lcd_panel_draw_bitmap(
@@ -205,6 +365,9 @@ void furi_hal_display_init(void) {
         .user_ctx = NULL,
     };
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(LCD_SPI_HOST, &io_config, &io_handle));
+    /* Kept so furi_hal_display_sleep()/wake() can send the real ST7789 SLPIN /
+     * SLPOUT commands, which esp_lcd exposes only through the IO handle. */
+    lcd_io_handle = io_handle;
 
     /* Create ST7789 panel */
     esp_lcd_panel_dev_config_t panel_config = {
@@ -299,7 +462,11 @@ void furi_hal_display_init(void) {
 
 void furi_hal_display_commit(const uint8_t* data, uint32_t size) {
     UNUSED(size);
-    if(!panel_handle || !rgb565_buf || !data) return;
+    if(!panel_handle || !rgb565_buf || !data || panel_suspended) return;
+
+    /* Remember the frame so a light-sleep wake can repaint the whole panel. */
+    last_frame = data;
+    last_frame_size = size;
 
     /*
      * Stripe-based rendering: render STRIPE_HEIGHT lines into the small DMA
@@ -322,16 +489,16 @@ void furi_hal_display_commit(const uint8_t* data, uint32_t size) {
      * DISPLAY_SIDE_MARGIN inset, plus any extra from aspect-fit centering) span
      * only the height of the scaled image so they don't overdraw the corners. */
     if(MARGIN_Y > 0) {
-        display_paint_rect(0, 0, LCD_H_RES, MARGIN_Y, fg_color);
-        display_paint_rect(
+        display_paint_bg_rect(0, 0, LCD_H_RES, MARGIN_Y);
+        display_paint_bg_rect(
             0, MARGIN_Y + SCALED_HEIGHT,
-            LCD_H_RES, LCD_V_RES - MARGIN_Y - SCALED_HEIGHT, fg_color);
+            LCD_H_RES, LCD_V_RES - MARGIN_Y - SCALED_HEIGHT);
     }
     if(MARGIN_X > 0) {
-        display_paint_rect(0, MARGIN_Y, MARGIN_X, SCALED_HEIGHT, fg_color);
-        display_paint_rect(
+        display_paint_bg_rect(0, MARGIN_Y, MARGIN_X, SCALED_HEIGHT);
+        display_paint_bg_rect(
             MARGIN_X + SCALED_WIDTH, MARGIN_Y,
-            LCD_H_RES - MARGIN_X - SCALED_WIDTH, SCALED_HEIGHT, fg_color);
+            LCD_H_RES - MARGIN_X - SCALED_WIDTH, SCALED_HEIGHT);
     }
 
     for(size_t stripe_y = 0; stripe_y < SCALED_HEIGHT; stripe_y += STRIPE_HEIGHT) {
@@ -347,11 +514,31 @@ void furi_hal_display_commit(const uint8_t* data, uint32_t size) {
             const size_t page = mono_y >> 3;
             const uint8_t bit_mask = 1U << (mono_y & 0x07);
             uint16_t* dst = &rgb565_buf[row * SCALED_WIDTH];
-
-            for(size_t sx = 0; sx < SCALED_WIDTH; sx++) {
-                const uint8_t mono_x = x_scale_lut[sx];
-                const bool pixel_set = (data[page * FB_WIDTH + mono_x] & bit_mask) != 0;
-                dst[sx] = pixel_set ? bg_color : fg_color;
+            /* Vertical ramp is one lookup per row; horizontal needs one per
+             * column, which is the same cost as the x_scale_lut read already
+             * in this loop. */
+            const size_t panel_y = MARGIN_Y + sy;
+            if(grad_enabled && grad_horizontal) {
+                for(size_t sx = 0; sx < SCALED_WIDTH; sx++) {
+                    const uint8_t mono_x = x_scale_lut[sx];
+                    const bool pixel_set = (data[page * FB_WIDTH + mono_x] & bit_mask) != 0;
+                    dst[sx] = pixel_set ? bg_color :
+                                          grad_lut[MARGIN_X + sx][panel_y & (GRAD_DITHER - 1)];
+                }
+            } else if(grad_enabled) {
+                /* Row is fixed, so the dither phase is the x coordinate. */
+                const uint16_t* row_ramp = grad_lut[panel_y];
+                for(size_t sx = 0; sx < SCALED_WIDTH; sx++) {
+                    const uint8_t mono_x = x_scale_lut[sx];
+                    const bool pixel_set = (data[page * FB_WIDTH + mono_x] & bit_mask) != 0;
+                    dst[sx] = pixel_set ? bg_color : row_ramp[sx & (GRAD_DITHER - 1)];
+                }
+            } else {
+                for(size_t sx = 0; sx < SCALED_WIDTH; sx++) {
+                    const uint8_t mono_x = x_scale_lut[sx];
+                    const bool pixel_set = (data[page * FB_WIDTH + mono_x] & bit_mask) != 0;
+                    dst[sx] = pixel_set ? bg_color : fg_color;
+                }
             }
         }
 
@@ -386,17 +573,50 @@ void furi_hal_display_set_backlight(uint8_t brightness) {
 void furi_hal_display_sleep(void) {
     if(!panel_handle) return;
     furi_hal_spi_bus_lock();
-    /* SLPIN: stop the panel's internal oscillator/booster to cut idle current */
+    /* Set the guard while holding the bus lock: furi_hal_display_commit() holds
+     * the same lock for an entire frame, so any in-flight frame has already
+     * finished and no new one can start once the lock is released. This keeps
+     * the system from entering light sleep with a stripe DMA still pending,
+     * which would abort the transfer and leave a torn stripe on the panel. */
+    panel_suspended = true;
     esp_lcd_panel_disp_on_off(panel_handle, false);
+    if(lcd_io_handle) {
+        /* SLPIN: stop the panel's internal oscillator/booster to cut idle
+         * current. ST7789 retains GRAM through SLPIN, so the image comes back
+         * on wake and only has to be repainted if a frame was cut short. */
+        esp_lcd_panel_io_tx_param(lcd_io_handle, 0x10 /* SLPIN */, NULL, 0);
+    }
     furi_hal_spi_bus_unlock();
+    /* ST7789 requires 5 ms after SLPIN before the next command. */
+    furi_delay_ms(5);
 }
 
 void furi_hal_display_wake(void) {
     if(!panel_handle) return;
+
     furi_hal_spi_bus_lock();
-    /* SLPOUT: bring the panel back on after furi_hal_display_sleep() */
-    esp_lcd_panel_disp_on_off(panel_handle, true);
+    if(lcd_io_handle) {
+        esp_lcd_panel_io_tx_param(lcd_io_handle, 0x11 /* SLPOUT */, NULL, 0);
+    }
     furi_hal_spi_bus_unlock();
+    /* ST7789 datasheet: 120 ms after SLPOUT before any further command or
+     * pixel data. Sleeping on this is what stops the first stripe after a wake
+     * from being dropped, which showed up as a garbled band along the top. */
+    furi_delay_ms(120);
+
+    furi_hal_spi_bus_lock();
+    esp_lcd_panel_disp_on_off(panel_handle, true);
+    /* Drop any completion token left over from a flush that the suspend
+     * interrupted, so the repaint below waits on its own interrupt instead of
+     * matching a stale one. */
+    if(lcd_flush_done) xSemaphoreTake(lcd_flush_done, 0);
+    panel_suspended = false;
+    furi_hal_spi_bus_unlock();
+
+    /* Repaint the entire panel from the retained framebuffer. The GUI only
+     * commits when its canvas is dirtied, so without this a stripe torn by the
+     * suspend stays broken for as long as the user leaves the device alone. */
+    if(last_frame) furi_hal_display_commit(last_frame, last_frame_size);
 }
 
 uint16_t furi_hal_display_get_h_res(void) {

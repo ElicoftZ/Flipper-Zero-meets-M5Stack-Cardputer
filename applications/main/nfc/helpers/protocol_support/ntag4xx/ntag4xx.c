@@ -52,7 +52,9 @@ static NfcCommand nfc_scene_read_poller_callback_ntag4xx(NfcGenericEvent event, 
         view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventPollerSuccess);
         command = NfcCommandStop;
     } else if(ntag4xx_event->type == Ntag4xxPollerEventTypeReadFailed) {
-        command = NfcCommandReset;
+        /* Was NfcCommandReset: silent infinite retry. Report the failure. */
+        view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventCardLost);
+        command = NfcCommandStop;
     }
 
     return command;

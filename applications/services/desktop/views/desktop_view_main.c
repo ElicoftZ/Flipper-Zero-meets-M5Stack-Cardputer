@@ -14,9 +14,11 @@ struct DesktopMainView {
     void* context;
     FuriTimer* poweroff_timer;
     bool dummy_mode;
+    uint32_t back_last_press;
 };
 
 #define DESKTOP_MAIN_VIEW_POWEROFF_TIMEOUT 1300
+#define DESKTOP_MAIN_VIEW_DOUBLE_BACK_MS   400
 
 static void desktop_main_poweroff_timer_callback(void* context) {
     DesktopMainView* main_view = context;
@@ -74,11 +76,10 @@ bool desktop_main_input_callback(InputEvent* event, void* context) {
             } else if(event->key == InputKeyRight) {
                 main_view->callback(DesktopMainEventOpenFavoriteRightLong, main_view->context);
             } else if(event->key == InputKeyOk) {
-                if(furi_hal_rtc_is_flag_set(FuriHalRtcFlagDebug)) {
-                    main_view->callback(DesktopAnimationEventNewIdleAnimation, main_view->context);
-                } else {
-                    main_view->callback(DesktopMainEventOpenFavoriteOkLong, main_view->context);
-                }
+                /* The scene owns the configurable Hold-OK action. Keeping the
+                 * view policy-free also lets Control Center override the debug
+                 * animation shortcut when the user explicitly selects it. */
+                main_view->callback(DesktopMainEventOpenFavoriteOkLong, main_view->context);
             }
         }
     } else {
@@ -117,6 +118,16 @@ bool desktop_main_input_callback(InputEvent* event, void* context) {
             furi_timer_start(main_view->poweroff_timer, DESKTOP_MAIN_VIEW_POWEROFF_TIMEOUT);
         } else if(event->type == InputTypeRelease) {
             furi_timer_stop(main_view->poweroff_timer);
+        } else if(event->type == InputTypeShort) {
+            const uint32_t now = furi_get_tick();
+            const uint32_t elapsed = now - main_view->back_last_press;
+            if(main_view->back_last_press &&
+               elapsed <= furi_ms_to_ticks(DESKTOP_MAIN_VIEW_DOUBLE_BACK_MS)) {
+                main_view->back_last_press = 0;
+                main_view->callback(DesktopMainEventOpenPassport, main_view->context);
+            } else {
+                main_view->back_last_press = now;
+            }
         }
     }
 
@@ -132,6 +143,7 @@ DesktopMainView* desktop_main_alloc(void) {
 
     main_view->poweroff_timer =
         furi_timer_alloc(desktop_main_poweroff_timer_callback, FuriTimerTypeOnce, main_view);
+    main_view->back_last_press = 0;
 
     return main_view;
 }

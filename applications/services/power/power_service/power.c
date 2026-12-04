@@ -20,6 +20,7 @@
 static void power_draw_battery_callback(Canvas* canvas, void* context) {
     furi_assert(context);
     Power* power = context;
+    if(power->displayBatteryPercentage == DISPLAY_BATTERY_OFF) return;
     canvas_draw_icon(canvas, 0, 0, &I_Battery_26x8);
 
     if(power->info.gauge_is_ok) {

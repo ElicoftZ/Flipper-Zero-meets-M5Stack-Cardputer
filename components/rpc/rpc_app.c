@@ -10,6 +10,8 @@
 #include "rpc_i.h"
 #include <furi.h>
 #include <loader.h>
+#include <esp_heap_caps.h>
+#include <furi_hal_diag.h>
 #include "rpc_app.h"
 
 #define TAG "RpcSystemApp"
@@ -28,6 +30,17 @@ struct RpcAppSystem {
 };
 
 #define RPC_SYSTEM_APP_TEMP_ARGS_SIZE 16
+
+/* How long session teardown waits for an app to acknowledge SessionClose before
+ * giving up on it. Runs on the timer service task, so this must stay short. */
+#define RPC_APP_SESSION_CLOSE_TIMEOUT_MS 1500
+
+/* An app started from the phone gets no chance to fail gracefully: Sub-GHz
+ * allocates several KB in furi_alloc calls that do not check for NULL and
+ * dereferences them immediately, so starting it with a nearly empty heap
+ * freezes the device instead of returning an error. Refuse the start below this
+ * floor so the phone sees ERROR_APP_CANT_START. */
+#define RPC_APP_START_MIN_FREE_INTERNAL (40 * 1024)
 
 static void rpc_system_app_send_state_response(
     RpcAppSystem* rpc_app,
@@ -82,7 +95,21 @@ static void rpc_system_app_start_process(const PB_Main* request, void* context) 
 
     PB_CommandStatus result;
 
-    if(app_name) {
+    if(app_name &&
+       heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < RPC_APP_START_MIN_FREE_INTERNAL) {
+        /* Not enough RAM to start anything: report it instead of letting the app
+         * die in its own unchecked allocations (see the constant above). */
+        FURI_LOG_E(
+            TAG,
+            "Refusing %s: only %u bytes of internal RAM free",
+            app_name,
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        fw_diag_log(
+            "APPSTART nogo %s free=%u",
+            app_name,
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        result = PB_CommandStatus_ERROR_APP_CANT_START;
+    } else if(app_name) {
         rpc_system_app_error_reset(rpc_app);
 
         char app_args_temp[RPC_SYSTEM_APP_TEMP_ARGS_SIZE];
@@ -503,8 +530,39 @@ void rpc_system_app_free(void* context) {
         rpc_app->callback(&event, rpc_app->callback_context);
     }
 
+    /* This runs from a session-teardown callback that the timer service task
+     * executes, so an app that never clears its callback used to block that
+     * task forever: every furi_timer in the firmware stops firing (input
+     * repeat, timeouts, the RPC watchdog) and the device looks frozen while the
+     * whole session set stays allocated. Wait a bounded time instead; if the
+     * app is still alive, leave the struct allocated rather than freeing memory
+     * the app can still reach. Leaking ~100 bytes is survivable, a wedged timer
+     * daemon is not. */
+    fw_diag_log(
+        "APPFREE wait free=%u",
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    uint32_t wait_started = furi_get_tick();
     while(rpc_app->callback) {
+        if(furi_get_tick() - wait_started > RPC_APP_SESSION_CLOSE_TIMEOUT_MS) {
+            FURI_LOG_E(TAG, "App did not acknowledge session close, leaking state");
+            fw_diag_log("APPFREE stuck");
+            /* error_text is plain heap memory the stuck app cannot see, but the
+             * struct itself must stay alive as the app still holds its address. */
+            if(rpc_app->error_text) {
+                free(rpc_app->error_text);
+                rpc_app->error_text = NULL;
+            }
+            return;
+        }
         furi_delay_tick(1);
+    }
+    fw_diag_log(
+        "APPFREE done ms=%lu",
+        (unsigned long)furi_get_tick() - wait_started);
+
+    if(rpc_app->error_text) {
+        free(rpc_app->error_text);
+        rpc_app->error_text = NULL;
     }
 
     free(rpc_app);

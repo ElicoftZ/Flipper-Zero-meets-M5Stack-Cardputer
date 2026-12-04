@@ -157,14 +157,39 @@ static void rpc_system_gui_start_screen_stream_process(const PB_Main* request, v
         size_t framebuffer_size = gui_get_framebuffer_size(rpc_gui->gui);
         // Reusable Frame
         rpc_gui->transmit_frame = malloc(sizeof(PB_Main));
+        if(!rpc_gui->transmit_frame) {
+            rpc_gui->is_streaming = false;
+            rpc_send_and_release_empty(
+                session, request->command_id, PB_CommandStatus_ERROR_APP_CANT_START);
+            return;
+        }
         rpc_gui->transmit_frame->which_content = PB_Main_gui_screen_frame_tag;
         rpc_gui->transmit_frame->command_status = PB_CommandStatus_OK;
         rpc_gui->transmit_frame->content.gui_screen_frame.data =
             malloc(PB_BYTES_ARRAY_T_ALLOCSIZE(framebuffer_size));
+        if(!rpc_gui->transmit_frame->content.gui_screen_frame.data) {
+            /* Out of memory: roll the stream state back instead of crashing on
+             * a NULL frame buffer in the TX callback. */
+            free(rpc_gui->transmit_frame);
+            rpc_gui->transmit_frame = NULL;
+            rpc_gui->is_streaming = false;
+            rpc_send_and_release_empty(
+                session, request->command_id, PB_CommandStatus_ERROR_APP_CANT_START);
+            return;
+        }
         rpc_gui->transmit_frame->content.gui_screen_frame.data->size = framebuffer_size;
         // Transmission thread for async TX
         rpc_gui->transmit_thread = furi_thread_alloc_ex(
             "GuiRpcWorker", 4096, rpc_system_gui_screen_stream_frame_transmit_thread, rpc_gui);
+        if(!rpc_gui->transmit_thread) {
+            free(rpc_gui->transmit_frame->content.gui_screen_frame.data);
+            free(rpc_gui->transmit_frame);
+            rpc_gui->transmit_frame = NULL;
+            rpc_gui->is_streaming = false;
+            rpc_send_and_release_empty(
+                session, request->command_id, PB_CommandStatus_ERROR_APP_CANT_START);
+            return;
+        }
         furi_thread_start(rpc_gui->transmit_thread);
         // GUI framebuffer callback
         gui_add_framebuffer_callback(
@@ -264,6 +289,13 @@ static void rpc_system_gui_virtual_display_render_callback(Canvas* canvas, void*
 
 static void rpc_system_gui_virtual_display_input_callback(InputEvent* event, void* context) {
     furi_assert(event);
+    /* Text events (physical keyboard on Cardputer-ADV) carry an ASCII char in
+     * .key, so both asserts below would fire and trap: 'a'=97 is not
+     * < InputKeyMAX=6, and InputTypeText=6 is not < InputTypeMAX=5. gui.c routes
+     * these straight to the focused fullscreen view port, so any keystroke while
+     * a virtual display is open aborted the firmware. They are not part of the
+     * RPC protobuf contract either, so drop them here as view_port.c does. */
+    if(event->type >= InputTypeMAX) return;
     furi_assert(event->key < InputKeyMAX);
     furi_assert(event->type < InputTypeMAX);
     furi_assert(context);
@@ -305,12 +337,14 @@ static void rpc_system_gui_start_virtual_display_process(const PB_Main* request,
     rpc_gui->virtual_display_buffer = malloc(buffer_size);
 
     if(request->content.gui_start_virtual_display_request.has_first_frame) {
-        size_t frame_size = canvas_get_buffer_size(rpc_gui->gui->canvas);
-        memcpy(
-            rpc_gui->virtual_display_buffer,
-            request->content.gui_start_virtual_display_request.first_frame.data->bytes,
-            frame_size);
-        rpc_gui->virtual_display_not_empty = true;
+        pb_bytes_array_t* frame =
+            request->content.gui_start_virtual_display_request.first_frame.data;
+        if((frame != NULL) && (frame->size == buffer_size)) {
+            memcpy(rpc_gui->virtual_display_buffer, frame->bytes, buffer_size);
+            rpc_gui->virtual_display_not_empty = true;
+        } else {
+            FURI_LOG_W(TAG, "Malformed first frame, ignoring");
+        }
     }
 
     rpc_gui->virtual_display_view_port = view_port_alloc();
@@ -373,10 +407,12 @@ static void rpc_system_gui_virtual_display_frame_process(const PB_Main* request,
     }
 
     size_t buffer_size = canvas_get_buffer_size(rpc_gui->gui->canvas);
-    memcpy(
-        rpc_gui->virtual_display_buffer,
-        request->content.gui_screen_frame.data->bytes,
-        buffer_size);
+    pb_bytes_array_t* frame = request->content.gui_screen_frame.data;
+    if((frame == NULL) || (frame->size != buffer_size)) {
+        FURI_LOG_W(TAG, "Malformed virtual display frame, ignoring");
+        return;
+    }
+    memcpy(rpc_gui->virtual_display_buffer, frame->bytes, buffer_size);
     rpc_gui->virtual_display_not_empty = true;
     view_port_update(rpc_gui->virtual_display_view_port);
 

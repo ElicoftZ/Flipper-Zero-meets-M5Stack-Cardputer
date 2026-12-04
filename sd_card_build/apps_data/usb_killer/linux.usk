@@ -1,0 +1,9 @@
+# USB Killer script - Linux targets
+name Linux
+mode combo
+duration 180
+burst 1024
+delay 0
+cycles 0
+descstart 4
+sysrq 1

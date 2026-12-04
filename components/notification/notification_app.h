@@ -10,6 +10,7 @@
 #pragma once
 
 #include <furi.h>
+#include <furi_hal_display.h> /* FURI_HAL_DISPLAY_GRADIENT_MAX_STOPS */
 #include "notification.h"
 
 #ifdef __cplusplus
@@ -93,6 +94,21 @@ typedef struct {
      * Controls whether the "#RRGGBB" entry is offered in the UI Background
      * value cycle (it persists as a selectable preset until replaced). */
     bool ui_custom_color_set;
+
+    /* --- UI Background gradient (Sound & Display -> Colors) ---
+     * Number of gradient stops. 1 = flat UI Background, i.e. gradient off;
+     * 2..FURI_HAL_DISPLAY_GRADIENT_MAX_STOPS blends between the stops below.
+     * The settings list shows exactly this many "Color n" rows. */
+    uint8_t ui_bg_color_count;
+    /* How the stops are mixed down the panel: a FuriHalDisplayGradientMode. */
+    uint8_t ui_bg_mix;
+    /* Per-stop palette index, same encoding as ui_color_index above:
+     * UI_COLOR_CUSTOM_INDEX takes its color from ui_bg_stop_custom[] instead. */
+    uint8_t ui_bg_stop_index[FURI_HAL_DISPLAY_GRADIENT_MAX_STOPS];
+    /* Ramp direction: false = down the screen, true = across it. */
+    bool ui_bg_horizontal;
+    /* Per-stop custom color, packed 0x00RRGGBB. */
+    uint32_t ui_bg_stop_custom[FURI_HAL_DISPLAY_GRADIENT_MAX_STOPS];
 } NotificationSettings;
 
 struct NotificationApp {
@@ -106,13 +122,13 @@ struct NotificationApp {
     FuriTimer* ui_spectrum_timer;
     FuriTimer* sleep_timer; /* idle → ESP32 light sleep (2 min, reset on input) */
 
-    /* Status LED (lock-menu toggle): drive the WS2812 as a battery/BT/action
-     * indicator instead of the ambient color. Persisted in its own tiny file so
-     * enabling it never resets the user's other notification settings. */
-    FuriTimer* status_led_timer;  /* periodic ~1s recompute */
+    /* Status LED renders notification sequences and charging state. */
+    FuriTimer* status_led_timer;
     bool status_led_on;
-    uint32_t status_action_until; /* ticks; WS2812 shows orange while now < this */
-    void* status_bt_rec;          /* cached Bt* (RECORD_BT), opened lazily */
+    bool status_led_override;
+    uint8_t status_led_rgb[3];
+    NotificationMessageDataLedBlink status_led_blink;
+    uint32_t status_led_blink_started;
 
     NotificationDisplayLayer display;
     bool display_led_lock;
@@ -137,13 +153,17 @@ void notification_apply_led_color(NotificationApp* app);
  * index, starts/stops a periodic timer that cycles the hue. */
 void notification_apply_ui_color(NotificationApp* app);
 
+/** Rebuild the UI Background gradient from settings (or disable it when the
+ * stop count is 1). Called by notification_apply_ui_color(), so callers that
+ * already invoke that do not need this directly. */
+void notification_apply_ui_gradient(NotificationApp* app);
+
 /** Night-shift timer control (used by settings app). */
 void night_shift_timer_start(NotificationApp* app);
 void night_shift_timer_stop(NotificationApp* app);
 
-/** Status LED mode (lock-menu toggle). When on, the WS2812 shows a status color
- * (action=orange, BT connecting=blue, battery low=red / ok=green) instead of the
- * ambient color, and goes dark during ESP32 light sleep. Persisted separately. */
+/** Status LED mode routes notifications and charging state to the WS2812.
+ * The LED goes dark during ESP32 light sleep. The setting is persisted separately. */
 void notification_status_led_set(NotificationApp* app, bool on);
 bool notification_status_led_get(NotificationApp* app);
 

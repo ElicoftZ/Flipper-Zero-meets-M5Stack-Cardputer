@@ -187,6 +187,7 @@ static void furi_hal_cdc_tusb_line_coding(int itf, cdcacm_event_t* event) {
  * composite installer right after tusb_cdc_acm_init (which registers the
  * interface with NULL callbacks). */
 void furi_hal_cdc_internal_register_tinyusb_callbacks(void) {
+    furi_hal_usb_cdc[0].ctrl_line_state = 0;
     tinyusb_cdcacm_register_callback(TINYUSB_CDC_ACM_0, CDC_EVENT_RX, furi_hal_cdc_tusb_rx);
     tinyusb_cdcacm_register_callback(
         TINYUSB_CDC_ACM_0, CDC_EVENT_LINE_STATE_CHANGED, furi_hal_cdc_tusb_line_state);

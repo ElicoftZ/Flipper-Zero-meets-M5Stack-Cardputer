@@ -1,0 +1,59 @@
+/**
+ * Extra 14x14 monochrome app icons, single frame each.
+ *
+ * These apps were all rendered with A_Plugins_14 in the main menu (the same
+ * glyph as the Applications tile), so three entries looked identical. Each
+ * bitmap below is LSB-first XBM, matching the assets pipeline layout
+ * (leading 0x00 header, then 14 rows of 2 bytes).
+ */
+#include "assets_icons.h"
+#include <gui/icon_i.h>
+
+/* Eighth note. */
+static const uint8_t _A_Mp3_14_0[] = {
+    0x00, 0x00, 0x00, 0x80, 0x1f, 0x80, 0x0f, 0x80, 0x00, 0x80,
+    0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x78, 0x01, 0xfc,
+    0x00, 0xfc, 0x00, 0xfc, 0x00, 0x78, 0x00, 0x00, 0x00,
+};
+
+/* Skull. */
+static const uint8_t _A_Doom_14_0[] = {
+    0x00, 0x00, 0x00, 0xf0, 0x03, 0xfc, 0x0f, 0xfe, 0x1f, 0xf7,
+    0x3b, 0xe3, 0x31, 0xe3, 0x31, 0xf7, 0x3b, 0xfe, 0x1f, 0xfc,
+    0x0f, 0xf8, 0x07, 0x28, 0x05, 0xf8, 0x07, 0x00, 0x00,
+};
+
+/* Microphone on its stand. */
+static const uint8_t _A_Recorder_14_0[] = {
+    0x00, 0xc0, 0x00, 0xe0, 0x01, 0xf0, 0x03, 0xf0, 0x03, 0xf0,
+    0x03, 0xf0, 0x03, 0xf0, 0x03, 0xf6, 0x1b, 0xf6, 0x1b, 0xfc,
+    0x0f, 0xf8, 0x07, 0xf0, 0x03, 0xc0, 0x00, 0xf8, 0x07,
+};
+
+static const uint8_t* const _A_Mp3_14[] = {_A_Mp3_14_0};
+static const uint8_t* const _A_Doom_14[] = {_A_Doom_14_0};
+static const uint8_t* const _A_Recorder_14[] = {_A_Recorder_14_0};
+
+const Icon A_Mp3_14 = {
+    .width = 14,
+    .height = 14,
+    .frame_count = 1,
+    .frame_rate = 0,
+    .frames = _A_Mp3_14,
+};
+
+const Icon A_Doom_14 = {
+    .width = 14,
+    .height = 14,
+    .frame_count = 1,
+    .frame_rate = 0,
+    .frames = _A_Doom_14,
+};
+
+const Icon A_Recorder_14 = {
+    .width = 14,
+    .height = 14,
+    .frame_count = 1,
+    .frame_rate = 0,
+    .frames = _A_Recorder_14,
+};

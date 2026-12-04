@@ -132,6 +132,8 @@ static FlipperApplicationPreloadStatus
         } else if(load_result == ElfLoadSectionTableResultNoMemory) {
             FURI_LOG_E(TAG, "Not enough memory for section table");
             return FlipperApplicationPreloadStatusNotEnoughMemory;
+        } else if(load_result == ElfLoadSectionTableResultUnsupportedCode) {
+            return FlipperApplicationPreloadStatusUnsupportedCode;
         }
         FURI_LOG_I(TAG, "Section table loaded OK");
     }
@@ -315,6 +317,8 @@ const char* flipper_application_preload_status_to_string(FlipperApplicationPrelo
         return "Update Firmware to use with this Application (ApiTooNew)";
     case FlipperApplicationPreloadStatusTargetMismatch:
         return "Hardware target mismatch";
+    case FlipperApplicationPreloadStatusUnsupportedCode:
+        return "SD app code cannot run in RAM on this build. Use a built-in app.";
     default:
         return "Unknown error";
     }

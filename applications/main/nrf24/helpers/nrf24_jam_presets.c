@@ -159,6 +159,8 @@ uint8_t nrf24_jam_preset_default_strategy(Nrf24JamPreset preset) {
         /* Few channels → a continuous carrier parked on each is strongest (it is
          * exactly what makes the FAP's BLE-advertising jam so effective). */
         return Nrf24StrategyCw;
+    case Nrf24JamPresetBle: /* 40 data channels — too many for CW */
+    case Nrf24JamPresetBluetooth: /* 79 FHSS channels */
     default:
         /* Wide sweeps / FHSS → Turbo packet collisions across the band. */
         return Nrf24StrategyTurbo;

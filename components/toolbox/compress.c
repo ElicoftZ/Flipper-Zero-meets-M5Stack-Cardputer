@@ -30,7 +30,7 @@ static bool compress_decode_internal(
     size_t data_out_size,
     size_t* data_res_size);
 
-typedef struct {
+typedef struct __attribute__((packed)) {
     uint8_t is_compressed;
     uint8_t reserved;
     uint16_t compressed_buff_size;

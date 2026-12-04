@@ -1,0 +1,4 @@
+# USB Killer script - Windows one-shot, no admin
+# Opens cmd through Run and feeds the encoded NtRaiseHardError payload.
+name Windows cmd
+mode command

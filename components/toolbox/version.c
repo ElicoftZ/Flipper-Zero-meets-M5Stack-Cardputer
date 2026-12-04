@@ -16,16 +16,16 @@ struct Version {
 };
 
 static Version firmware_version = {
-    .git_hash = "esp32-dev",
-    .git_branch = "esp32-port",
+    .git_hash = "Elicoftz",
+    .git_branch = "Elicoftz v2",
     .git_branch_num = "0",
     .build_date = __DATE__,
-    .version = "1.4.3",
-    .custom_name = NULL,
-    .firmware_origin = "ESP32 Port",
+    .version = "2.0.0",
+    .custom_name = "Elicoftz",
+    .firmware_origin = "Elicoftz",
     .git_origin = "local",
     .target = 32,
-    .dirty_flag = true,
+    .dirty_flag = false,
 };
 
 const Version* version_get(void) {

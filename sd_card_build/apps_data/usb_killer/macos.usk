@@ -1,0 +1,8 @@
+# USB Killer script - macOS targets
+name macOS
+mode combo
+duration 180
+burst 512
+delay 2
+cycles 0
+descstart 1

@@ -8,7 +8,7 @@
 
 #define NRF24_JAM_CFG_PATH    INT_PATH(".nrf24jam.cfg")
 #define NRF24_JAM_CFG_MAGIC   (0x4E) /* 'N' — unused by other settings */
-#define NRF24_JAM_CFG_VERSION (4) /* v4: Protocol config split per preset, was 3 */
+#define NRF24_JAM_CFG_VERSION (4)
 
 /* Persisted blob: WiFi/Activity get one slot each, while the Protocol source
  * keeps a separate slot per preset (each protocol has its own optimal strategy:
@@ -133,6 +133,7 @@ const char* nrf24_jam_strategy_label(uint8_t strategy) {
         return "TURBO";
     case Nrf24StrategyAfh:
         return "AFH";
+    case Nrf24StrategyCount:
     default:
         return "?";
     }
@@ -148,6 +149,7 @@ const char* nrf24_jam_strategy_label_long(uint8_t strategy) {
         return "Turbo Flood";
     case Nrf24StrategyAfh:
         return "AFH Exhaust";
+    case Nrf24StrategyCount:
     default:
         return "?";
     }

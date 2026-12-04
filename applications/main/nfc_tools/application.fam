@@ -1,0 +1,16 @@
+App(
+    appid="nfc_tools",
+    name="NFC",
+    apptype=FlipperAppType.MENUEXTERNAL,
+    entry_point="nfc_tools_app",
+    requires=[
+        "gui",
+        "loader",
+    ],
+    stack_size=4 * 1024,
+    icon="A_NFC_14",
+    order=29,
+    fap_description="Single entry point for the NFC/RFID apps (needs an external Grove NFC/RFID module)",
+    fap_category="NFC",
+    fap_version="1.0",
+)

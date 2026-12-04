@@ -7,8 +7,8 @@ CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
 CONFIG_ESPTOOLPY_FLASHSIZE="8MB"
 
 # Partition table: override the auto-applied sdkconfig.defaults.esp32s3 16 MB
-# multiboot layout. Cardputer-ADV has 8 MB flash and no dual-boot, so use the
-# single-app (6 MB factory) table that fits 8 MB.
+# multiboot layout. Cardputer-ADV has 8 MB flash and runs single-boot (the
+# Bruce dual-boot slot was removed), so use the 6 MB factory-app table.
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_singleapp_large.csv"
 CONFIG_PARTITION_TABLE_FILENAME="partitions_singleapp_large.csv"
@@ -16,8 +16,8 @@ CONFIG_PARTITION_TABLE_FILENAME="partitions_singleapp_large.csv"
 # =============================================================================
 # PSRAM Configuration
 # The Cardputer-ADV (ESP32-S3FN8) has NO PSRAM, so SPIRAM stays disabled. FAPs
-# are instead loaded into a reserved internal-SRAM code pool (see the FAP loader
-# / elf_file.c) rather than PSRAM.
+# need executable internal RAM (see the FAP loader / elf_file.c). External
+# FAP execution on this board requires hardware verification.
 # =============================================================================
 CONFIG_SPIRAM=n
 
@@ -58,14 +58,21 @@ CONFIG_ESP_SYSTEM_ABORT_ON_ALLOC_FAILURE=n
 CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_1=y
 CONFIG_ESP_WIFI_RX_BUFFER_NUM=4
 CONFIG_ESP_WIFI_TX_BUFFER_NUM=4
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=3
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=8
 CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=2
 CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=8
 CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=n
 CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=n
 CONFIG_ESP_WIFI_AMSDU_TX_ENABLED=n
-CONFIG_ESP_WIFI_IRAM_OPT=y
-CONFIG_ESP_WIFI_RX_IRAM_OPT=y
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 CONFIG_ESP_WIFI_TASK_STACK_SIZE=2560
+# CONFIG_ESP_WIFI_NVS_ENABLED is not set
+# CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE is not set
+CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH=y
+CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y
+CONFIG_FREERTOS_THREAD_LOCAL_STORAGE_POINTERS=3
 
 # =============================================================================
 # LWIP Configuration (Reduced parameters for SRAM saving)
@@ -115,6 +122,19 @@ CONFIG_BT_BTC_TASK_STACK_SIZE=3072
 CONFIG_BT_CTRL_BLE_MAX_ACT=3
 CONFIG_BT_CTRL_BLE_MAX_ACT_EFF=3
 CONFIG_BT_ACL_CONNECTIONS=2
+# Host/controller buffer pools were still at IDF defaults (24 ACL buffers,
+# 24x320 B MSYS-2, 100-entry controller dedup cache) -- roughly 10 KB of RAM
+# reserved for BLE throughput this device never uses. One phone connection at
+# MTU 489 needs far less; Sub-GHz + BLE must fit together in internal RAM.
+# CONFIG_BT_NIMBLE_ACL_BUF_COUNT is only an alias for the transport pool; the
+# real knobs are the two below (24 x 255 B ACL + 30 x 70 B events by default).
+CONFIG_BT_NIMBLE_TRANSPORT_ACL_FROM_LL_COUNT=10
+CONFIG_BT_NIMBLE_TRANSPORT_ACL_SIZE=255
+CONFIG_BT_NIMBLE_TRANSPORT_EVT_COUNT=16
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=8
+CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT=10
+CONFIG_BT_CTRL_ADV_DUP_FILT_MAX=10
+CONFIG_BT_CTRL_SCAN_DUPL_CACHE_SIZE=20
 
 # =============================================================================
 # Newlib / C Runtime Configuration
@@ -157,6 +177,30 @@ CONFIG_TINYUSB_DESC_BOS_ENABLED=y
 CONFIG_TINYUSB_HID_BUFSIZE=64
 CONFIG_TINYUSB_CDC_ENABLED=y
 CONFIG_TINYUSB_CDC_COUNT=1
+
+# =============================================================================
+# Bluetooth host: NimBLE (replaced Bluedroid to cut RAM and bring-up time)
+# These must live here, not only in the generated sdkconfig, or a clean build
+# silently reselects Bluedroid and the NimBLE-only sources stop compiling.
+# =============================================================================
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_INTERNAL=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_MAX_BONDS=3
+CONFIG_BT_NIMBLE_MAX_CCCDS=8
+CONFIG_BT_NIMBLE_L2CAP_COC_MAX_NUM=0
+CONFIG_BT_NIMBLE_PINNED_TO_CORE=0
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
+CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
+CONFIG_BT_NIMBLE_SM_LEGACY=y
+CONFIG_BT_NIMBLE_SM_SC=y
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=489
+CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
 
 # =============================================================================
 # Watchdog Configuration

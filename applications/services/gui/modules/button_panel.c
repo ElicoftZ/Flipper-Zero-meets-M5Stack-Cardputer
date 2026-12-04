@@ -72,7 +72,8 @@ static bool button_panel_view_input_callback(InputEvent* event, void* context);
 ButtonPanel* button_panel_alloc(void) {
     ButtonPanel* button_panel = malloc(sizeof(ButtonPanel));
     button_panel->view = view_alloc();
-    view_set_orientation(button_panel->view, ViewOrientationVertical);
+    /* Landscape handheld: draw the panel as authored, no rotation. */
+    view_set_orientation(button_panel->view, ViewOrientationHorizontal);
     view_set_context(button_panel->view, button_panel);
     view_allocate_model(button_panel->view, ViewModelTypeLocking, sizeof(ButtonPanelModel));
     view_set_draw_callback(button_panel->view, button_panel_view_draw_callback);
@@ -115,11 +116,20 @@ void button_panel_reserve(ButtonPanel* button_panel, size_t reserve_x, size_t re
         {
             model->reserve_x = reserve_x;
             model->reserve_y = reserve_y;
-            ButtonMatrix_reserve(model->button_matrix, model->reserve_y);
-            for(size_t i = 0; i > model->reserve_y; ++i) {
-                ButtonArray_t* array = ButtonMatrix_get(model->button_matrix, i);
-                ButtonArray_init(*array);
-                ButtonArray_reserve(*array, reserve_x);
+            /* The matrix is indexed by column (reserve_x) and every column holds
+             * reserve_y buttons. The old code reserved the matrix with the row
+             * count and its init loop could never run (i > reserve_y), so the
+             * matrix stayed empty and every button_panel_get_item() lookup went
+             * into it: the universal remotes rendered no buttons at all. */
+            for(size_t x = 0; x < ButtonMatrix_size(model->button_matrix); ++x) {
+                ButtonArray_reset(*ButtonMatrix_get(model->button_matrix, x));
+            }
+            ButtonMatrix_reset(model->button_matrix);
+            for(size_t x = 0; x < model->reserve_x; ++x) {
+                ButtonArray_t column;
+                ButtonArray_init(column);
+                ButtonArray_resize(column, reserve_y);
+                ButtonMatrix_push_back(model->button_matrix, column);
             }
             LabelList_init(model->labels);
         },

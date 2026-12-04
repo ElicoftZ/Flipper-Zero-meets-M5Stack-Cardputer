@@ -1,6 +1,7 @@
 #include "namechanger.h"
 #include <furi_hal.h>
 #include <furi_hal_version.h>
+#include <name_generator.h>
 #include <cli/cli_vcp.h>
 #include <bt/bt_service/bt.h>
 #include <storage/storage.h>
@@ -57,8 +58,12 @@ static bool namechanger_init() {
         if(chars_check_failed) break;
 
         // If all checks was good we can set the name
-        version_set_custom_name(NULL, strdup(furi_string_get_cstr(str)));
-        furi_hal_version_set_name(version_get_custom_name(NULL));
+        furi_hal_version_set_name(furi_string_get_cstr(str));
+        /* Same name drives the suggested file names (NFC/SubGHz/iButton/RFID
+         * save dialogs), replacing the fixed 100-name list while it is set.
+         * Registered here rather than in the setter so it survives a reboot
+         * without opening the Momentum settings page. */
+        name_generator_set_name(furi_string_get_cstr(str));
 
         res = true;
     } while(false);
@@ -98,8 +103,10 @@ int32_t namechanger_on_system_start(void* p) {
 
         furi_delay_ms(3);
         Bt* bt = furi_record_open(RECORD_BT);
-        if(!bt_profile_restore_default(bt)) {
-            //FURI_LOG_D(TAG, "Failed to touch bluetooth to name change");
+        if(bt_is_enabled(bt)) {
+            if(!bt_profile_restore_default(bt)) {
+                FURI_LOG_W(TAG, "Failed to refresh BLE profile for name change");
+            }
         }
         furi_record_close(RECORD_BT);
         bt = NULL;

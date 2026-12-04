@@ -10,7 +10,8 @@
 #include "bt_i.h"
 
 #include <furi_hal_bt.h>
-#include <furi_hal_big_fap.h>
+#include <furi_hal_diag.h>
+#include "btshim.h"
 #include <gui/elements.h>
 #include <assets_icons.h>
 #include <notification/notification_messages.h>
@@ -18,10 +19,10 @@
 #include <ble_profile/extra_profiles/serial_profile.h>
 #include <rpc/rpc.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <esp_bt.h>
 #include <esp_heap_caps.h>
-#include <esp_bt_main.h>
-#include <esp_gap_ble_api.h>
+#include <ble_stack.h>
 #include <ble_serial.h>
 
 #define BT_RPC_EVENT_BUFF_SENT    (1UL << 0)
@@ -399,6 +400,15 @@ static void bt_open_rpc_connection(Bt* bt) {
                 rpc_session_set_context(bt->rpc_session, bt);
                 bt->rx_thread = furi_thread_alloc_ex(
                     "BtRxFeeder", 2048, bt_rx_feeder_thread, bt);
+                if(!bt->rx_thread) {
+                    /* Out of memory: without the feeder the BLE serial link
+                     * cannot deliver data; close the session cleanly instead
+                     * of furi_check-crashing on a NULL thread start. */
+                    BT_LOG_E("BtRxFeeder alloc failed, closing RPC session");
+                    rpc_session_close(bt->rpc_session);
+                    bt->rpc_session = NULL;
+                    return;
+                }
                 furi_thread_start(bt->rx_thread);
                 ble_profile_serial_set_event_callback(
                     bt->current_profile, BT_RX_STREAM_SIZE, bt_serial_event_callback, bt);
@@ -531,7 +541,56 @@ static void bt_statusbar_update(Bt* bt) {
 
 /* ---- Profile management ---- */
 
+/* Crash guard shared by every path that can bring the controller up: with no
+ * PSRAM the alloc OOM-aborts *inside* ESP-IDF instead of failing, so the heap
+ * must be checked first. */
+static bool bt_radio_mem_ok(void) {
+    {
+        static int last_ok = -2;
+        const int now_ok =
+            s_bt_mem_released ||
+            heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < BT_MIN_FREE_INTERNAL ||
+            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < BT_MIN_LARGEST_INTERNAL;
+        if(now_ok != last_ok) {
+            last_ok = now_ok;
+            fw_diag_log(
+                "BT memok released=%d free=%u largest=%u",
+                (int)s_bt_mem_released,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        }
+    }
+    if(s_bt_mem_released) {
+        FURI_LOG_W(TAG, "BLE controller RAM released for WiFi; reboot to use BLE");
+        return false;
+    }
+
+    size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    size_t largest_internal = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if(free_internal < BT_MIN_FREE_INTERNAL || largest_internal < BT_MIN_LARGEST_INTERNAL) {
+        FURI_LOG_W(
+            TAG,
+            "Only %u B free / %u B largest (need %u / %u); refusing BLE start",
+            (unsigned)free_internal,
+            (unsigned)largest_internal,
+            (unsigned)BT_MIN_FREE_INTERNAL,
+            (unsigned)BT_MIN_LARGEST_INTERNAL);
+        return false;
+    }
+
+    return true;
+}
+
 static void bt_change_profile(Bt* bt, BtMessage* message) {
+    /* furi_hal_bt_change_app() starts the controller when it is down, so the
+     * same guard the stack-start path uses is required here. */
+    if(!bt_radio_mem_ok()) {
+        bt->current_profile = NULL;
+        if(message->profile_instance) *message->profile_instance = NULL;
+        if(message->result) *message->result = false;
+        return;
+    }
+
     if(furi_hal_bt_is_gatt_gap_supported()) {
         bt_settings_load(&bt->bt_settings);
 
@@ -662,13 +721,88 @@ static void bt_handle_reload_keys_settings(Bt* bt) {
     bt_load_settings(bt);
 }
 
+/* ---- Handover timing / bounded radio-state polling ----
+ *
+ * The serial console is unusable on this board (USB-Serial-JTAG is taken over
+ * by TinyUSB after boot), so handover costs are surfaced on screen by the WiFi
+ * HAL through these getters instead of logs. Measured with esp_timer (us)
+ * around the service-side stop/start handlers only -- never per-frame. */
+static volatile int64_t s_last_stop_us = 0;
+static volatile int64_t s_last_start_us = 0;
+static volatile bool s_start_async_pending = false;
+
+uint32_t bt_get_last_stop_ms(void) {
+    return (uint32_t)(s_last_stop_us / 1000);
+}
+uint32_t bt_get_last_start_ms(void) {
+    return (uint32_t)(s_last_start_us / 1000);
+}
+bool bt_start_async_pending(void) {
+    return s_start_async_pending;
+}
+
+/* Bounded status polling: replaces the old blind furi_delay_ms(50) after each
+ * esp_*_disable()/deinit() call. The ESP-IDF calls are nominally synchronous,
+ * but the status flags can lag the API return (Bluedroid shutdown runs on the
+ * BTU task), which is what those fixed delays were blindly covering. Poll the
+ * real status instead: typical completion is immediate, worst case is capped,
+ * and the common path no longer pays a fixed 50 ms per step. */
+static bool bt_wait_until(bool (*cond)(void), uint32_t timeout_ms) {
+    uint32_t waited = 0;
+    while(!cond()) {
+        if(waited >= timeout_ms) return false;
+        furi_delay_ms(5);
+        waited += 5;
+    }
+    return true;
+}
+
+static bool bt_bluedroid_uninit(void) {
+    /* The NimBLE host lives inside furi_ble_stack: "uninitialized" == the
+     * shared stack is fully down. */
+    return !furi_ble_stack_is_up();
+}
+static bool bt_controller_idle(void) {
+    return esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE;
+}
+
+bool bt_wait_radio_idle(uint32_t timeout_ms) {
+    return bt_wait_until(bt_bluedroid_uninit, timeout_ms) &&
+           bt_wait_until(bt_controller_idle, timeout_ms);
+}
+// Remaining budget for a whole teardown, so the cap is TOTAL rather than
+// per-step: five sequential 1000 ms waits used to add up to ~5 s on the app
+// thread if the radio never settled.
+static uint32_t bt_remaining_ms(int64_t t0, uint32_t total_ms) {
+    uint32_t elapsed = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+    return elapsed >= total_ms ? 0 : total_ms - elapsed;
+}
+
+bool bt_radio_teardown(uint32_t timeout_ms) {
+    const int64_t t0 = esp_timer_get_time();
+    /* furi_ble_stack_stop() is the bounded NimBLE teardown: it stops the
+     * host (connections terminated by ble_hs_stop) and deinits host +
+     * controller synchronously. No esp_restart, no one-way mem_release. */
+    furi_ble_stack_stop();
+    bt_wait_until(bt_bluedroid_uninit, bt_remaining_ms(t0, timeout_ms));
+    bt_wait_until(bt_controller_idle, bt_remaining_ms(t0, timeout_ms));
+    return bt_wait_radio_idle(5);
+}
+
 static void bt_handle_stop_stack(Bt* bt) {
     FURI_LOG_I(TAG, "Stopping BLE stack...");
 
-    if(bt->status == BtStatusOff) {
+    /* Status Off is not proof the radio is down: a borrowing app can stop
+     * NimBLE directly after we already marked the service Off. If the host or
+     * controller is still alive, fall through and tear it down instead of
+     * leaving it for the next nimble_port_init() to trip over. */
+    if(bt->status == BtStatusOff && !furi_ble_stack_is_up() &&
+       esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE) {
         FURI_LOG_I(TAG, "BLE stack already off");
         return;
     }
+
+    const int64_t t0 = esp_timer_get_time();
 
     bt_close_rpc_connection(bt);
     furi_hal_bt_stop_advertising();
@@ -678,40 +812,20 @@ static void bt_handle_stop_stack(Bt* bt) {
         bt->current_profile = NULL;
     }
 
-    // Only deinit if stack was actually initialized
-    if(esp_bluedroid_get_status() != ESP_BLUEDROID_STATUS_UNINITIALIZED) {
-        esp_bluedroid_disable();
-        furi_delay_ms(50);
-        esp_bluedroid_deinit();
-        furi_delay_ms(50);
-    }
-
-    if(esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE) {
-        esp_bt_controller_disable();
-        furi_delay_ms(50);
-    }
-    if(esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE) {
-        esp_bt_controller_deinit();
-        furi_delay_ms(50);
-    }
+    // Only deinit if stack was actually initialized. Bounded status polling
+    // replaces the old fixed furi_delay_ms(50) after every step.
+    bt_radio_teardown(1000);
 
     ble_serial_reset_initialized();
     furi_hal_bt_reinit(); // clear stale profile pointer in HAL
 
     bt->status = BtStatusOff;
-    FURI_LOG_I(TAG, "BLE stack stopped");
+    s_last_stop_us = esp_timer_get_time() - t0;
+    FURI_LOG_I(TAG, "BLE stack stopped (%lu ms)", (unsigned long)bt_get_last_stop_ms());
 }
 
-static void bt_handle_start_stack(Bt* bt) {
+static void bt_handle_start_stack_impl(Bt* bt) {
     FURI_LOG_I(TAG, "Starting BLE stack...");
-
-    /* Big FAP Mode blocks the radios so heavy apps keep the heap. Covers every
-     * enable path (lock menu, Settings→Bluetooth, RPC) at the single choke. */
-    if(furi_hal_big_fap_is_active()) {
-        FURI_LOG_W(TAG, "Big FAP Mode active; BLE stack stays down");
-        bt->status = BtStatusOff;
-        return;
-    }
 
     /* WiFi released the BLE controller's RAM this boot — esp_bt_controller_init()
      * would fault. Stay down until reboot. */
@@ -735,21 +849,31 @@ static void bt_handle_start_stack(Bt* bt) {
         return;
     }
 
+    /* A radio borrower may have left the host/controller up while the service
+     * status is Off. Starting a second controller init on top of that aborts,
+     * so reclaim the stale stack first. */
+    if(bt->status == BtStatusOff &&
+       (furi_ble_stack_is_up() ||
+        esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE)) {
+        FURI_LOG_W(TAG, "Recovering stale BLE stack before start");
+        /* Full service teardown, not just the radio: a stale serial profile,
+         * advertising state, RPC session and ble_serial/HAL registrations must
+         * all be reset before the profile is started again. */
+        bt_handle_stop_stack(bt);
+        if(furi_ble_stack_is_up() ||
+           esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE) {
+            FURI_LOG_E(TAG, "Stale BLE stack could not be torn down; refusing start");
+            bt->status = BtStatusUnavailable;
+            return;
+        }
+    }
+
     /* Crash guard: bringing up the controller + Bluedroid reserves ~64 KB. If the
      * heap is already too low the alloc OOM-aborts *inside* ESP-IDF (before
      * furi_hal_bt_start_radio_stack() can return false), taking the firmware down.
      * Check first and refuse gracefully — this is the fix for "BT reboots when
      * turned on" on this no-PSRAM board. */
-    size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-    size_t largest_internal = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-    if(free_internal < BT_MIN_FREE_INTERNAL || largest_internal < BT_MIN_LARGEST_INTERNAL) {
-        FURI_LOG_W(
-            TAG,
-            "Only %u B free / %u B largest (need %u / %u); refusing BLE start",
-            (unsigned)free_internal,
-            (unsigned)largest_internal,
-            (unsigned)BT_MIN_FREE_INTERNAL,
-            (unsigned)BT_MIN_LARGEST_INTERNAL);
+    if(!bt_radio_mem_ok()) {
         bt->status = BtStatusUnavailable;
         return;
     }
@@ -765,6 +889,17 @@ static void bt_handle_start_stack(Bt* bt) {
     }
 
     FURI_LOG_I(TAG, "BLE stack started");
+}
+
+static void bt_handle_start_stack(Bt* bt) {
+    /* Wrap the (possibly refused) start so the wall time is always recorded,
+     * including the short-circuit paths, and the async-pending flag clears
+     * exactly when the service thread is done with the request. */
+    const int64_t t0 = esp_timer_get_time();
+    bt_handle_start_stack_impl(bt);
+    s_last_start_us = esp_timer_get_time() - t0;
+    s_start_async_pending = false;
+    FURI_LOG_I(TAG, "BLE stack start finished (%lu ms)", (unsigned long)bt_get_last_start_ms());
 }
 
 static void bt_init_keys_settings(Bt* bt) {
@@ -918,6 +1053,56 @@ void bt_start_stack(Bt* bt) {
     furi_check(
         furi_message_queue_put(bt->message_queue, &message, FuriWaitForever) == FuriStatusOk);
     api_lock_wait_unlock_and_free(message.lock);
+}
+
+void bt_start_stack_async(Bt* bt) {
+    furi_assert(bt);
+    /* No api_lock: the caller must NOT block on Bluedroid bring-up. Cleared by
+     * the service thread in bt_handle_start_stack(). See the race guarantee in
+     * btshim.h -- the FIFO message queue serializes this against every later
+     * synchronous bt_start_stack()/bt_stop_stack(). */
+    BtMessage message = {
+        .type = BtMessageTypeStartStack,
+    };
+    s_start_async_pending = true;
+    furi_check(
+        furi_message_queue_put(bt->message_queue, &message, FuriWaitForever) == FuriStatusOk);
+}
+
+/* ---- Heavy-app radio handover (replaces the "Big FAP Mode" reboot) ----
+ *
+ * An external FAP needs the ~64 KB the BLE stack holds, but stopping the stack
+ * is reversible (no esp_bt_controller_mem_release), so we can take the RAM
+ * before the app starts and hand it straight back when it exits — in process,
+ * with no reboot. Only tracks stacks WE stopped, so an app that manages the
+ * radio itself (BLE Spam/Walk) is never double-started or torn down twice. */
+static bool s_suspended_for_app = false;
+
+void bt_suspend_for_heavy_app(void) {
+    if(s_suspended_for_app) return;
+
+    Bt* bt = furi_record_open(RECORD_BT);
+    const BtStatus st = bt_get_status(bt);
+    /* Anything but Off/Unavailable means the radio actually holds RAM. */
+    if(st == BtStatusAdvertising || st == BtStatusConnected) {
+        bt_stop_stack(bt);
+        s_suspended_for_app = true;
+        FURI_LOG_I(TAG, "BT stack suspended for heavy app (radio RAM handed over)");
+    }
+    furi_record_close(RECORD_BT);
+}
+
+void bt_resume_after_heavy_app(void) {
+    if(!s_suspended_for_app) return;
+    s_suspended_for_app = false;
+
+    Bt* bt = furi_record_open(RECORD_BT);
+    /* bt_handle_start_stack() re-checks the setting and the heap gate, so this
+     * degrades to "stays down" instead of OOM-aborting if the app left the heap
+     * fragmented. That matters more than restoring the radio. */
+    bt_start_stack(bt);
+    furi_record_close(RECORD_BT);
+    FURI_LOG_I(TAG, "BT stack restored after heavy app");
 }
 
 /* ---- Service main loop ---- */

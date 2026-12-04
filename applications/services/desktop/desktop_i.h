@@ -6,6 +6,7 @@
 #include "animations/animation_manager.h"
 #include "views/desktop_view_pin_timeout.h"
 #include "views/desktop_view_pin_input.h"
+#include <gui/modules/text_input.h>
 #include "views/desktop_view_locked.h"
 #include "views/desktop_view_main.h"
 #include "views/desktop_view_lock_menu.h"
@@ -48,6 +49,7 @@ typedef enum {
     DesktopViewIdDebug,
     DesktopViewIdPopup,
     DesktopViewIdPinInput,
+    DesktopViewIdPasswordInput,
     DesktopViewIdPinTimeout,
     DesktopViewIdSlideshow,
     DesktopViewIdTotal,
@@ -81,6 +83,9 @@ struct Desktop {
     DesktopViewPinTimeout* pin_timeout_view;
     DesktopSlideshowView* slideshow_view;
     DesktopViewPinInput* pin_input_view;
+    TextInput* password_input;
+    char password_buffer[DESKTOP_PASSWORD_MAX_LEN + 1];
+    bool recovery_entry;
 
     ViewStack* main_view_stack;
     ViewStack* locked_view_stack;
@@ -110,6 +115,7 @@ struct Desktop {
     bool in_transition;
     bool app_running;
     bool locked;
+    bool intro_checked;
 
     /* Mesh-State. Der T-Embed ist immer Master (kein Mode mehr). mesh_pending
      * hält die Daten zum letzten Service-Event, das der Background-Service ans
@@ -139,6 +145,7 @@ struct Desktop {
 };
 
 void desktop_lock(Desktop* desktop);
+void desktop_scene_slideshow_maybe_open(Desktop* desktop);
 void desktop_unlock(Desktop* desktop);
 void desktop_set_dummy_mode_state(Desktop* desktop, bool enabled);
 void desktop_set_stealth_mode_state(Desktop* desktop, bool enabled);

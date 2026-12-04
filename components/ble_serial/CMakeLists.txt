@@ -2,6 +2,6 @@ idf_component_register(
     SRCS
         "ble_serial.c"
     INCLUDE_DIRS "."
-    REQUIRES esp_hid bt
-    PRIV_REQUIRES nvs_flash furi_ble furi_hal flipper_protobuf
+    REQUIRES bt furi_ble
+    PRIV_REQUIRES nvs_flash flipper_protobuf furi_hal
 )

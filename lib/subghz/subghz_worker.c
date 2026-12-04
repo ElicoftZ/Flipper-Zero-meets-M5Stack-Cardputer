@@ -85,8 +85,15 @@ SubGhzWorker* subghz_worker_alloc(void) {
     instance->thread =
         furi_thread_alloc_ex("SubGhzWorker", 3072, subghz_worker_thread_callback, instance);
 
+    /* 4096 entries is 16 KB of the heap for a buffer that only smooths thread
+     * scheduling lag: the decoder consumes pulses as they arrive. This board has
+     * no PSRAM and must keep the BLE stack and Sub-GHz alive at the same time,
+     * and this was the largest single Sub-GHz allocation. 1024 entries still
+     * holds several complete frames; on overrun the worker resets the decoders
+     * and re-syncs on the next frame, so a saturated band costs a capture, never
+     * a crash. */
     instance->stream =
-        furi_stream_buffer_alloc(sizeof(LevelDuration) * 4096, sizeof(LevelDuration));
+        furi_stream_buffer_alloc(sizeof(LevelDuration) * 1024, sizeof(LevelDuration));
 
     //setting default filter in us
     instance->filter_duration = 30;

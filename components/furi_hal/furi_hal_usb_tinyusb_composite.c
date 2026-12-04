@@ -15,7 +15,9 @@
 
 /* Low-level access to switch the internal USB FSLS PHY mux between the OTG
  * controller and the USB-Serial-JTAG controller (see composite_uninstall). */
+#if CONFIG_IDF_TARGET_ESP32S3
 #include "hal/usb_serial_jtag_ll.h"
+#endif
 
 #define TAG "FuriHalUsbComp"
 
@@ -152,7 +154,7 @@ bool furi_hal_usb_composite_install(
     snprintf(s_product, sizeof(s_product), "%s", product_str);
     snprintf(s_serial, sizeof(s_serial), "FZESP32");
 
-    s_string_descriptor[0] = (const char[]){0x09, 0x04};
+    s_string_descriptor[0] = "\x09\x04";
     s_string_descriptor[1] = s_manuf;
     s_string_descriptor[2] = s_product;
     s_string_descriptor[3] = s_serial;
@@ -211,6 +213,7 @@ bool furi_hal_usb_composite_install(
     err = tusb_cdc_acm_init(&cdc_cfg);
     if(err != ESP_OK) {
         FURI_LOG_E(TAG, "tusb_cdc_acm_init failed: %d", err);
+        furi_hal_usb_driver_stop();
         return false;
     }
 
@@ -226,36 +229,24 @@ bool furi_hal_usb_composite_install(
     return true;
 }
 
-bool furi_hal_usb_composite_uninstall(void) {
-    if(!s_installed) return true;
-
-    /* 1) Tear down the TinyUSB stack: stops the device task, runs tusb_teardown
-     *    (a no-op in this esp_tinyusb build) and deletes the OTG PHY, which
-     *    disables the USB WRAP and drops the D+ pull-up — the host sees the
-     *    composite disconnect. */
+bool furi_hal_usb_driver_stop(void) {
     esp_err_t err = tinyusb_driver_uninstall();
     if(err != ESP_OK) {
         FURI_LOG_E(TAG, "tinyusb_driver_uninstall failed: %d", err);
-        /* Fall through and try the PHY switch anyway — partial teardown still
-         * left the OTG controller idle. */
+        return false;
     }
-
-    /* 2) Re-route the shared internal FSLS PHY from the OTG controller back to
-     *    the USB-Serial-JTAG controller and re-enable its pads. The USJ bus
-     *    clock has been running since boot (it was the console/flash port);
-     *    OTG install never touched it. Re-applying the USJ pull-up makes the
-     *    host re-enumerate the JTAG/serial device, so esptool can flash again.
-     *
-     *    usb_serial_jtag_ll_phy_enable_external(false) sets:
-     *      USB_SERIAL_JTAG.conf0.phy_sel = 0
-     *      RTCCNTL.usb_conf.sw_hw_usb_phy_sel = 1   (software mux control)
-     *      RTCCNTL.usb_conf.sw_usb_phy_sel   = 0   (internal PHY -> USJ) */
+#if CONFIG_IDF_TARGET_ESP32S3
     usb_serial_jtag_ll_phy_enable_external(false);
     usb_serial_jtag_ll_phy_enable_pad(true);
-
-    s_installed = false;
-    FURI_LOG_I(TAG, "Composite uninstalled, USB-Serial-JTAG restored");
+#endif
     return true;
+}
+
+bool furi_hal_usb_composite_uninstall(void) {
+    if(!s_installed) return true;
+    if(!furi_hal_usb_driver_stop()) return false;
+    s_installed = false;
+    return tusb_cdc_acm_deinit(TINYUSB_CDC_ACM_0) == ESP_OK;
 }
 
 #else /* !ESP32-S3 / S2 */

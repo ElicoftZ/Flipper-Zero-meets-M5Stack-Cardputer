@@ -32,8 +32,17 @@ static int32_t loader_applications_thread(void* p);
 
 LoaderApplications* loader_applications_alloc(void (*closed_cb)(void*), void* context) {
     LoaderApplications* loader_applications = malloc(sizeof(LoaderApplications));
+    if(!loader_applications) {
+        return NULL;
+    }
     loader_applications->thread =
         furi_thread_alloc_ex(TAG, 4096, loader_applications_thread, (void*)loader_applications);
+    if(!loader_applications->thread) {
+        /* Out of memory: loader_do_applications_show treats a NULL pointer as
+         * "not open"; starting a NULL thread would furi_check-abort. */
+        free(loader_applications);
+        return NULL;
+    }
     loader_applications->closed_cb = closed_cb;
     loader_applications->context = context;
     furi_thread_start(loader_applications->thread);
@@ -41,7 +50,7 @@ LoaderApplications* loader_applications_alloc(void (*closed_cb)(void*), void* co
 }
 
 void loader_applications_free(LoaderApplications* loader_applications) {
-    furi_assert(loader_applications);
+    if(!loader_applications) return;
     furi_thread_join(loader_applications->thread);
     furi_thread_free(loader_applications->thread);
     free(loader_applications);
@@ -62,6 +71,9 @@ typedef struct {
 
 static LoaderApplicationsApp* loader_applications_app_alloc(void) {
     LoaderApplicationsApp* app = malloc(sizeof(LoaderApplicationsApp)); //-V799
+    if(!app) {
+        return NULL;
+    }
     app->file_path = furi_string_alloc_set(EXT_PATH("apps"));
     app->dialogs = furi_record_open(RECORD_DIALOGS);
     app->storage = furi_record_open(RECORD_STORAGE);
@@ -185,6 +197,14 @@ static int32_t loader_applications_thread(void* p) {
     LoaderApplications* loader_applications = p;
     loader_applications_trace("thread_start");
     LoaderApplicationsApp* app = loader_applications_app_alloc();
+    if(!app) {
+        /* Out of memory: still run the closed callback so the loader clears
+         * its "Apps open" pointer and the entry can be retried later. */
+        if(loader_applications->closed_cb) {
+            loader_applications->closed_cb(loader_applications->context);
+        }
+        return 0;
+    }
     app->thread_id = furi_thread_get_current_id();
     loader_applications_trace("app_alloc");
 

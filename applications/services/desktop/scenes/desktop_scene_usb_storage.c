@@ -84,6 +84,7 @@ static void desktop_usb_storage_leave(Desktop* desktop) {
      * the SD on the firmware side. */
     furi_hal_usb_msc_stop();
     furi_delay_ms(1500);
+    furi_hal_usb_composite_uninstall();
 
     if(s_sd_was_mounted) {
         FS_Error err = storage_sd_mount(desktop->storage);

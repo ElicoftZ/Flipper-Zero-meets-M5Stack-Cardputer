@@ -2,7 +2,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
-#include <esp_gap_ble_api.h>
+#include "ble_types_compat.h"
 
 #define TRACKER_MAX_DEVICES 24
 

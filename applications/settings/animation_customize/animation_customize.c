@@ -57,8 +57,10 @@ static bool is_animation_in_manifest(Storage* storage, const char* name) {
             }
         }
         furi_string_free(read_string);
-        flipper_format_free(file);
     }
+    /* Free unconditionally: when the manifest is missing this used to leak a
+     * FlipperFormat plus its File handle once per animation folder scanned. */
+    flipper_format_free(file);
     return found;
 }
 

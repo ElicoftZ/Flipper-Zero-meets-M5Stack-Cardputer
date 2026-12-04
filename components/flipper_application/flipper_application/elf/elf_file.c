@@ -28,7 +28,7 @@
 #define FURI_LOG_D(...)
 #endif
 
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) && defined(CONFIG_SPIRAM)
 /* PSRAM-first allocation: keeps internal DRAM free for FreeRTOS objects,
  * I2C/SPI command links, etc. Falls back to default heap if PSRAM full. */
 static inline void* elf_psram_malloc(size_t size) {
@@ -545,6 +545,7 @@ static bool str_prefix(const char* str, const char* prefix) {
 typedef enum {
     ELFLoadSectionResultSuccess,
     ELFLoadSectionResultNoMemory,
+    ELFLoadSectionResultUnsupportedCode,
     ELFLoadSectionResultError,
 } ELFLoadSectionResult;
 
@@ -561,45 +562,35 @@ static ELFLoadSectionResult
     }
 
 #ifdef ESP_PLATFORM
-    /* Code must live where the instruction bus can fetch it. PSRAM boards
-     * (T-Embed): PSRAM (0x3C..) maps to instr 0x42.. — keep using it. No-PSRAM
-     * boards (Cardputer-ADV): the SPIRAM alloc fails, so put EXECUTABLE sections
-     * in MALLOC_CAP_EXEC|8BIT memory — internal SRAM1, whose data addr (0x3FC8..)
-     * is writable for the memcpy AND has a fetchable instruction alias (0x4037..)
-     * that PSRAM_DATA_TO_INST maps for the entry/calls. Non-exec sections (data,
-     * rodata, bss) stay in plain data RAM. */
     const bool section_exec = (section_header->sh_flags & SHF_EXECINSTR) != 0;
-    section->data = heap_caps_aligned_alloc(
-        section_header->sh_addralign,
-        section_header->sh_size,
-        MALLOC_CAP_SPIRAM);
-    if(!section->data && section_exec) {
+    const size_t alignment = section_header->sh_addralign ? section_header->sh_addralign : 1;
+#ifdef CONFIG_SPIRAM
+    section->data = heap_caps_aligned_alloc(alignment, section_header->sh_size, MALLOC_CAP_SPIRAM);
+#endif
+    if(!section->data && !section_exec) {
         section->data = heap_caps_aligned_alloc(
-            section_header->sh_addralign,
-            section_header->sh_size,
-            MALLOC_CAP_EXEC | MALLOC_CAP_8BIT);
-        FURI_LOG_I(
-            TAG,
-            "  exec section (idx=%u) -> %p (EXEC heap free=%u largest=%u)",
-            section->sec_idx,
-            section->data,
-            (unsigned)heap_caps_get_free_size(MALLOC_CAP_EXEC),
-            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_EXEC));
+            alignment, section_header->sh_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
-    if(!section->data) {
-        /* Fallback to any available memory (non-exec, or last resort) */
-        section->data = aligned_malloc(section_header->sh_size, section_header->sh_addralign);
+    if(!section->data && section_exec) {
+#if defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_SPIRAM) && defined(CONFIG_ESP_SYSTEM_MEMPROT_FEATURE)
+        return ELFLoadSectionResultUnsupportedCode;
+#else
+        section->data = heap_caps_aligned_alloc(
+            alignment, section_header->sh_size, MALLOC_CAP_EXEC | MALLOC_CAP_8BIT);
+#endif
     }
 #else
     section->data = aligned_malloc(section_header->sh_size, section_header->sh_addralign);
 #endif
+    if(!section->data) {
+        FURI_LOG_E(TAG, "Unable to allocate section %u (%lu bytes)",
+                   section->sec_idx, (unsigned long)section_header->sh_size);
+        return ELFLoadSectionResultNoMemory;
+    }
     section->size = section_header->sh_size;
 
     if(section_header->sh_type == SHT_NOBITS) {
-        // BSS section, no data to load. heap_caps_aligned_alloc(SPIRAM)
-        // does NOT zero memory — only the aligned_malloc fallback does (it
-        // uses calloc via memmgr.h's redefine). Zero explicitly so static
-        // BSS variables in FAPs are NULL/0 as the C standard demands.
+        /* ELF NOBITS sections start zeroed with every allocator. */
         memset(section->data, 0, section_header->sh_size);
         return ELFLoadSectionResultSuccess;
     }
@@ -974,6 +965,8 @@ ElfLoadSectionTableResult elf_file_load_section_table(ELFFile* elf) {
             if(section_type_info.result == ELFLoadSectionResultNoMemory) {
                 FURI_LOG_E(TAG, "Not enough memory");
                 result = ElfLoadSectionTableResultNoMemory;
+            } else if(section_type_info.result == ELFLoadSectionResultUnsupportedCode) {
+                result = ElfLoadSectionTableResultUnsupportedCode;
             } else if(section_type_info.result == ELFLoadSectionResultError) {
                 FURI_LOG_E(TAG, "Error loading section");
                 result = ElfLoadSectionTableResultError;

@@ -8,6 +8,8 @@
 #include <stdio.h>
 
 #include "tinyusb.h"
+#include <esp_heap_caps.h>
+#include "furi_hal_usb_tinyusb_composite.h"
 #include "class/hid/hid_device.h"
 
 #define TAG "FuriHalUsbHid"
@@ -110,16 +112,41 @@ static bool s_u2f_mode = false;
 static HidU2fCallback s_u2f_cb = NULL;
 static void* s_u2f_ctx = NULL;
 
+/* HID fuzz mode: caller-supplied report descriptor, raw report payloads.
+ * Selected via the usb_hid_fuzz interface. The descriptor pointer is owned by
+ * the caller and must outlive the installed interface (app descriptors are
+ * static const, so this holds). */
+#define HID_FUZZ_POLL_MS 1
+static bool s_fuzz_mode = false;
+static const uint8_t* s_fuzz_desc = NULL;
+static uint16_t s_fuzz_desc_len = 0;
+
+static const uint8_t hid_fuzz_configuration_template[] = {
+    TUD_CONFIG_DESCRIPTOR(
+        1,
+        1,
+        0,
+        TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN,
+        TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP,
+        100),
+    TUD_HID_DESCRIPTOR(
+        0, 4, false, 0 /* patched at install */, HID_EP_IN, HID_EP_BUF_SIZE, HID_FUZZ_POLL_MS),
+};
+static uint8_t hid_fuzz_configuration[sizeof(hid_fuzz_configuration_template)];
+
 /* Incoming CTAPHID packets are queued in a small FIFO. The host sends multi-
  * packet messages (a CTAPHID INIT frame + continuation frames — e.g. the ECDH
  * COSE keys in the clientPIN protocol) back-to-back, and TinyUSB re-arms the
  * OUT endpoint the instant tud_hid_set_report_cb returns. A single-slot buffer
  * would drop every frame but the last, so the message never reassembles and
  * anything larger than 64 bytes (all PIN-protected operations) fails. Depth 32
- * (~2 KB) covers the PIN flow and typical make/get credential messages. */
+ * (~2 KB) covers the PIN flow and typical make/get credential messages.
+ * Allocated only while U2F HID mode is active (backend_start) and freed on
+ * backend_stop: the 2,080 bytes were previously reserved in .bss forever even
+ * though only the ZeroFIDO app ever consumes them. */
 #define U2F_RX_FIFO_DEPTH 32
-static uint8_t s_u2f_fifo[U2F_RX_FIFO_DEPTH][U2F_EP_SIZE];
-static uint8_t s_u2f_fifo_len[U2F_RX_FIFO_DEPTH];
+static uint8_t (*s_u2f_fifo)[U2F_EP_SIZE];
+static uint8_t* s_u2f_fifo_len;
 static volatile uint8_t s_u2f_fifo_head = 0; /* producer: TinyUSB task */
 static volatile uint8_t s_u2f_fifo_tail = 0; /* consumer: app worker */
 
@@ -189,6 +216,7 @@ void tud_resume_cb(void) {
 /* TinyUSB HID callbacks */
 uint8_t const* tud_hid_descriptor_report_cb(uint8_t instance) {
     (void)instance;
+    if(s_fuzz_mode && s_fuzz_desc) return s_fuzz_desc;
     return s_u2f_mode ? hid_u2f_report_descriptor : hid_report_descriptor;
 }
 
@@ -227,13 +255,15 @@ void tud_hid_set_report_cb(
          * not dropped. */
         uint32_t n = bufsize > U2F_EP_SIZE ? U2F_EP_SIZE : bufsize;
         hid_state_lock();
-        uint8_t next = (uint8_t)((s_u2f_fifo_head + 1) % U2F_RX_FIFO_DEPTH);
-        if(next != s_u2f_fifo_tail) {
-            memset(s_u2f_fifo[s_u2f_fifo_head], 0, U2F_EP_SIZE);
-            memcpy(s_u2f_fifo[s_u2f_fifo_head], buffer, n);
-            s_u2f_fifo_len[s_u2f_fifo_head] = (uint8_t)n;
-            s_u2f_fifo_head = next;
-        } /* else FIFO full: drop (depth is sized so this should not occur) */
+        if(s_u2f_fifo) {
+            uint8_t next = (uint8_t)((s_u2f_fifo_head + 1) % U2F_RX_FIFO_DEPTH);
+            if(next != s_u2f_fifo_tail) {
+                memset(s_u2f_fifo[s_u2f_fifo_head], 0, U2F_EP_SIZE);
+                memcpy(s_u2f_fifo[s_u2f_fifo_head], buffer, n);
+                s_u2f_fifo_len[s_u2f_fifo_head] = (uint8_t)n;
+                s_u2f_fifo_head = next;
+            } /* else FIFO full: drop (depth is sized so this should not occur) */
+        }
         hid_state_unlock();
         if(s_u2f_cb) s_u2f_cb(HidU2fRequest, s_u2f_ctx);
         return;
@@ -246,14 +276,9 @@ void tud_hid_set_report_cb(
 
 /* Backend start/stop - called from furi_hal_usb.c */
 bool furi_hal_usb_hid_backend_start(const FuriHalUsbHidConfig* cfg) {
+    if(furi_hal_usb_composite_is_installed()) return false;
     if(s_state.installed) {
-        /* Already installed. This happens when re-entering BadUsb after a config-
-         * menu visit: leaving the work scene calls set_config(NULL) -> backend_stop,
-         * which sets mounted=false, and returning calls set_config(usb_hid) ->
-         * backend_start. The TinyUSB stack and the physical USB connection stay up
-         * the whole time (we never tear the stack down on this port), so resync our
-         * mounted flag with the real device state instead of leaving it stuck at
-         * false — otherwise BadUsb shows "Connect to device" until a USB replug. */
+        if(s_u2f_mode || s_fuzz_mode) return false;
         hid_state_lock();
         hid_publish_mount(tud_mounted());
         hid_state_unlock();
@@ -276,7 +301,7 @@ bool furi_hal_usb_hid_backend_start(const FuriHalUsbHidConfig* cfg) {
     hid_device_descriptor.idVendor = vid;
     hid_device_descriptor.idProduct = pid;
 
-    s_string_descriptor[0] = (const char[]){0x09, 0x04};
+    s_string_descriptor[0] = "\x09\x04";
     s_string_descriptor[1] = s_manuf;
     s_string_descriptor[2] = s_product;
     s_string_descriptor[3] = s_serial;
@@ -308,13 +333,14 @@ bool furi_hal_usb_hid_backend_start(const FuriHalUsbHidConfig* cfg) {
     return true;
 }
 
-void furi_hal_usb_hid_backend_stop(void) {
-    /* esp_tinyusb in ESP-IDF v5 does not expose a reliable uninstall.
-     * We reset state and leave the stack running; re-entry to usb_hid
-     * short-circuits via the installed flag. */
+bool furi_hal_usb_hid_backend_stop(void) {
+    if(!s_state.installed) return true;
+    if(!furi_hal_usb_driver_stop()) return false;
+    s_state.installed = false;
     hid_state_lock();
     if(s_state.mounted) hid_publish_mount(false);
     hid_state_unlock();
+    return true;
 }
 
 /* ── U2F backend: swap the running HID config for the U2F (CTAPHID) config ────
@@ -324,6 +350,7 @@ void furi_hal_usb_hid_backend_stop(void) {
  * we install the U2F config directly; if a keyboard config from BadUsb is still
  * up we tear it down first. */
 bool furi_hal_usb_hid_u2f_backend_start(void) {
+    if(furi_hal_usb_composite_is_installed()) return false;
     if(!s_state_mutex) {
         s_state_mutex = furi_mutex_alloc(FuriMutexTypeNormal);
     }
@@ -336,17 +363,27 @@ bool furi_hal_usb_hid_u2f_backend_start(void) {
             hid_state_unlock();
             return true;
         }
-        /* A keyboard/mouse HID config is up: uninstall before reinstalling. */
-        tinyusb_driver_uninstall();
-        s_state.installed = false;
-        hid_state_lock();
-        if(s_state.mounted) hid_publish_mount(false);
-        hid_state_unlock();
+        return false;
     }
 
     s_u2f_mode = true;
     s_u2f_fifo_head = 0;
     s_u2f_fifo_tail = 0;
+
+    if(!s_u2f_fifo) {
+        s_u2f_fifo = heap_caps_malloc(
+            U2F_RX_FIFO_DEPTH * U2F_EP_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        s_u2f_fifo_len = malloc(U2F_RX_FIFO_DEPTH);
+        if(!s_u2f_fifo || !s_u2f_fifo_len) {
+            free(s_u2f_fifo);
+            free(s_u2f_fifo_len);
+            s_u2f_fifo = NULL;
+            s_u2f_fifo_len = NULL;
+            s_u2f_mode = false;
+            FURI_LOG_E(TAG, "Out of memory for U2F RX FIFO");
+            return false;
+        }
+    }
 
     snprintf(s_manuf, sizeof(s_manuf), "Flipper Devices Inc.");
     snprintf(s_product, sizeof(s_product), "Flipper U2F");
@@ -355,7 +392,7 @@ bool furi_hal_usb_hid_u2f_backend_start(void) {
     hid_device_descriptor.idVendor = HID_VID_DEFAULT;
     hid_device_descriptor.idProduct = HID_PID_DEFAULT;
 
-    s_string_descriptor[0] = (const char[]){0x09, 0x04};
+    s_string_descriptor[0] = "\x09\x04";
     s_string_descriptor[1] = s_manuf;
     s_string_descriptor[2] = s_product;
     s_string_descriptor[3] = s_serial;
@@ -388,9 +425,9 @@ bool furi_hal_usb_hid_u2f_backend_start(void) {
     return true;
 }
 
-void furi_hal_usb_hid_u2f_backend_stop(void) {
+bool furi_hal_usb_hid_u2f_backend_stop(void) {
     if(s_state.installed) {
-        tinyusb_driver_uninstall();
+        if(!furi_hal_usb_driver_stop()) return false;
         s_state.installed = false;
     }
     /* Publish the disconnect while still in U2F mode so the app sees it. */
@@ -400,6 +437,127 @@ void furi_hal_usb_hid_u2f_backend_stop(void) {
     s_u2f_mode = false;
     s_u2f_fifo_head = 0;
     s_u2f_fifo_tail = 0;
+    /* FIFO freed with the mode off: returns 2,080 bytes of internal SRAM to
+     * the heap until U2F runs again. */
+    free(s_u2f_fifo);
+    free(s_u2f_fifo_len);
+    s_u2f_fifo = NULL;
+    s_u2f_fifo_len = NULL;
+    return true;
+}
+
+/* ── HID fuzz backend ─────────────────────────────────────────────────────────
+ * Installs a caller-supplied HID report descriptor over the same TinyUSB
+ * plumbing as the stock keyboard interface. Reports are sent raw: the payload
+ * is not validated against the descriptor, so the host's HID parser receives
+ * exactly the bytes the app writes. */
+static bool hid_wait_tx_ready_locked(void);
+
+bool furi_hal_usb_hid_fuzz_descriptor_set(const uint8_t* descriptor, uint16_t length) {
+    if(!descriptor || length == 0 || length > FURI_HAL_USB_HID_FUZZ_MAX_DESCRIPTOR) return false;
+    if(s_state.installed) return false;
+    s_fuzz_desc = descriptor;
+    s_fuzz_desc_len = length;
+    return true;
+}
+
+bool furi_hal_usb_hid_fuzz_backend_start(const FuriHalUsbHidConfig* cfg) {
+    if(furi_hal_usb_composite_is_installed()) return false;
+    if(!s_fuzz_desc || s_fuzz_desc_len == 0) return false;
+
+    if(s_state.installed) {
+        if(!s_fuzz_mode) return false;
+        hid_state_lock();
+        hid_publish_mount(tud_mounted());
+        hid_state_unlock();
+        return true;
+    }
+
+    if(!s_state_mutex) {
+        s_state_mutex = furi_mutex_alloc(FuriMutexTypeNormal);
+    }
+
+    const char* manuf = (cfg && cfg->manuf[0]) ? cfg->manuf : "Flipper Devices Inc.";
+    const char* product = (cfg && cfg->product[0]) ? cfg->product : "Flipper Zero";
+    uint16_t vid = (cfg && cfg->vid) ? (uint16_t)cfg->vid : HID_VID_DEFAULT;
+    uint16_t pid = (cfg && cfg->pid) ? (uint16_t)cfg->pid : HID_PID_DEFAULT;
+
+    snprintf(s_manuf, sizeof(s_manuf), "%s", manuf);
+    snprintf(s_product, sizeof(s_product), "%s", product);
+    snprintf(s_serial, sizeof(s_serial), "FZESP32");
+
+    hid_device_descriptor.idVendor = vid;
+    hid_device_descriptor.idProduct = pid;
+
+    s_string_descriptor[0] = "\x09\x04";
+    s_string_descriptor[1] = s_manuf;
+    s_string_descriptor[2] = s_product;
+    s_string_descriptor[3] = s_serial;
+    s_string_descriptor[4] = "HID";
+
+    memcpy(hid_fuzz_configuration, hid_fuzz_configuration_template, sizeof(hid_fuzz_configuration));
+    /* wDescriptorLength lives at config(9) + interface(9) + class header(7). */
+    hid_fuzz_configuration[25] = (uint8_t)(s_fuzz_desc_len & 0xFF);
+    hid_fuzz_configuration[26] = (uint8_t)((s_fuzz_desc_len >> 8) & 0xFF);
+
+    /* Set the mode before install: the host asks for the report descriptor
+     * during enumeration, and the callback must already point at ours. */
+    s_fuzz_mode = true;
+
+    tinyusb_config_t tusb_cfg = {
+        .device_descriptor = &hid_device_descriptor,
+        .string_descriptor = s_string_descriptor,
+        .string_descriptor_count =
+            sizeof(s_string_descriptor) / sizeof(s_string_descriptor[0]),
+        .external_phy = false,
+#if (TUD_OPT_HIGH_SPEED)
+        .fs_configuration_descriptor = hid_fuzz_configuration,
+        .hs_configuration_descriptor = hid_fuzz_configuration,
+        .qualifier_descriptor = NULL,
+#else
+        .configuration_descriptor = hid_fuzz_configuration,
+#endif
+    };
+
+    esp_err_t err = tinyusb_driver_install(&tusb_cfg);
+    if(err != ESP_OK) {
+        FURI_LOG_E(TAG, "tinyusb fuzz install failed: %d", err);
+        s_fuzz_mode = false;
+        return false;
+    }
+
+    s_state.installed = true;
+    FURI_LOG_I(TAG, "TinyUSB HID fuzz installed desc_len=%u", (unsigned)s_fuzz_desc_len);
+    return true;
+}
+
+bool furi_hal_usb_hid_fuzz_backend_stop(void) {
+    if(!s_state.installed) {
+        s_fuzz_mode = false;
+        return true;
+    }
+    if(!s_fuzz_mode) return false;
+    if(!furi_hal_usb_driver_stop()) return false;
+    s_state.installed = false;
+    s_fuzz_mode = false;
+    hid_state_lock();
+    if(s_state.mounted) hid_publish_mount(false);
+    hid_state_unlock();
+    return true;
+}
+
+bool furi_hal_usb_hid_fuzz_send(uint8_t report_id, const uint8_t* data, uint16_t length) {
+    if(!s_fuzz_mode || !data || length == 0 || length > FURI_HAL_USB_HID_FUZZ_MAX_REPORT) {
+        return false;
+    }
+
+    hid_state_lock();
+    bool result = false;
+    if(s_state.mounted && hid_wait_tx_ready_locked()) {
+        result = tud_hid_report(report_id, data, length);
+    }
+    hid_state_unlock();
+    return result;
 }
 
 /* Public HID API */
@@ -608,7 +766,7 @@ bool furi_hal_hid_u2f_is_connected(void) {
 uint32_t furi_hal_hid_u2f_get_request(uint8_t* data) {
     hid_state_lock();
     uint32_t n = 0;
-    if(s_u2f_fifo_tail != s_u2f_fifo_head) {
+    if(s_u2f_fifo && s_u2f_fifo_tail != s_u2f_fifo_head) {
         n = s_u2f_fifo_len[s_u2f_fifo_tail];
         if(n > U2F_EP_SIZE) n = U2F_EP_SIZE;
         memcpy(data, s_u2f_fifo[s_u2f_fifo_tail], n);

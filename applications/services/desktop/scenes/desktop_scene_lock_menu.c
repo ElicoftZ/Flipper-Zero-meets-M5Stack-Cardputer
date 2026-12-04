@@ -3,9 +3,8 @@
 
 #include <btshim.h>
 #include <furi_hal_big_fap.h>
-
-#include <esp_partition.h>
-#include <esp_ota_ops.h>
+#include <loader/loader.h>
+#include <momentum/settings.h>
 
 #include "../desktop_i.h"
 #include "../views/desktop_view_lock_menu.h"
@@ -24,32 +23,6 @@
 void desktop_scene_lock_menu_callback(DesktopEvent event, void* context) {
     Desktop* desktop = (Desktop*)context;
     view_dispatcher_send_custom_event(desktop->view_dispatcher, event);
-}
-
-/* "Switch to Bruce" only makes sense when a second OTA firmware is flashed. */
-static bool desktop_lock_menu_bruce_available(void) {
-    return esp_partition_find_first(
-               ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, NULL) != NULL;
-}
-
-/* Point the OTA boot slot at the Bruce firmware (ota_1) and reboot into it.
- * Bruce has the mirror-image entry that points back at ota_0. See
- * 00_Skills/multi-boot.md. */
-static void desktop_lock_menu_switch_to_bruce(void) {
-    const esp_partition_t* target =
-        esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, NULL);
-    if(target == NULL) {
-        FURI_LOG_E("DesktopBruce", "no 'Bruce' partition - not a multi-boot image?");
-        return;
-    }
-    esp_err_t err = esp_ota_set_boot_partition(target);
-    if(err != ESP_OK) {
-        FURI_LOG_E("DesktopBruce", "esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
-        return;
-    }
-    FURI_LOG_I("DesktopBruce", "rebooting into Bruce");
-    furi_delay_ms(100);
-    furi_hal_power_reset();
 }
 
 static bool desktop_lock_menu_bt_enabled(void) {
@@ -72,14 +45,18 @@ static void desktop_lock_menu_set_bt_enabled(bool enabled) {
 /* Rebuild the menu from the live toggle states (used on enter and after a
  * toggle, so the Enable/Disable labels track reality). */
 static void desktop_scene_lock_menu_refresh(Desktop* desktop) {
+    desktop_lock_menu_set_style(
+        desktop->lock_menu,
+        (DesktopControlCenterStyle)desktop->settings.control_center_style);
+    desktop_lock_menu_set_notification(desktop->lock_menu, desktop->notification);
     desktop_lock_menu_set_states(
         desktop->lock_menu,
         LOCK_MENU_USB_AVAILABLE,
         qflipper_bridge_is_active(),
         desktop_lock_menu_bt_enabled(),
-        desktop_lock_menu_bruce_available(),
         furi_hal_big_fap_is_active(),
-        notification_status_led_get(desktop->notification));
+        notification_status_led_get(desktop->notification),
+        momentum_settings.dark_mode);
 }
 
 void desktop_scene_lock_menu_on_enter(void* context) {
@@ -87,6 +64,7 @@ void desktop_scene_lock_menu_on_enter(void* context) {
 
     desktop_lock_menu_set_callback(desktop->lock_menu, desktop_scene_lock_menu_callback, desktop);
     desktop_scene_lock_menu_refresh(desktop);
+    gui_set_status_bar_hidden(desktop->gui, true);
 
     view_dispatcher_switch_to_view(desktop->view_dispatcher, DesktopViewIdLockMenu);
 }
@@ -97,6 +75,11 @@ bool desktop_scene_lock_menu_on_event(void* context, SceneManagerEvent event) {
 
     if(event.type == SceneManagerEventTypeCustom) {
         switch(event.event) {
+        case DesktopLockMenuEventOpenDisplaySettings:
+            scene_manager_previous_scene(desktop->scene_manager);
+            loader_start_detached_with_gui_error(desktop->loader, "notification_settings", NULL);
+            consumed = true;
+            break;
         case DesktopLockMenuEventQflipperToggle:
             if(qflipper_bridge_is_active()) {
                 qflipper_bridge_stop();
@@ -118,11 +101,6 @@ bool desktop_scene_lock_menu_on_event(void* context, SceneManagerEvent event) {
         case DesktopLockMenuEventBluetoothToggle:
             desktop_lock_menu_set_bt_enabled(!desktop_lock_menu_bt_enabled());
             desktop_scene_lock_menu_refresh(desktop);
-            consumed = true;
-            break;
-
-        case DesktopLockMenuEventBruce:
-            desktop_lock_menu_switch_to_bruce(); /* reboots; returns only on error */
             consumed = true;
             break;
 
@@ -151,6 +129,23 @@ bool desktop_scene_lock_menu_on_event(void* context, SceneManagerEvent event) {
             consumed = true;
             break;
 
+        case DesktopLockMenuEventLock:
+            /* Lock now. desktop_lock() switches to the locked scene itself, so the
+             * control centre is left behind automatically. With no credential the
+             * locked screen unlocks with Back three times; with a PIN/password it
+             * asks for it. */
+            desktop_lock(desktop);
+            consumed = true;
+            break;
+
+        case DesktopLockMenuEventDarkModeToggle:
+            /* canvas.c inverts the whole UI on this flag; persist it. */
+            momentum_settings.dark_mode = !momentum_settings.dark_mode;
+            momentum_settings_save();
+            desktop_scene_lock_menu_refresh(desktop);
+            consumed = true;
+            break;
+
         default:
             break;
         }
@@ -160,5 +155,6 @@ bool desktop_scene_lock_menu_on_event(void* context, SceneManagerEvent event) {
 }
 
 void desktop_scene_lock_menu_on_exit(void* context) {
-    UNUSED(context);
+    Desktop* desktop = (Desktop*)context;
+    gui_set_status_bar_hidden(desktop->gui, false);
 }

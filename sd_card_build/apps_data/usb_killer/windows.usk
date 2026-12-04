@@ -1,0 +1,9 @@
+# USB Killer script - Windows targets
+# mode: storm (valid reports), fuzz (descriptor sweep), combo (both)
+name Windows
+mode combo
+duration 180
+burst 1024
+delay 0
+cycles 0
+descstart 0

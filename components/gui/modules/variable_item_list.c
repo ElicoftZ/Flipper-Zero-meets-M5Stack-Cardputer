@@ -5,6 +5,7 @@
 #include <assets_icons.h>
 #include <m-array.h>
 #include <stdint.h>
+#include <locale/locale.h>
 
 struct VariableItem {
     const char* label;
@@ -94,15 +95,26 @@ static void variable_item_list_draw_callback(Canvas* canvas, void* _model) {
 
             uint8_t temp_x_default = 73;
             uint8_t temp_w_default = 66;
+            const char* translated_label = locale_translate(item->label);
+            bool label_cjk = locale_str_is_cjk(translated_label);
             if(item->current_value_index == 0 && furi_string_empty(item->current_value_text)) {
-                // Only left text, no right text
+            // Only left text, no right text
+            if(label_cjk) {
+                canvas_draw_str_cjk(canvas, 6, item_text_y, translated_label);
+                canvas_set_font(canvas, FontSecondary);
+            } else {
                 canvas_draw_str(canvas, 6, item_text_y, item->label);
+            }
             } else {
                 if(furi_string_size(item->current_value_text) < (size_t)4) {
                     temp_x_default = 80;
                     temp_w_default = 71;
                 }
-                elements_scrollable_text_line_str(
+                if(label_cjk) {
+                    canvas_draw_str_cjk(canvas, 6, item_text_y, translated_label);
+                    canvas_set_font(canvas, FontSecondary);
+                } else {
+                    elements_scrollable_text_line_str(
                     canvas,
                     6,
                     item_text_y,
@@ -111,6 +123,7 @@ static void variable_item_list_draw_callback(Canvas* canvas, void* _model) {
                     scroll_counter,
                     false,
                     false);
+                }
             }
 
             if(item->locked) {
@@ -200,6 +213,17 @@ uint8_t variable_item_list_get_selected_item_index(VariableItemList* variable_it
     uint8_t idx = model->position;
     view_commit_model(variable_item_list->view, false);
     return idx;
+}
+
+uint8_t variable_item_list_get_item_count(VariableItemList* variable_item_list) {
+    furi_check(variable_item_list);
+    uint8_t count = 0;
+    with_view_model(
+        variable_item_list->view,
+        VariableItemListModel * model,
+        { count = (uint8_t)VariableItemArray_size(model->items); },
+        false);
+    return count;
 }
 
 void variable_item_list_set_header(VariableItemList* variable_item_list, const char* header) {

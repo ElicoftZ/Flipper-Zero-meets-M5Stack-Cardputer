@@ -210,6 +210,10 @@ static void clock_settings_alarm_start(void* context, uint32_t arg) {
 
     clock_settings_alarm_thread =
         furi_thread_alloc_ex("ClockAlarm", 1024, clock_settings_alarm, NULL);
+    if(!clock_settings_alarm_thread) {
+        FURI_LOG_E(TAG, "alarm thread alloc failed");
+        return;
+    }
     furi_thread_set_state_callback(
         clock_settings_alarm_thread, clock_settings_alarm_thread_state_callback);
     furi_thread_start(clock_settings_alarm_thread);

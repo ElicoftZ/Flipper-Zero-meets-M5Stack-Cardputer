@@ -3,8 +3,10 @@
 
 #include <furi.h>
 #include <furi_hal.h>
+#include <momentum/settings.h>
 #include <stdint.h>
 #include <u8g2_glue.h>
+#include <locale/locale.h>
 
 const CanvasFontParameters canvas_font_params[FontTotalNumber] = {
     [FontPrimary] = {.leading_default = 12, .leading_min = 11, .height = 8, .descender = 2},
@@ -147,11 +149,22 @@ const CanvasFontParameters* canvas_get_font_params(const Canvas* canvas, Font fo
 
 void canvas_clear(Canvas* canvas) {
     furi_check(canvas);
-    u8g2_ClearBuffer(&canvas->fb);
+    if(momentum_settings.dark_mode) {
+        u8g2_FillBuffer(&canvas->fb);
+    } else {
+        u8g2_ClearBuffer(&canvas->fb);
+    }
 }
 
 void canvas_set_color(Canvas* canvas, Color color) {
     furi_check(canvas);
+    if(momentum_settings.dark_mode) {
+        if(color == ColorBlack) {
+            color = ColorWhite;
+        } else if(color == ColorWhite) {
+            color = ColorBlack;
+        }
+    }
     u8g2_SetDrawColor(&canvas->fb, color);
 }
 
@@ -161,7 +174,11 @@ void canvas_set_font_direction(Canvas* canvas, CanvasDirection dir) {
 }
 
 void canvas_invert_color(Canvas* canvas) {
-    canvas->fb.draw_color = !canvas->fb.draw_color;
+    if(canvas->fb.draw_color == ColorXOR && momentum_settings.dark_mode) {
+        canvas->fb.draw_color = ColorBlack;
+    } else {
+        canvas->fb.draw_color = !canvas->fb.draw_color;
+    }
 }
 
 void canvas_set_font(Canvas* canvas, Font font) {
@@ -191,8 +208,22 @@ void canvas_set_custom_u8g2_font(Canvas* canvas, const uint8_t* font) {
 void canvas_draw_str(Canvas* canvas, int32_t x, int32_t y, const char* str) {
     furi_check(canvas);
     if(!str) return;
+    const char* text = locale_translate(str);
+    const uint8_t* saved_font = canvas->fb.font;
+    if(text != str) u8g2_SetFont(&canvas->fb, u8g2_font_wqy12_t_gb2312);
     x += canvas->offset_x;
     y += canvas->offset_y;
+    u8g2_DrawUTF8(&canvas->fb, x, y, text);
+    if(text != str) u8g2_SetFont(&canvas->fb, saved_font);
+}
+
+void canvas_draw_str_cjk(Canvas* canvas, int32_t x, int32_t y, const char* str) {
+    furi_check(canvas);
+    if(!str) return;
+    x += canvas->offset_x;
+    y += canvas->offset_y;
+    u8g2_SetFontMode(&canvas->fb, 1);
+    u8g2_SetFont(&canvas->fb, u8g2_font_wqy12_t_gb2312);
     u8g2_DrawUTF8(&canvas->fb, x, y, str);
 }
 
@@ -205,6 +236,9 @@ void canvas_draw_str_aligned(
     const char* str) {
     furi_check(canvas);
     if(!str) return;
+    const char* text = locale_translate(str);
+    const uint8_t* saved_font = canvas->fb.font;
+    if(text != str) u8g2_SetFont(&canvas->fb, u8g2_font_wqy12_t_gb2312);
     x += canvas->offset_x;
     y += canvas->offset_y;
 
@@ -236,7 +270,8 @@ void canvas_draw_str_aligned(
         break;
     }
 
-    u8g2_DrawUTF8(&canvas->fb, x, y, str);
+    u8g2_DrawUTF8(&canvas->fb, x, y, text);
+    if(text != str) u8g2_SetFont(&canvas->fb, saved_font);
 }
 
 uint16_t canvas_string_width(Canvas* canvas, const char* str) {
@@ -285,6 +320,38 @@ void canvas_draw_icon_animation(
         y,
         icon_animation_get_width(icon_animation),
         icon_animation_get_height(icon_animation),
+        icon_data,
+        IconRotation0);
+}
+
+void canvas_draw_icon_animation_ex(
+    Canvas* canvas,
+    int32_t x,
+    int32_t y,
+    int32_t width_scale,
+    int32_t height_scale,
+    IconAnimation* icon_animation) {
+    furi_check(canvas);
+    furi_check(icon_animation);
+    furi_assert(width_scale > 0 && height_scale > 0);
+    furi_assert(width_scale <= 100 && height_scale <= 100);
+
+    x += canvas->offset_x;
+    y += canvas->offset_y;
+
+    uint8_t* icon_data = NULL;
+    compress_icon_decode(
+        canvas->compress_icon, icon_animation_get_data(icon_animation), &icon_data);
+
+    const int32_t width = icon_animation_get_width(icon_animation);
+    const int32_t height = icon_animation_get_height(icon_animation);
+
+    canvas_draw_u8g2_bitmap(
+        &canvas->fb,
+        x,
+        y,
+        (width * width_scale) / 100,
+        (height * height_scale) / 100,
         icon_data,
         IconRotation0);
 }

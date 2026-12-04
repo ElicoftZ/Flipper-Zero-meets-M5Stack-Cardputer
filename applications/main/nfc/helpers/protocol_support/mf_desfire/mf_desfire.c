@@ -45,7 +45,11 @@ static NfcCommand nfc_scene_read_poller_callback_mf_desfire(NfcGenericEvent even
         view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventPollerSuccess);
         command = NfcCommandStop;
     } else if(mf_desfire_event->type == MfDesfirePollerEventTypeReadFailed) {
-        command = NfcCommandReset;
+        /* Was NfcCommandReset: the worker silently retried forever with the
+         * card on the reader while the popup waited. Report the failure so
+         * the read scene can show it and back out to Detect. */
+        view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventCardLost);
+        command = NfcCommandStop;
     }
 
     return command;

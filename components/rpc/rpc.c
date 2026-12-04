@@ -20,6 +20,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <furi_hal_diag.h>
 #include <m-dict.h>
 
 #include <bt/bt_service/bt.h>
@@ -259,6 +260,17 @@ static int32_t rpc_session_worker(void* context) {
             RpcHandler* handler =
                 RpcHandlerDict_get(session->handlers, session->decoded_message->which_content);
 
+            /* TEMP diagnostic: what the host actually does after connecting.
+             * Capped so a chatty session cannot fill the log page. */
+            static uint8_t diag_rpc_n;
+            if(0) { /* muted: burned 24 of 64 diag slots per boot */
+                fw_diag_log(
+                    "RPC w=%lu h=%d",
+                    (unsigned long)session->decoded_message->which_content,
+                    handler ? 1 : 0);
+                diag_rpc_n++;
+            }
+
             ESP_LOGI(TAG, "Decoded msg: cmd_id=%lu which=%lu has_next=%d",
                 (unsigned long)session->decoded_message->command_id,
                 (unsigned long)session->decoded_message->which_content,
@@ -379,6 +391,23 @@ RpcSession* rpc_session_open(Rpc* rpc, RpcOwner owner) {
     rpc_add_handler(session, PB_Main_stop_session_tag, &rpc_handler);
 
     session->thread = furi_thread_alloc_ex("RpcSessionWorker", 4096, rpc_session_worker, session);
+    if(!session->thread) {
+        /* Out of memory: fail the session open instead of aborting on a NULL
+         * thread start. Same teardown as rpc_session_close, minus the thread
+         * that was never created. */
+        for(size_t i = 0; i < COUNT_OF(rpc_systems); ++i) {
+            if(rpc_systems[i].free) {
+                (rpc_systems[i].free)(session->system_contexts[i]);
+            }
+        }
+        free(session->system_contexts);
+        free(session->decoded_message);
+        RpcHandlerDict_clear(session->handlers);
+        furi_stream_buffer_free(session->stream);
+        furi_mutex_free(session->callbacks_mutex);
+        free(session);
+        return NULL;
+    }
 
     furi_thread_set_state_context(session->thread, session);
     furi_thread_set_state_callback(session->thread, rpc_session_thread_state_callback);

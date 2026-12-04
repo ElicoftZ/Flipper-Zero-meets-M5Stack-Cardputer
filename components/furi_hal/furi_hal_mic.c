@@ -26,6 +26,11 @@
 
 static bool mic_rx_enabled = false;
 
+/* Scratch buffer for the stereo→mono downmix in furi_hal_mic_read(). Allocated
+ * on the first mic start and freed on stop: the 1,024 bytes were previously
+ * pinned in .bss even when the mic was never used. */
+static int16_t* mic_stereo_scratch = NULL;
+
 uint32_t furi_hal_mic_start(void) {
     /* Acquire audio exclusivity: this also enables the I2S channel (clock runs,
      * silence via auto_clear) and inits the ES8311 (DAC base). */
@@ -41,6 +46,15 @@ uint32_t furi_hal_mic_start(void) {
         FURI_LOG_E(TAG, "no I2S RX handle");
         furi_hal_speaker_release();
         return 0;
+    }
+
+    if(!mic_stereo_scratch) {
+        mic_stereo_scratch = malloc(MIC_READ_FRAMES * 2 * sizeof(int16_t));
+        if(!mic_stereo_scratch) {
+            FURI_LOG_E(TAG, "out of memory for mic scratch buffer");
+            furi_hal_speaker_release();
+            return 0;
+        }
     }
 
     if(!mic_rx_enabled) {
@@ -63,7 +77,7 @@ size_t furi_hal_mic_read(int16_t* buf, size_t samples, uint32_t timeout_ms) {
 
     /* RX slots are stereo (shared with the TX config); the ES8311 mono ADC lands
      * on the left slot. Read stereo frames and keep the left channel. */
-    static int16_t stereo[MIC_READ_FRAMES * 2];
+    int16_t* stereo = mic_stereo_scratch;
     size_t got = 0;
 
     while(got < samples) {
@@ -95,6 +109,10 @@ void furi_hal_mic_stop(void) {
     }
     if(furi_hal_speaker_is_mine()) {
         furi_hal_speaker_release();
+    }
+    if(mic_stereo_scratch) {
+        free(mic_stereo_scratch);
+        mic_stereo_scratch = NULL;
     }
     FURI_LOG_I(TAG, "mic stopped");
 }

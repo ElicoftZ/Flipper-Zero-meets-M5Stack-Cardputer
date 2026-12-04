@@ -4,11 +4,15 @@
 #include <furi.h>
 #include <ble_hid.h>
 #include <ble_serial.h>
+#include <ble_stack.h>
 #include <ble_profile/extra_profiles/hid_profile.h>
 #include <ble_profile/extra_profiles/serial_profile.h>
 #include <esp_log.h>
 #include <stddef.h>
 #include <string.h>
+
+#include <esp_bt.h>
+#include <host/ble_gap.h>
 
 #define TAG "FuriHalBt"
 
@@ -122,6 +126,18 @@ FuriHalBleProfileBase* furi_hal_bt_change_app(
         furi_hal_bt_stop_advertising();
         current_profile->config->stop(current_profile);
         current_profile = NULL;
+        /* NimBLE cannot re-register GATT services while the host is running:
+         * tear the stack down (cheap + reversible) so the new profile brings
+         * it back up with its own service set. */
+        furi_ble_stack_stop();
+        /* The host's GATT database died with the stack: let the serial
+         * profile register its services again on the next start. */
+        ble_serial_reset_initialized();
+    } else if(furi_ble_stack_is_up()) {
+        /* Stack up with no tracked profile (e.g. a partial start left it
+         * running): recycle it so services register cleanly. */
+        furi_ble_stack_stop();
+        ble_serial_reset_initialized();
     }
 
     /* Store the GAP event callback */
@@ -238,47 +254,25 @@ void furi_hal_bt_set_key_storage_change_callback(
 /* ---- Extra Beacon (non-connectable advertising) ---- */
 
 #include <extra_beacon.h>
-#include <esp_gap_ble_api.h>
-#include <esp_bt_main.h>
-#include <furi_hal_random.h>
+#include <host/ble_gap.h>
+#include <host/ble_hs.h>
+#include <host/ble_hs_id.h>
+#include <ble_stack.h>
 
-/* volatile: written from the Bluedroid GAP callback task, polled in the
- * busy-wait loops in gap_extra_beacon_start/stop — without it the compiler
- * may hoist the read and the loop never sees the update. */
+/* volatile: written from the NimBLE host task, polled by the beacon
+ * state getters — without it the compiler may hoist the read. */
 static volatile GapExtraBeaconState s_beacon_state = GapExtraBeaconStateStopped;
 static GapExtraBeaconConfig s_beacon_config;
 static uint8_t s_beacon_data[EXTRA_BEACON_MAX_DATA_SIZE];
 static uint8_t s_beacon_data_len;
-static volatile bool s_beacon_adv_data_set = false;
+static bool s_beacon_use_random_addr;
 
-static esp_ble_adv_params_t s_beacon_adv_params = {
-    .adv_int_min = 0x00A0, // 100ms default
-    .adv_int_max = 0x00A0,
-    .adv_type = ADV_TYPE_NONCONN_IND,
-    .own_addr_type = BLE_ADDR_TYPE_RANDOM,
-    .channel_map = ADV_CHNL_ALL,
-    .adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
-};
-
-static void beacon_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
-    switch(event) {
-    case ESP_GAP_BLE_ADV_DATA_RAW_SET_COMPLETE_EVT:
-        s_beacon_adv_data_set = true;
-        if(param->adv_data_raw_cmpl.status == ESP_BT_STATUS_SUCCESS) {
-            esp_ble_gap_start_advertising(&s_beacon_adv_params);
-        }
-        break;
-    case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
-        if(param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) {
-            s_beacon_state = GapExtraBeaconStateStarted;
-        }
-        break;
-    case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
+static int beacon_gap_event(struct ble_gap_event* event, void* arg) {
+    (void)arg;
+    if(event->type == BLE_GAP_EVENT_ADV_COMPLETE) {
         s_beacon_state = GapExtraBeaconStateStopped;
-        break;
-    default:
-        break;
     }
+    return 0;
 }
 
 void gap_extra_beacon_init(void) {
@@ -294,30 +288,9 @@ GapExtraBeaconState gap_extra_beacon_get_state(void) {
 bool gap_extra_beacon_set_config(const GapExtraBeaconConfig* config) {
     if(!config) return false;
     memcpy(&s_beacon_config, config, sizeof(GapExtraBeaconConfig));
-
-    // Convert intervals from ms to BLE units (0.625ms)
-    s_beacon_adv_params.adv_int_min = (config->min_adv_interval_ms * 1000) / 625;
-    s_beacon_adv_params.adv_int_max = (config->max_adv_interval_ms * 1000) / 625;
-    if(s_beacon_adv_params.adv_int_min < 0x20) s_beacon_adv_params.adv_int_min = 0x20;
-    if(s_beacon_adv_params.adv_int_max < s_beacon_adv_params.adv_int_min)
-        s_beacon_adv_params.adv_int_max = s_beacon_adv_params.adv_int_min;
-
-    // Channel map
-    s_beacon_adv_params.channel_map = (esp_ble_adv_channel_t)config->adv_channel_map;
-
-    // Address type
-    s_beacon_adv_params.own_addr_type =
-        (config->address_type == GapAddressTypePublic) ? BLE_ADDR_TYPE_PUBLIC :
-                                                         BLE_ADDR_TYPE_RANDOM;
-
-    // Set random address if configured
-    if(config->address_type == GapAddressTypeRandom) {
-        esp_bd_addr_t addr;
-        memcpy(addr, config->address, 6);
-        addr[0] = (addr[0] & 0x3F) | 0xC0; // Ensure valid random static format
-        esp_ble_gap_set_rand_addr(addr);
-    }
-
+    /* Intervals/address type are converted when the beacon starts: the
+     * NimBLE host must be up before a random address can be installed. */
+    s_beacon_use_random_addr = (config->address_type == GapAddressTypeRandom);
     return true;
 }
 
@@ -339,33 +312,74 @@ uint8_t gap_extra_beacon_get_data(uint8_t* data) {
     return s_beacon_data_len;
 }
 
+/* The extra-beacon config carries the BLE "TX Power Level" AD encoding
+ * (0x00 = -40 dBm, 0x19 = 0 dBm, 0x1F = +6 dBm), which is not the ESP32 level
+ * enum. Convert to dBm and pick the nearest level, so the user-facing
+ * "transmit power" option actually changes the output instead of being stored
+ * and ignored. */
+static esp_power_level_t beacon_power_level(GapAdvPowerLevelInd code) {
+    const int dbm = (code == GapAdvPowerLevel_Neg40dBm) ? -40 : ((int)code - 0x19);
+    if(dbm <= -12) return ESP_PWR_LVL_N12;
+    if(dbm <= -9) return ESP_PWR_LVL_N9;
+    if(dbm <= -6) return ESP_PWR_LVL_N6;
+    if(dbm <= -3) return ESP_PWR_LVL_N3;
+    if(dbm <= 0) return ESP_PWR_LVL_N0;
+    if(dbm <= 3) return ESP_PWR_LVL_P3;
+    if(dbm <= 6) return ESP_PWR_LVL_P6;
+    return ESP_PWR_LVL_P9;
+}
+
 bool gap_extra_beacon_start(void) {
     if(s_beacon_state == GapExtraBeaconStateStarted) return true;
-    if(esp_bluedroid_get_status() != ESP_BLUEDROID_STATUS_ENABLED) return false;
+    /* The NimBLE host must be up (the Bluedroid version required
+     * esp_bluedroid_get_status() == ENABLED for the same reason). */
+    if(!furi_ble_stack_is_up()) return false;
 
-    esp_ble_gap_register_callback(beacon_gap_cb);
+    /* Apply the configured transmit power before advertising starts: TX power
+     * cannot be changed for a running advertising instance. */
+    esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, beacon_power_level(s_beacon_config.adv_power_level));
 
-    s_beacon_adv_data_set = false;
-    esp_err_t err = esp_ble_gap_config_adv_data_raw(s_beacon_data, s_beacon_data_len);
-    if(err != ESP_OK) return false;
-
-    // Wait for advertising data to be set and advertising to start
-    for(int i = 0; i < 50 && s_beacon_state != GapExtraBeaconStateStarted; i++) {
-        furi_delay_ms(10);
+    if(s_beacon_use_random_addr) {
+        uint8_t addr[6];
+        memcpy(addr, s_beacon_config.address, 6);
+        addr[5] |= 0xC0; /* ensure static-random MSBs (NimBLE infers the type) */
+        if(ble_hs_id_set_rnd(addr) != 0) return false;
     }
-    return s_beacon_state == GapExtraBeaconStateStarted;
+
+    if(ble_gap_adv_set_data(s_beacon_data, s_beacon_data_len) != 0) return false;
+
+    /* Convert intervals from ms to BLE units (0.625 ms), same clamps as before */
+    uint16_t itvl_min = (uint16_t)((s_beacon_config.min_adv_interval_ms * 1000) / 625);
+    uint16_t itvl_max = (uint16_t)((s_beacon_config.max_adv_interval_ms * 1000) / 625);
+    if(itvl_min < 0x20) itvl_min = 0x20;
+    if(itvl_max < itvl_min) itvl_max = itvl_min;
+
+    struct ble_gap_adv_params adv_params = {
+        /* non-connectable, like ADV_TYPE_NONCONN_IND */
+        .conn_mode = BLE_GAP_CONN_MODE_NON,
+        .disc_mode = BLE_GAP_DISC_MODE_GEN,
+        .itvl_min = itvl_min,
+        .itvl_max = itvl_max,
+        .channel_map = (uint8_t)s_beacon_config.adv_channel_map,
+    };
+
+    uint8_t own_addr_type = s_beacon_use_random_addr ? BLE_OWN_ADDR_RANDOM : BLE_OWN_ADDR_PUBLIC;
+    if(ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER, &adv_params, beacon_gap_event, NULL) !=
+       0) {
+        return false;
+    }
+
+    s_beacon_state = GapExtraBeaconStateStarted;
+    return true;
 }
 
 bool gap_extra_beacon_stop(void) {
     if(s_beacon_state != GapExtraBeaconStateStarted) return true;
 
-    esp_err_t err = esp_ble_gap_stop_advertising();
-    if(err != ESP_OK) return false;
+    if(ble_gap_adv_stop() != 0) return false;
 
-    for(int i = 0; i < 50 && s_beacon_state != GapExtraBeaconStateStopped; i++) {
-        furi_delay_ms(10);
-    }
-    return s_beacon_state == GapExtraBeaconStateStopped;
+    s_beacon_state = GapExtraBeaconStateStopped;
+    return true;
 }
 
 bool furi_hal_bt_extra_beacon_is_active(void) {

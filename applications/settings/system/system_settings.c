@@ -129,22 +129,6 @@ static void measurement_units_changed(VariableItem* item) {
     locale_set_measurement_unit(measurement_units_value[index]);
 }
 
-const char* const time_format_text[] = {
-    "24h",
-    "12h",
-};
-
-const uint32_t time_format_value[] = {
-    LocaleTimeFormat24h,
-    LocaleTimeFormat12h,
-};
-
-static void time_format_changed(VariableItem* item) {
-    uint8_t index = variable_item_get_current_value_index(item);
-    variable_item_set_current_value_text(item, time_format_text[index]);
-    locale_set_time_format(time_format_value[index]);
-}
-
 const char* const date_format_text[] = {
     "D/M/Y",
     "M/D/Y",
@@ -161,21 +145,6 @@ static void date_format_changed(VariableItem* item) {
     uint8_t index = variable_item_get_current_value_index(item);
     variable_item_set_current_value_text(item, date_format_text[index]);
     locale_set_date_format(date_format_value[index]);
-}
-
-const char* const hand_mode[] = {
-    "Righty",
-    "Lefty",
-};
-
-static void hand_orient_changed(VariableItem* item) {
-    uint8_t index = variable_item_get_current_value_index(item);
-    variable_item_set_current_value_text(item, hand_mode[index]);
-    if(index) {
-        furi_hal_rtc_set_flag(FuriHalRtcFlagHandOrient);
-    } else {
-        furi_hal_rtc_reset_flag(FuriHalRtcFlagHandOrient);
-    }
 }
 
 const char* const sleep_method[] = {
@@ -229,12 +198,6 @@ SystemSettings* system_settings_alloc(void) {
     app->var_item_list = variable_item_list_alloc();
 
     item = variable_item_list_add(
-        app->var_item_list, "Hand Orient", COUNT_OF(hand_mode), hand_orient_changed, app);
-    value_index = furi_hal_rtc_is_flag_set(FuriHalRtcFlagHandOrient) ? 1 : 0;
-    variable_item_set_current_value_index(item, value_index);
-    variable_item_set_current_value_text(item, hand_mode[value_index]);
-
-    item = variable_item_list_add(
         app->var_item_list,
         "Units",
         COUNT_OF(measurement_units_text),
@@ -244,13 +207,6 @@ SystemSettings* system_settings_alloc(void) {
         locale_get_measurement_unit(), measurement_units_value, COUNT_OF(measurement_units_value));
     variable_item_set_current_value_index(item, value_index);
     variable_item_set_current_value_text(item, measurement_units_text[value_index]);
-
-    item = variable_item_list_add(
-        app->var_item_list, "Time Format", COUNT_OF(time_format_text), time_format_changed, app);
-    value_index = value_index_uint32(
-        locale_get_time_format(), time_format_value, COUNT_OF(time_format_value));
-    variable_item_set_current_value_index(item, value_index);
-    variable_item_set_current_value_text(item, time_format_text[value_index]);
 
     item = variable_item_list_add(
         app->var_item_list, "Date Format", COUNT_OF(date_format_text), date_format_changed, app);

@@ -48,6 +48,7 @@ typedef enum {
     ElfLoadSectionTableResultError,
     ElfLoadSectionTableResultNoMemory,
     ElfLoadSectionTableResultSuccess,
+    ElfLoadSectionTableResultUnsupportedCode,
 } ElfLoadSectionTableResult;
 
 typedef bool(ElfProcessSection)(File* file, size_t offset, size_t size, void* context);

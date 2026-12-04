@@ -18,9 +18,10 @@ bool furi_hal_usb_hid_backend_start(const FuriHalUsbHidConfig* cfg) {
     return false;
 }
 
-void furi_hal_usb_hid_backend_stop(void) {
+bool furi_hal_usb_hid_backend_stop(void) {
     s_connected = false;
     if(s_user_cb) s_user_cb(false, s_user_ctx);
+    return true;
 }
 
 bool furi_hal_hid_is_connected(void) {
@@ -91,8 +92,9 @@ bool furi_hal_usb_hid_u2f_backend_start(void) {
     return false;
 }
 
-void furi_hal_usb_hid_u2f_backend_stop(void) {
+bool furi_hal_usb_hid_u2f_backend_stop(void) {
     s_connected = false;
+    return true;
 }
 
 void furi_hal_hid_u2f_set_callback(HidU2fCallback callback, void* context) {
@@ -112,4 +114,27 @@ uint32_t furi_hal_hid_u2f_get_request(uint8_t* data) {
 void furi_hal_hid_u2f_send_response(uint8_t* data, uint8_t len) {
     (void)data;
     (void)len;
+}
+
+/* HID fuzz is unsupported without USB-OTG. */
+bool furi_hal_usb_hid_fuzz_descriptor_set(const uint8_t* descriptor, uint16_t length) {
+    (void)descriptor;
+    (void)length;
+    return false;
+}
+
+bool furi_hal_usb_hid_fuzz_backend_start(const FuriHalUsbHidConfig* cfg) {
+    (void)cfg;
+    return false;
+}
+
+bool furi_hal_usb_hid_fuzz_backend_stop(void) {
+    return false;
+}
+
+bool furi_hal_usb_hid_fuzz_send(uint8_t report_id, const uint8_t* data, uint16_t length) {
+    (void)report_id;
+    (void)data;
+    (void)length;
+    return false;
 }

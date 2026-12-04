@@ -27,25 +27,36 @@ APPS = [
     "power_settings",
     "loader",
     "loader_start",
+    "namechanger_srv",
+    "spoofing_settings",
     "notification_settings",
+    "interface_settings",
+    "momentum_app",
     "desktop",
     "archive",
     "about",
+    "backup_settings",
     "module_pins_settings",
     "animation_customize",
     "bt_settings",
     "clock",
     "bad_usb",
+    # "usb_killer",  # temporarily disabled: HID report storm caused host instability
     "subghz",
     "cli_subghz",
     "subghz_load_dangerous_settings",
     "passport",
     "nfc",
+    "nfc_tools",
     "infrared",
     "lfrfid",
     "wlan",
+    "language",
+    "wardriving",
+    "hotspot_arcade",
     "nrf24",
     "ble_spam",
+    "ble_detector",
     "js_app",
     "js_event_loop",
     "js_gui",
@@ -88,7 +99,6 @@ APPS = [
     "proto_pirate",
     "recorder",
     "snake20",
-    "tagtinker",
     "tamagotchi_p1",
     "tetris",
     "texas_holdem",
@@ -96,10 +106,20 @@ APPS = [
     "zerofido",
     "findmy",
     "totp",
+    "rfid2_reader",
+    "nfc_rfid_detector",
+    "mifare_fuzzer",
+    "nfc_magic",
 ]
 
 # Boards without NFC / IR hardware – exclude the corresponding apps
 _board = os.environ.get("FLIPPER_BOARD", "")
+if _board == "m5stack_cardputer_adv":
+    APPS.append("desktop_settings")
+    APPS.append("macro_pad")
+    # RocketGod's SubGHz Toolkit: read-only protocol inspection and KeeLoq key
+    # export. Embedded because this board has no SD card in normal use.
+    APPS.append("subghz_toolkit")
 _boards_without_nfc = set()
 _boards_without_ir = set()
 # Neither Cardputer has an RDM6300/RFID front-end (BOARD_HAS_RFID=0).
@@ -110,7 +130,7 @@ _boards_without_lfrfid = {"m5stack_cardputer", "m5stack_cardputer_adv"}
 _boards_without_wolf3d = {"m5stack_cardputer", "m5stack_cardputer_adv"}
 
 if _board in _boards_without_nfc:
-    APPS = [a for a in APPS if a != "nfc"]
+    APPS = [a for a in APPS if a not in ("nfc", "nfc_tools")]
 
 if _board in _boards_without_lfrfid:
     APPS = [a for a in APPS if a != "lfrfid"]
@@ -138,12 +158,53 @@ if _board in _boards_without_nrf24:
 # while opening RECORD_DOLPHIN. Dropping either breaks the link / hangs the UI,
 # so they stay. The real RAM wins are BLE-off (~68KB) + smaller WiFi buffers.
 
-# qFlipper, USB-Storage and "Switch to Bruce" live in the desktop lock menu
+# qFlipper and USB-Storage live in the desktop lock menu
 # (applications/services/desktop) which gates them itself.
-# Bruce is gated behind a runtime ota_1-partition check.
+# The build is single-boot (partitions_singleapp_large.csv); the Control Center
+# "Switch to Bruce" tile was removed together with the dual-boot layout.
 
 if _board in _boards_without_wolf3d:
     APPS = [a for a in APPS if a != "wolf3d"]
+
+# ---- Optional custom-build app selection -------------------------------
+# FLIPPER_APPS="subghz,nfc,..." restricts the image to the listed optional
+# apps. Dependencies are pulled in automatically and required services always
+# stay, so the image still boots. Unset keeps the full reviewed profile.
+_selected_env = os.environ.get("FLIPPER_APPS", "").strip()
+if _selected_env:
+    import re as _re
+
+    def _catalog_optional():
+        try:
+            _path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webflasher", "catalog.mjs")
+            _text = open(_path, encoding="utf-8").read()
+        except OSError:
+            return {}
+        _block = _text.split("export const optionalApps", 1)[1].split("export const requiredComponents", 1)[0]
+        _apps = {}
+        for _line in _block.splitlines():
+            _m = _re.search(r'id:\s*"([^"]+)"', _line)
+            if not _m:
+                continue
+            _req = _re.search(r"requires:\s*\[([^\]]*)\]", _line)
+            _apps[_m.group(1)] = _re.findall(r'"([^"]+)"', _req.group(1)) if _req else []
+        return _apps
+
+    _optional = _catalog_optional()
+    if not _optional:
+        raise SystemExit("FLIPPER_APPS is set but webflasher/catalog.mjs could not be read")
+    _wanted = {a.strip() for a in _selected_env.split(",") if a.strip()}
+    _unavailable = _wanted - set(APPS)
+    if _unavailable:
+        raise SystemExit("FLIPPER_APPS app(s) not in this board profile: " + ", ".join(sorted(_unavailable)))
+    _queue = list(_wanted)
+    while _queue:
+        for _dep in _optional.get(_queue.pop(), []):
+            if _dep not in _wanted:
+                _wanted.add(_dep)
+                _queue.append(_dep)
+    _required = set(APPS) - set(_optional)
+    APPS = [a for a in APPS if a in _required or a in _wanted]
 
 EXTRA_EXT_APPS = []
 TARGET_HW = 32

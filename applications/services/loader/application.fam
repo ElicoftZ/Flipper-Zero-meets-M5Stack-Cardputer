@@ -4,7 +4,7 @@ App(
     apptype=FlipperAppType.SERVICE,
     entry_point="loader_srv",
     cdefines=["SRV_LOADER"],
-    requires=["gui"],
+    requires=["gui", "btshim"],
     provides=["loader_start"],
     stack_size=2 * 1024,
     order=90,

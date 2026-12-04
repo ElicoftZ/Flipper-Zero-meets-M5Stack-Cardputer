@@ -49,6 +49,12 @@ DolphinStats dolphin_stats(Dolphin* dolphin);
  */
 void dolphin_flush(Dolphin* dolphin);
 
+/** Reload persisted Dolphin state into the running service.
+ * Used after a backup restore so stale in-memory XP cannot overwrite it.
+ * Thread safe, blocking.
+ */
+void dolphin_reload_state(Dolphin* dolphin);
+
 void dolphin_upgrade_level(Dolphin* dolphin);
 
 FuriPubSub* dolphin_get_pubsub(Dolphin* dolphin);

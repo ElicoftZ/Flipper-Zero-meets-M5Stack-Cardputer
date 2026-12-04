@@ -111,6 +111,23 @@ FuriHalNfcError furi_hal_nfc_init(void);
 FuriHalNfcError furi_hal_nfc_is_hal_ready(void);
 
 /**
+ * @brief Whether an application currently owns the NFC HAL.
+ *
+ * Unlike furi_hal_nfc_is_hal_ready() this never probes, so it is safe to call
+ * from the M5 unit registry: while a session is held, the shared Grove bus must
+ * not be swept by anybody else.
+ *
+ * @returns true between furi_hal_nfc_acquire() and furi_hal_nfc_release().
+ */
+bool furi_hal_nfc_is_hal_busy(void);
+
+/** Get a short human-readable name of the detected NFC front-end, for
+ * on-screen diagnostics (the read scene popup shows it: FURI_LOG is not
+ * visible to the user on this device).
+ */
+const char* furi_hal_nfc_get_backend_name(void);
+
+/**
  * @brief Exclusively take over the NFC HAL and associated hardware.
  *
  * This function needs to be called whenever an interaction with the NFC HAL

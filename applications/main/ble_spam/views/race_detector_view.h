@@ -1,7 +1,7 @@
 #pragma once
 
 #include <gui/view.h>
-#include <esp_gap_ble_api.h>
+#include "../ble_types_compat.h"
 
 #define RACE_DETECTOR_MAX_DEVICES    24
 #define RACE_DETECTOR_ITEMS_ON_SCREEN 4

@@ -110,6 +110,16 @@ size_t gui_get_framebuffer_size(const Gui* gui);
  */
 void gui_set_lockdown(Gui* gui, bool lockdown);
 
+/** Hide or show the status bar.
+ *
+ * Used by full-canvas views such as the Control Center. The desktop layer
+ * still occupies the whole display; only the status bar overlay is skipped.
+ *
+ * @param      gui     Gui instance
+ * @param      hidden  true to hide the status bar
+ */
+void gui_set_status_bar_hidden(Gui* gui, bool hidden);
+
 /** Inhibit lockdown mode
  *
  * Lockdown mode can be inhibited by calling this function with inhibit set to true.

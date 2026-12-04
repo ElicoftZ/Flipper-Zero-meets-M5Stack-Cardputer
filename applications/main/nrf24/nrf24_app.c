@@ -2,6 +2,7 @@
 #include "nrf24_hw.h"
 #include "helpers/nrf24_jam_config.h"
 #include "helpers/nrf24_channel_source.h"
+#include <furi_hal.h>
 #include <stdlib.h>
 
 static bool nrf24_app_custom_event_callback(void* context, uint32_t event) {
@@ -72,6 +73,10 @@ static Nrf24App* nrf24_app_alloc(void) {
     view_set_context(app->mj_attack_view, app->view_dispatcher);
     view_dispatcher_add_view(app->view_dispatcher, Nrf24ViewMjAttack, app->mj_attack_view);
 
+    app->sentinel_view = nrf24_sentinel_view_alloc();
+    view_set_context(app->sentinel_view, app->view_dispatcher);
+    view_dispatcher_add_view(app->view_dispatcher, Nrf24ViewSentinel, app->sentinel_view);
+
     app->wifi_aps = NULL;
     app->wifi_ap_count = 0;
     app->selected_wifi_ssid[0] = '\0';
@@ -97,6 +102,7 @@ static void nrf24_app_free(Nrf24App* app) {
     view_dispatcher_remove_view(app->view_dispatcher, Nrf24ViewScan);
     view_dispatcher_remove_view(app->view_dispatcher, Nrf24ViewMjScan);
     view_dispatcher_remove_view(app->view_dispatcher, Nrf24ViewMjAttack);
+    view_dispatcher_remove_view(app->view_dispatcher, Nrf24ViewSentinel);
 
     submenu_free(app->submenu);
     widget_free(app->widget);
@@ -106,6 +112,7 @@ static void nrf24_app_free(Nrf24App* app) {
     nrf24_scan_view_free(app->scan_view);
     nrf24_mj_scan_view_free(app->mj_scan_view);
     nrf24_mj_attack_view_free(app->mj_attack_view);
+    nrf24_sentinel_view_free(app->sentinel_view);
 
     if(app->wifi_aps) {
         free(app->wifi_aps);
@@ -138,12 +145,21 @@ int32_t nrf24_app(void* args) {
     /* Probe the NRF24 up front and show a clear "not available" message instead
      * of opening a menu whose every action silently fails. Consistent with the
      * SubGHz/NFC apps. The probe is self-contained (init/acquire/probe/clean up);
-     * the mode scenes re-init the radio themselves when the module is present. */
-    nrf24_hw_init();
-    nrf24_hw_acquire();
-    bool nrf24_present = nrf24_hw_probe();
-    nrf24_hw_release();
-    nrf24_hw_deinit();
+     * the mode scenes re-init the radio themselves when the module is present.
+     *
+     * The result is fed into the firmware M5-unit registry: an nRF24L01+ is a
+     * third-party module with no M5 product ID and no I2C address, so this
+     * register-readback probe IS the chip-identity tier for that capability and
+     * the rest of the firmware queries it via furi_hal_m5unit_is_present(). */
+    bool nrf24_present = furi_hal_m5unit_is_present(FuriHalM5UnitNrf24);
+    if(!nrf24_present) {
+        nrf24_hw_init();
+        nrf24_hw_acquire();
+        nrf24_present = nrf24_hw_probe();
+        nrf24_hw_release();
+        nrf24_hw_deinit();
+        furi_hal_m5unit_report(FuriHalM5UnitNrf24, nrf24_present);
+    }
 
     if(!nrf24_present) {
         FURI_LOG_W("Nrf24", "NRF24 not detected, aborting app launch");

@@ -1,6 +1,113 @@
 #include "../../infrared_app_i.h"
 
+#include "infrared_scene_universal_common.h"
+
 #include <dolphin/dolphin.h>
+
+void infrared_scene_universal_grid_slot(
+    uint32_t index,
+    uint32_t total,
+    const Icon* icon,
+    uint8_t* x,
+    uint8_t* y) {
+    /* Landscape handheld: 128x64 with the keyboard underneath. The portrait
+     * panels these remotes were authored for put most buttons off screen, so
+     * draw a control centre: an 8 px band for the remote name, then two rows
+     * of columns, each cell holding a button name and its icon. */
+    const uint8_t columns = (total <= 6) ? 3 : 4;
+    const uint8_t cell_w = 128 / columns;
+    const uint8_t title_h = 8;
+    const uint8_t cell_h = (64 - title_h) / 2;
+    const uint8_t label_h = 8;
+    const uint32_t column = index % columns;
+    const uint32_t row = index / columns;
+    const int16_t icon_h = icon_get_height(icon);
+    const int16_t area = cell_h - label_h;
+    int16_t icon_y = title_h + row * cell_h + label_h;
+
+    /* Taller icons are centred on the cell, not just on the free area, so the
+     * few pixels they cannot fit above their name are split top and bottom
+     * instead of running into the next row. */
+    if(icon_h > area) {
+        icon_y -= (icon_h - area + 1) / 2;
+    } else {
+        icon_y += (area - icon_h) / 2;
+    }
+
+    *x = (uint8_t)(column * cell_w + (cell_w - icon_get_width(icon)) / 2);
+    *y = (uint8_t)icon_y;
+}
+void infrared_scene_universal_grid_title(ButtonPanel* button_panel, const char* title) {
+    /* Remote name, centred across the top band, so a glance at the screen
+     * says whether this is the TV, the AC or the LED remote. */
+    const uint8_t width = (uint8_t)(strlen(title) * 5);
+    button_panel_add_label(button_panel, (uint8_t)((128 - width) / 2), 7, FontSecondary, title);
+}
+
+static const char* infrared_scene_universal_grid_alias(const char* name) {
+    static const struct {
+        const char* name;
+        const char* label;
+    } aliases[] = {
+        {"Power", "Power"},
+        {"Power_on", "On"},
+        {"Power_off", "Off"},
+        {"Mute", "Mute"},
+        {"Mode", "Mode"},
+        {"Rotate", "Swing"},
+        {"Timer", "Timer"},
+        {"Speed_up", "Spd+"},
+        {"Speed_dn", "Spd-"},
+        {"Vol_up", "Vol+"},
+        {"Vol_dn", "Vol-"},
+        {"Ch_next", "Ch+"},
+        {"Ch_prev", "Ch-"},
+        {"Play", "Play"},
+        {"Pause", "Pause"},
+        {"Prev", "Prev"},
+        {"Next", "Next"},
+        {"Brightness_up", "Br+"},
+        {"Brightness_dn", "Br-"},
+        {"Red", "Red"},
+        {"Green", "Green"},
+        {"Blue", "Blue"},
+        {"White", "White"},
+        {"Off", "Off"},
+        {"Dh", "Dry"},
+        {"Cool_hi", "Cool+"},
+        {"Cool_lo", "Cool-"},
+        {"Heat_hi", "Heat+"},
+        {"Heat_lo", "Heat-"},
+    };
+
+    for(size_t i = 0; i < COUNT_OF(aliases); ++i) {
+        if(strcmp(name, aliases[i].name) == 0) return aliases[i].label;
+    }
+    return name;
+}
+
+void infrared_scene_universal_grid_label(
+    ButtonPanel* button_panel,
+    uint32_t index,
+    uint32_t total,
+    const char* name) {
+    const uint8_t columns = (total <= 6) ? 3 : 4;
+    const uint8_t cell_w = 128 / columns;
+    const uint8_t cell_h = (64 - 8) / 2;
+    const uint8_t row = (uint8_t)(index / columns);
+    const char* label = infrared_scene_universal_grid_alias(name);
+
+    /* FontSecondary is proportional and there is no canvas to measure with
+     * here, so centre with a five pixel average advance and clamp into the
+     * cell: a one pixel overshoot is invisible, a lost character is not. */
+    const uint8_t width = (uint8_t)(strlen(label) * 5);
+    const uint8_t column_x = (uint8_t)((index % columns) * cell_w);
+    const uint8_t x = (width + 2 < cell_w) ? (uint8_t)(column_x + (cell_w - width) / 2) :
+                                            (uint8_t)(column_x + 1);
+    const uint8_t y = (uint8_t)(8 + row * cell_h + 7);
+
+    button_panel_add_label(button_panel, x, y, FontSecondary, label);
+}
 
 #pragma pack(push, 1)
 typedef union {
@@ -59,7 +166,7 @@ static int32_t infrared_scene_universal_common_task_callback(void* context) {
 
 void infrared_scene_universal_common_on_enter(void* context) {
     InfraredApp* infrared = context;
-    view_set_orientation(view_stack_get_view(infrared->view_stack), ViewOrientationVertical);
+    view_set_orientation(view_stack_get_view(infrared->view_stack), ViewOrientationHorizontal);
     view_stack_add_view(infrared->view_stack, button_panel_get_view(infrared->button_panel));
 
     // Load universal remote data in background

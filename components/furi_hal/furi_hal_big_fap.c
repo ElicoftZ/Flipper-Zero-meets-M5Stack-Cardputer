@@ -32,20 +32,25 @@ bool furi_hal_big_fap_is_active(void) {
     return s_active;
 }
 
-void furi_hal_big_fap_enter(void) {
-    s_magic = BIG_FAP_MAGIC;
-    s_active = true;
-    s_checked = true;
-    FURI_LOG_I(TAG, "Entering Big FAP Mode -> reboot");
-    furi_delay_ms(50);
-    esp_restart();
-}
+/* The mode itself is retired: a heavy external FAP now borrows the BLE stack's
+ * RAM at launch and gives it back on exit (bt_suspend_for_heavy_app /
+ * bt_resume_after_heavy_app in btshim), so nothing needs to reboot and no radio
+ * endpoint has to refuse to start.
+ *
+ * These two entry points remain only because the control-centre tile still
+ * calls them. They are inert on purpose: they neither reboot nor arm a flag, so
+ * the device can never be left stuck in a radio-less boot. */
 
-void furi_hal_big_fap_exit(void) {
+void furi_hal_big_fap_enter(void) {
+    FURI_LOG_W(TAG, "Big FAP Mode is retired; radios are released on demand per app");
     s_magic = 0;
     s_active = false;
     s_checked = true;
-    FURI_LOG_I(TAG, "Leaving Big FAP Mode -> reboot");
-    furi_delay_ms(50);
-    esp_restart();
+}
+
+void furi_hal_big_fap_exit(void) {
+    FURI_LOG_W(TAG, "Big FAP Mode is retired; nothing to exit");
+    s_magic = 0;
+    s_active = false;
+    s_checked = true;
 }

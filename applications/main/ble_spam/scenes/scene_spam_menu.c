@@ -12,6 +12,7 @@ static const char* attack_names[] = {
     [BleSpamAttackPairSpam] = "Pair Spam",
     [BleSpamAttackPairSpamRickroll] = "Pair Spam (Rickroll)",
     [BleSpamAttackPairSpamCustom] = "Pair Spam (Custom)",
+    [BleSpamAttackKitchenSink] = "Kitchen Sink (all)",
 };
 
 static void spam_menu_callback(void* context, uint32_t index) {
@@ -22,7 +23,16 @@ static void spam_menu_callback(void* context, uint32_t index) {
 void ble_spam_scene_spam_menu_on_enter(void* context) {
     BleSpamApp* app = context;
 
+    // Kitchen Sink hits every brand, so it goes first as the default pick.
+    submenu_add_item(
+        app->submenu,
+        attack_names[BleSpamAttackKitchenSink],
+        BleSpamAttackKitchenSink,
+        spam_menu_callback,
+        app);
+
     for(int i = 0; i < BleSpamAttackCount; i++) {
+        if(i == BleSpamAttackKitchenSink) continue;
         submenu_add_item(app->submenu, attack_names[i], i, spam_menu_callback, app);
     }
 

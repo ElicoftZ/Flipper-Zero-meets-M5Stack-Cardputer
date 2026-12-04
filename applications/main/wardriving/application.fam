@@ -1,0 +1,11 @@
+App(
+    appid="wardriving",
+    name="Wardriving",
+    apptype=FlipperAppType.MENUEXTERNAL,
+    entry_point="wardriving_app",
+    stack_size=8 * 1024,
+    # Own glyph: A_Wifi_14 is already the WLAN app tile in the main menu.
+    icon="A_Wardriving_14",
+    order=69,
+    fap_libs=["assets"],
+)

@@ -23,6 +23,11 @@ extern "C" {
 /** Max number of simultaneously pressed keys (consumer control) */
 #define HID_CONSUMER_MAX_KEYS 2
 
+/** Raw report payload limit for the HID fuzz interface (matches CONFIG_TINYUSB_HID_BUFSIZE) */
+#define FURI_HAL_USB_HID_FUZZ_MAX_REPORT 16
+/** Report descriptor size limit for the HID fuzz interface */
+#define FURI_HAL_USB_HID_FUZZ_MAX_DESCRIPTOR 512
+
 /** OS-specific consumer keys, defined as "Reserved" in HID Usage Tables document */
 #define HID_CONSUMER_BRIGHTNESS_INCREMENT 0x006F
 #define HID_CONSUMER_BRIGHTNESS_DECREMENT 0x0070
@@ -278,6 +283,29 @@ bool furi_hal_hid_consumer_key_release(uint16_t button);
  *
  */
 bool furi_hal_hid_consumer_key_release_all(void);
+
+/** Set the report descriptor used by the HID fuzz interface.
+ *
+ * The descriptor must stay valid while the interface is installed. Call with
+ * the USB detached (furi_hal_usb_set_config(NULL, NULL)); the descriptor can
+ * then be installed by selecting usb_hid_fuzz.
+ *
+ * @param      descriptor  report descriptor bytes
+ * @param      length      descriptor length, 1..FURI_HAL_USB_HID_FUZZ_MAX_DESCRIPTOR
+ *
+ * @return     true on success
+ */
+bool furi_hal_usb_hid_fuzz_descriptor_set(const uint8_t* descriptor, uint16_t length);
+
+/** Send a raw HID input report on the fuzz interface.
+ *
+ * @param      report_id  report ID, 0 when the descriptor has no report IDs
+ * @param      data       report payload
+ * @param      length     payload length, 1..FURI_HAL_USB_HID_FUZZ_MAX_REPORT
+ *
+ * @return     true if the report was queued
+ */
+bool furi_hal_usb_hid_fuzz_send(uint8_t report_id, const uint8_t* data, uint16_t length);
 
 #ifdef __cplusplus
 }

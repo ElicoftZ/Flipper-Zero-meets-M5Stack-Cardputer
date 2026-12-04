@@ -985,10 +985,12 @@ bool storage_simply_remove_recursive(Storage* storage, const char* path) {
     File* dir = storage_file_alloc(storage);
     cur_dir = furi_string_alloc_set(path);
     bool go_deeper = false;
+    bool walk_ok = true;
 
     while(1) {
         if(!storage_dir_open(dir, furi_string_get_cstr(cur_dir))) {
             storage_dir_close(dir);
+            walk_ok = false;
             break;
         }
 
@@ -1001,10 +1003,18 @@ bool storage_simply_remove_recursive(Storage* storage, const char* path) {
 
             fullname = furi_string_alloc_printf("%s/%s", furi_string_get_cstr(cur_dir), name);
             FS_Error error = storage_common_remove(storage, furi_string_get_cstr(fullname));
-            furi_check(error == FSE_OK);
             furi_string_free(fullname);
+            if(error != FSE_OK) {
+                /* A stubborn entry (open handle, read-only attribute, or a
+                 * name the backend hides, e.g. "._foo") must not abort the
+                 * device: leave the tree in place and report failure. */
+                walk_ok = false;
+                break;
+            }
         }
         storage_dir_close(dir);
+
+        if(!walk_ok) break;
 
         if(go_deeper) {
             go_deeper = false;
@@ -1012,7 +1022,7 @@ bool storage_simply_remove_recursive(Storage* storage, const char* path) {
         }
 
         FS_Error error = storage_common_remove(storage, furi_string_get_cstr(cur_dir));
-        furi_check(error == FSE_OK);
+        if(error != FSE_OK) break;
 
         if(furi_string_cmp(cur_dir, path)) {
             size_t last_char = furi_string_search_rchar(cur_dir, '/');

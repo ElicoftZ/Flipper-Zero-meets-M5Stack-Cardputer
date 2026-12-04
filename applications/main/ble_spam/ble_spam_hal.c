@@ -1,8 +1,6 @@
 #include "ble_spam_hal.h"
 
 #include <esp_bt.h>
-#include <esp_bt_main.h>
-#include <esp_gap_ble_api.h>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
 #include <furi.h>
@@ -11,67 +9,97 @@
 #include <dolphin/dolphin.h>
 #include <string.h>
 
+#include <ble_stack.h>
+#include <host/ble_gap.h>
+#include <host/ble_hs.h>
+#include <host/ble_hs_id.h>
+
 /* Minimum free internal heap required to bring up the BLE controller +
- * Bluedroid host for spam. Below this, esp_bluedroid_enable()'s internal
- * BTU_StartUp runs out of RAM and asserts instead of returning an error.
+ * NimBLE host for spam. Below this, nimble_port_init()'s internal msys pool
+ * allocations run out of RAM and abort inside ESP-IDF instead of returning an
+ * error.
  *
- * Measured (cardputer_adv, serial capture 2026-07-02): a running controller
- * consumes only ~36 KB (free goes 74 KB -> 37.7 KB at "HAL ready"), and the
- * FIRST Bluedroid init on a boot costs a one-time ~13 KB of persistent globals
- * that deinit does not reclaim (so the first teardown lands at ~60 KB, not 74).
- * The old 72 KB threshold was ~2x the real need, which meant that after the
- * first spam session the ~60 KB left could never clear the gate again until a
- * reboot. 54 KB sits above the ~36 KB steady cost with headroom for the init
- * transient, yet below the ~60 KB post-session floor so subsequent sessions
- * still start. */
-#define BLE_SPAM_MIN_FREE_INTERNAL (54 * 1024)
+ * Memory budget (cardputer_adv, serial capture 2026-07-02): controller +
+ * Bluedroid consume ~36 KB total (free goes 74 KB -> 37.7 KB at "HAL ready")
+ * and bring-up allocations accumulate monotonically, so the gate only has to
+ * guarantee free >= consumption + a floor for the running app/GUI afterwards.
+ * 48 KB = ~36 KB measured consumption + a 12 KB floor (above the 10 KB
+ * "safe to allocate a thread" floor btshim uses). It also stays below the
+ * ~54-60 KB left after any previous BLE session -- the first Bluedroid init
+ * on a boot costs a one-time ~13 KB of persistent globals that deinit does
+ * not reclaim, plus ~7 KB per further init/deinit cycle -- so back-to-back
+ * handovers (e.g. BLE Detector -> BLE Spam) still start. The old 54 KB
+ * threshold sat exactly on that post-session floor and made the reverse
+ * handover flaky. */
+#define BLE_SPAM_MIN_FREE_INTERNAL (48 * 1024)
 
 #define TAG "BleSpamHal"
 
-static volatile bool s_adv_configured = false;
 static volatile bool s_advertising = false;
-static volatile bool s_rand_addr_pending = false;
-/* The BLE controller + Bluedroid deinit leaks ~13-20 KB per init/deinit cycle
- * on this no-PSRAM IDF build, so cycling it per spam attack quickly drops below
- * the 72 KB start threshold and the next start fails. Keep the stack up across
- * attacks: start() is idempotent, the running scene only stops *advertising*
- * on exit, and full teardown happens once when leaving the spam section. */
+/* The BLE controller + NimBLE host deinit leaks ~13-20 KB per init/deinit
+ * cycle on this no-PSRAM IDF build, so cycling it per spam attack quickly drops
+ * below the 72 KB start threshold and the next start fails. Keep the stack up
+ * across attacks: start() is idempotent, the running scene only stops
+ * *advertising* on exit, and full teardown happens once when leaving the spam
+ * section. */
 static bool s_hal_started = false;
 
-static esp_ble_adv_params_t s_adv_params = {
-    .adv_int_min = 0x20,               // 20ms
-    .adv_int_max = 0x40,               // 40ms
-    .adv_type = ADV_TYPE_IND,          // Connectable (allows pairing)
-    .own_addr_type = BLE_ADDR_TYPE_RANDOM,
-    .channel_map = ADV_CHNL_ALL,
-    .adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
-};
+/* Advertising parameters, converted from the old esp_ble_adv_params_t:
+ * connectable undirected (allows pairing), all channels, 20-40 ms interval,
+ * any scan/connect filter policy. The own address type is passed per call to
+ * ble_gap_adv_start() as BLE_OWN_ADDR_RANDOM (spam rotates a random static
+ * address per packet). */
+#define SPAM_ADV_ITVL_MIN 0x20 /* 20 ms (0.625 ms units) */
+#define SPAM_ADV_ITVL_MAX 0x40 /* 40 ms */
 
-static void spam_gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
-    switch(event) {
-    case ESP_GAP_BLE_ADV_DATA_RAW_SET_COMPLETE_EVT:
-        s_adv_configured = true;
-        if(param->adv_data_raw_cmpl.status == ESP_BT_STATUS_SUCCESS) {
-            esp_ble_gap_start_advertising(&s_adv_params);
-        } else {
-            ESP_LOGW(TAG, "adv data set failed: %d", param->adv_data_raw_cmpl.status);
-        }
-        break;
-    case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
-        s_advertising = (param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS);
-        if(!s_advertising) {
-            ESP_LOGW(TAG, "adv start failed: %d", param->adv_start_cmpl.status);
-        }
-        break;
-    case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
+/* Stack bring-up hooks: spam only advertises, it registers no GATT services. */
+static const FuriBleStackHooks spam_stack_hooks = {0};
+
+/* NimBLE GAP event callback: tracks advertising state only (spam never
+ * accepts connections; a peer connecting ends the advertising instance). */
+static int spam_gap_event(struct ble_gap_event* event, void* arg) {
+    (void)arg;
+    switch(event->type) {
+    case BLE_GAP_EVENT_ADV_COMPLETE:
         s_advertising = false;
         break;
-    case ESP_GAP_BLE_SET_STATIC_RAND_ADDR_EVT:
-        s_rand_addr_pending = false;
+    case BLE_GAP_EVENT_CONNECT:
+        /* NimBLE clears the slave state on an inbound connection WITHOUT
+         * raising ADV_COMPLETE (ble_gap.c: ble_gap_slave_reset_state()), and
+         * spam advertises connectable because the payloads require it. An
+         * accepted link therefore sits in the single connection slot
+         * (MAX_CONNECTIONS=1) and every later ble_gap_adv_start() fails with
+         * BLE_HS_ENOMEM, because connectable advertising needs a free
+         * connection object (ble_hs_conn_can_alloc()). Spam stopped silently
+         * and permanently the first time a phone or scanner connected.
+         * Spam never wants a peer: drop the link immediately. */
+        s_advertising = false;
+        if(event->connect.status == 0) {
+            ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        }
         break;
     default:
         break;
     }
+    return 0;
+}
+
+/* Full radio teardown + btshim restore, safe from any state. Used by the
+ * normal stop path AND to undo a partial start: a failed start used to leave
+ * the controller INITED/ENABLED behind (stop() early-returns on
+ * !s_hal_started), which wedges every later BLE app -- they all require
+ * esp_bt_controller_get_status() == IDLE / host fully down and bail
+ * silently -- and loses the phone's serial link. */
+static void ble_spam_hal_radio_teardown(void) {
+    /* Same semantics as before (full Bluedroid + controller teardown from any
+     * state), now centralized in btshim with bounded status polling instead of
+     * the fixed furi_delay_ms(50) chain. */
+    bt_radio_teardown(1000);
+
+    // Restart btshim
+    Bt* bt = furi_record_open(RECORD_BT);
+    bt_start_stack(bt);
+    furi_record_close(RECORD_BT);
 }
 
 bool ble_spam_hal_have_ram(void) {
@@ -113,12 +141,17 @@ bool ble_spam_hal_start(void) {
     Bt* bt = furi_record_open(RECORD_BT);
     bt_stop_stack(bt);
     furi_record_close(RECORD_BT);
-    furi_delay_ms(100);
+    /* bt_stop_stack() is synchronous and (since the btshim teardown now also
+     * deinit's the controller) returns with the radio fully quiet; the old
+     * fixed furi_delay_ms(100) covered nothing. Bounded poll as a belt-and-
+     * braces check for the IDLE/UNINITIALIZED state the memory gate reads. */
+    bt_wait_radio_idle(500);
 
-    // Memory gate: bringing up Bluedroid needs ~64 KB internal RAM. If it fails
-    // mid-init it asserts inside ESP-IDF instead of returning an error, taking
-    // the whole device down. Check now (after freeing the serial stack) and bail
-    // cleanly if there isn't enough -- the caller returns to the menu.
+    // Memory gate: bringing up the BLE controller + NimBLE host needs ~48 KB
+    // internal RAM. If it fails mid-init it aborts inside ESP-IDF instead of
+    // returning an error, taking the whole device down. Check now (after
+    // freeing the serial stack) and bail cleanly if there isn't enough -- the
+    // caller returns to the menu.
     size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     if(free_internal < BLE_SPAM_MIN_FREE_INTERNAL) {
         ESP_LOGE(
@@ -126,41 +159,16 @@ bool ble_spam_hal_start(void) {
             "Not enough RAM for BLE spam: %u free, need >= %u",
             (unsigned)free_internal,
             (unsigned)BLE_SPAM_MIN_FREE_INTERNAL);
+        ble_spam_hal_radio_teardown();
         return false;
     }
 
-    // Init BLE controller
-    esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-    esp_err_t err = esp_bt_controller_init(&bt_cfg);
-    if(err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "controller init: %s", esp_err_to_name(err));
-        return false;
-    }
-
-    err = esp_bt_controller_enable(ESP_BT_MODE_BLE);
-    if(err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "controller enable: %s", esp_err_to_name(err));
-        return false;
-    }
-
-    // Init Bluedroid
-    esp_bluedroid_config_t bd_cfg = BT_BLUEDROID_INIT_CONFIG_DEFAULT();
-    err = esp_bluedroid_init_with_cfg(&bd_cfg);
-    if(err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "bluedroid init: %s", esp_err_to_name(err));
-        return false;
-    }
-
-    err = esp_bluedroid_enable();
-    if(err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "bluedroid enable: %s", esp_err_to_name(err));
-        return false;
-    }
-
-    // Register our GAP callback
-    err = esp_ble_gap_register_callback(spam_gap_event_handler);
-    if(err != ESP_OK) {
-        ESP_LOGE(TAG, "gap register: %s", esp_err_to_name(err));
+    // Bring up controller + NimBLE host (replaces the old controller init /
+    // bluedroid init chain). No GATT services are registered: spam only
+    // advertises.
+    if(!furi_ble_stack_start(&spam_stack_hooks, NULL)) {
+        ESP_LOGE(TAG, "BLE stack start failed");
+        ble_spam_hal_radio_teardown();
         return false;
     }
 
@@ -173,13 +181,11 @@ bool ble_spam_hal_start(void) {
     esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, ESP_PWR_LVL_P20);
 #endif
 
-    s_adv_configured = false;
     s_advertising = false;
-    s_rand_addr_pending = false;
 
-    // Set an initial random static address so that the first start_advertising()
-    // call (triggered asynchronously from ADV_DATA_RAW_SET_COMPLETE_EVT) can use
-    // BLE_ADDR_TYPE_RANDOM without falling back to an invalid zero address.
+    // Set an initial random static address so that the first advertising
+    // start can use BLE_OWN_ADDR_RANDOM without falling back to an invalid
+    // zero address.
     ble_spam_hal_set_random_addr();
 
     s_hal_started = true;
@@ -190,39 +196,26 @@ bool ble_spam_hal_start(void) {
 
 void ble_spam_hal_stop(void) {
     if(!s_hal_started) {
-        return; // nothing to tear down (idempotent — safe from scene_main on_enter)
+        /* A Tracker Scan / Walk session starts the NimBLE host directly through
+         * its own HAL and never goes through ble_spam_hal_start(), so
+         * s_hal_started stays false while the stack is up and holds ~64 KB.
+         * Hand the radio back in that case instead of leaking it for the rest of
+         * the boot. When the stack is already down this is a no-op, which is
+         * what keeps the normal idempotent path (scene_main on_enter) cheap. */
+        if(furi_ble_stack_is_up()) ble_spam_hal_radio_teardown();
+        return;
     }
     s_hal_started = false;
     ESP_LOGI(TAG, "Stopping BLE spam HAL...");
 
     // Stop advertising
     if(s_advertising) {
-        esp_ble_gap_stop_advertising();
+        ble_gap_adv_stop();
+        s_advertising = false;
         furi_delay_ms(50);
     }
 
-    // Teardown Bluedroid
-    if(esp_bluedroid_get_status() != ESP_BLUEDROID_STATUS_UNINITIALIZED) {
-        esp_bluedroid_disable();
-        furi_delay_ms(50);
-        esp_bluedroid_deinit();
-        furi_delay_ms(50);
-    }
-
-    // Teardown controller
-    if(esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE) {
-        esp_bt_controller_disable();
-        furi_delay_ms(50);
-    }
-    if(esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE) {
-        esp_bt_controller_deinit();
-        furi_delay_ms(50);
-    }
-
-    // Restart btshim
-    Bt* bt = furi_record_open(RECORD_BT);
-    bt_start_stack(bt);
-    furi_record_close(RECORD_BT);
+    ble_spam_hal_radio_teardown();
 
     ESP_LOGI(TAG, "BLE spam HAL stopped, btshim restored");
 }
@@ -230,51 +223,67 @@ void ble_spam_hal_stop(void) {
 bool ble_spam_hal_set_adv_data(const uint8_t* data, uint8_t len) {
     if(len > 31) return false;
 
-    s_adv_configured = false;
-    esp_err_t err = esp_ble_gap_config_adv_data_raw((uint8_t*)data, len);
-    if(err != ESP_OK) {
-        ESP_LOGE(TAG, "config_adv_data_raw failed: %s", esp_err_to_name(err));
+    /* NimBLE: setting the payload and starting advertising are synchronous
+     * calls (the old Bluedroid flow waited for ADV_DATA_RAW_SET_COMPLETE and
+     * started from the callback). Stop any running instance first — the
+     * controller rejects LE Set Advertising Data with Command Disallowed while
+     * advertising is enabled, and ble_gap_adv_set_data() does not guard against
+     * that itself. Trust the host's real state over the shadow flag. */
+    if(s_advertising || ble_gap_adv_active()) {
+        ble_gap_adv_stop();
+        s_advertising = false;
+    }
+
+    int rc = ble_gap_adv_set_data(data, len);
+    if(rc != 0) {
+        ESP_LOGE(TAG, "ble_gap_adv_set_data: %d", rc);
         return false;
     }
+
+    struct ble_gap_adv_params adv_params = {
+        .conn_mode = BLE_GAP_CONN_MODE_UND,   // connectable, allows pairing
+        .disc_mode = BLE_GAP_DISC_MODE_GEN,
+        .itvl_min = SPAM_ADV_ITVL_MIN,        // 20 ms
+        .itvl_max = SPAM_ADV_ITVL_MAX,        // 40 ms
+        .channel_map = BLE_GAP_ADV_DFLT_CHANNEL_MAP,
+        .filter_policy = BLE_HCI_CONN_FILT_NO_WL,
+    };
+    rc = ble_gap_adv_start(BLE_OWN_ADDR_RANDOM, NULL, BLE_HS_FOREVER,
+                           &adv_params, spam_gap_event, NULL);
+    if(rc != 0) {
+        ESP_LOGW(TAG, "ble_gap_adv_start: %d", rc);
+        return false;
+    }
+    s_advertising = true;
     return true;
 }
 
 void ble_spam_hal_stop_adv(void) {
-    if(s_advertising) {
-        esp_ble_gap_stop_advertising();
-        for(int i = 0; i < 20 && s_advertising; i++) {
-            furi_delay_ms(2);
-        }
+    /* ble_gap_adv_active() is a plain read of the host's slave state, so it
+     * cannot be stale the way the shadow flag can. Without this check a stale
+     * flag leaves advertising on, and the next set_adv_data is refused by the
+     * controller for the rest of the session. */
+    if(s_advertising || ble_gap_adv_active()) {
+        ble_gap_adv_stop();
+        s_advertising = false;
     }
+    furi_delay_ms(2);
 }
 
 void ble_spam_hal_set_random_addr(void) {
-    esp_bd_addr_t addr;
+    /* NimBLE order: val[5] is the most significant octet of the address. */
+    uint8_t addr[6];
     furi_hal_random_fill_buf(addr, 6);
     // Random static address: top two bits of MSB must be 11 (0xC0..0xFF).
-    addr[0] = (addr[0] & 0x3F) | 0xC0;
-    s_rand_addr_pending = true;
-    esp_err_t err = esp_ble_gap_set_rand_addr(addr);
-    if(err != ESP_OK) {
-        ESP_LOGW(TAG, "set_rand_addr: %s", esp_err_to_name(err));
-        s_rand_addr_pending = false;
+    addr[5] = (addr[5] & 0x3F) | 0xC0;
+    /* ble_hs_id_set_rnd writes the HCI LE_Set_Random_Address command
+     * synchronously — no event wait needed (the old code polled for
+     * SET_STATIC_RAND_ADDR_EVT). Must not be called while advertising, but
+     * the caller already stopped it (see ble_spam_hal_set_adv_data). */
+    int rc = ble_hs_id_set_rnd(addr);
+    if(rc != 0) {
+        ESP_LOGW(TAG, "ble_hs_id_set_rnd: %d", rc);
         return;
-    }
-    // Wait up to 40ms for SET_STATIC_RAND_ADDR_EVT so the subsequent
-    // start_advertising() call has a valid own-address to use.
-    for(int i = 0; i < 20 && s_rand_addr_pending; i++) {
-        furi_delay_ms(2);
-    }
-}
-
-void ble_spam_hal_set_addr(const uint8_t addr[6]) {
-    esp_bd_addr_t a;
-    memcpy(a, addr, 6);
-    // Ensure valid random static format
-    a[0] = (a[0] & 0x3F) | 0xC0;
-    esp_err_t err = esp_ble_gap_set_rand_addr(a);
-    if(err != ESP_OK) {
-        ESP_LOGW(TAG, "set_addr: %s", esp_err_to_name(err));
     }
     furi_delay_ms(2);
 }

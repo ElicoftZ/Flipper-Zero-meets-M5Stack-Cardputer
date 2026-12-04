@@ -370,11 +370,12 @@ static FuriHalInfraredTxGetDataState
         *duration = timing.duration;
         state = timing.state;
     } else {
-        // Why bother if we crash anyway?..
+        /* The stream underran (a notification, a flash write or BLE stole the
+         * worker's slot). End the signal cleanly instead of panicking: the
+         * remote has already received a truncated code, a reboot helps nobody. */
         *level = 0;
         *duration = 100;
         state = FuriHalInfraredTxGetDataStateDone;
-        furi_crash();
     }
 
     /* ESP32 port: data_callback runs from ir_tx_task (priority 15), not ISR.

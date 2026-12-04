@@ -14,6 +14,21 @@ typedef struct {
     JsEventLoopContract contract;
 } JsByteKbContext;
 
+static bool resize_buffer(struct mjs* mjs, JsByteKbContext* context, size_t size) {
+    if(size == context->buffer_size) return true;
+    void* buffer = realloc(context->buffer, size);
+    if(!buffer) {
+        mjs_prepend_errorf(mjs, MJS_OUT_OF_MEMORY, "Unable to resize input buffer");
+        return false;
+    }
+    context->buffer = buffer;
+    if(size > context->buffer_size) {
+        memset(context->buffer + context->buffer_size, 0, size - context->buffer_size);
+    }
+    context->buffer_size = size;
+    return true;
+}
+
 static mjs_val_t
     input_transformer(struct mjs* mjs, FuriSemaphore* semaphore, JsByteKbContext* context) {
     furi_check(furi_semaphore_acquire(semaphore, 0) == FuriStatusOk);
@@ -37,8 +52,10 @@ static bool header_assign(
 
 static bool
     len_assign(struct mjs* mjs, ByteInput* input, JsViewPropValue value, JsByteKbContext* context) {
-    UNUSED(mjs);
-    UNUSED(input);
+    if(value.number <= 0 || value.number > UINT8_MAX) {
+        mjs_prepend_errorf(mjs, MJS_BAD_ARGS_ERROR, "length must be between 1 and 255");
+        return false;
+    }
     size_t new_buffer_size = value.number;
     if(new_buffer_size < context->default_data_size) {
         // Avoid confusing parameters from user
@@ -46,8 +63,7 @@ static bool
             mjs, MJS_BAD_ARGS_ERROR, "length must be larger than defaultData length");
         return false;
     }
-    context->buffer_size = new_buffer_size;
-    context->buffer = realloc(context->buffer, context->buffer_size); //-V701
+    if(!resize_buffer(mjs, context, new_buffer_size)) return false;
     byte_input_set_result_callback(
         input,
         (ByteInputCallback)input_callback,
@@ -69,13 +85,15 @@ static bool default_data_assign(
     if(mjs_is_data_view(array_buf)) {
         array_buf = mjs_dataview_get_buf(mjs, array_buf);
     }
-    char* default_data = mjs_array_buf_get_ptr(mjs, array_buf, &context->default_data_size);
-    if(context->buffer_size < context->default_data_size) {
-        // Ensure buffer is large enough for defaultData
-        context->buffer_size = context->default_data_size;
-        context->buffer = realloc(context->buffer, context->buffer_size); //-V701
+    size_t size = 0;
+    char* default_data = mjs_array_buf_get_ptr(mjs, array_buf, &size);
+    if(size > UINT8_MAX) {
+        mjs_prepend_errorf(mjs, MJS_BAD_ARGS_ERROR, "defaultData exceeds 255 bytes");
+        return false;
     }
-    memcpy(context->buffer, (uint8_t*)default_data, context->default_data_size);
+    if(size > context->buffer_size && !resize_buffer(mjs, context, size)) return false;
+    context->default_data_size = size;
+    if(size) memcpy(context->buffer, default_data, size);
     if(context->buffer_size > context->default_data_size) {
         // Reset previous data after defaultData
         memset(

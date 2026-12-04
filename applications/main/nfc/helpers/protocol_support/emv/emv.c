@@ -39,6 +39,14 @@ static NfcCommand nfc_scene_read_poller_callback_emv(NfcGenericEvent event, void
             instance->nfc_device, NfcProtocolEmv, nfc_poller_get_data(instance->poller));
         view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventPollerSuccess);
         return NfcCommandStop;
+    } else if(emv_event->type == EmvPollerEventTypeReadFailed) {
+        /* Keep partial data (UID/ATQA/ATS); report the failure instead of
+         * returning Continue - that used to loop the worker forever with the
+         * card still on the reader and the popup waiting for good. */
+        nfc_device_set_data(
+            instance->nfc_device, NfcProtocolEmv, nfc_poller_get_data(instance->poller));
+        view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventCardLost);
+        return NfcCommandStop;
     }
 
     return NfcCommandContinue;

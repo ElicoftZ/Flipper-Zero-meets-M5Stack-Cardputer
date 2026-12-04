@@ -74,6 +74,14 @@ void elements_scrollbar_pos(
  */
 void elements_scrollbar(Canvas* canvas, size_t pos, size_t total);
 
+void elements_scrollbar_horizontal(
+    Canvas* canvas,
+    int32_t x,
+    int32_t y,
+    size_t width,
+    size_t pos,
+    size_t total);
+
 /** Draw rounded frame
  *
  * @param   canvas          Canvas instance
@@ -258,6 +266,16 @@ void elements_scrollable_text_line_str(
     uint8_t y,
     uint8_t width,
     const char* string,
+    size_t scroll,
+    bool ellipsis,
+    bool centered);
+
+void elements_scrollable_text_line_centered(
+    Canvas* canvas,
+    int32_t x,
+    int32_t y,
+    size_t width,
+    FuriString* string,
     size_t scroll,
     bool ellipsis,
     bool centered);

@@ -6,7 +6,8 @@ App(
     requires=["gui"],
     stack_size=16 * 1024,
     order=85,
-    icon="A_Plugins_14",
+    # Not A_Plugins_14: that glyph belongs to the Applications tile.
+    icon="A_Mp3_14",
     fap_icon="icon.png",
     fap_category="Media",
     fap_private_libs=[

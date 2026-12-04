@@ -53,16 +53,27 @@ static const DolphinDeedWeight dolphin_deed_weights[] = {
     {4, DolphinAppIr}, // DolphinDeedIrSendExt (IR via external module: 4 XP)
 };
 
+/* Daily XP budget per app. These are compared against the XP accumulated for
+ * that app today, not the number of actions. Level 2 needs 300 XP and level 3
+ * needs 1800 (LEVEL2_THRESHOLD / LEVEL3_THRESHOLD, dolphin_state.c), so the old
+ * 20 XP/action-app budget meant ~2 days of heavy use for level 2 and ~10 for
+ * level 3. Raised to 60 (Bluetooth 90, because its deeds weigh only 1-2 XP),
+ * which puts level 2 inside one real session and keeps level 3 a multi-day
+ * goal instead of a grind.
+ *
+ * HARD CEILING: dolphin_state_on_deed() computes `int8_t weight_limit =
+ * app_limit - icounter_daily_limit[app]`, so an app limit above 127 wraps
+ * negative and silently awards NOTHING. Keep every entry <= 127. */
 static uint8_t dolphin_deed_limits[] = {
-    20, // DolphinAppSubGhz
-    20, // DolphinAppRfid
-    20, // DolphinAppNfc
-    20, // DolphinAppIr
-    20, // DolphinAppIbutton
-    20, // DolphinAppBadusb
-    20, // DolphinAppPlugin
-    20, // DolphinAppWifi
-    35, // DolphinAppBluetooth (higher daily cap)
+    60, // DolphinAppSubGhz
+    60, // DolphinAppRfid
+    60, // DolphinAppNfc
+    60, // DolphinAppIr
+    60, // DolphinAppIbutton
+    60, // DolphinAppBadusb
+    60, // DolphinAppPlugin
+    60, // DolphinAppWifi
+    90, // DolphinAppBluetooth
 };
 
 _Static_assert(COUNT_OF(dolphin_deed_weights) == DolphinDeedMAX, "dolphin_deed_weights size error");

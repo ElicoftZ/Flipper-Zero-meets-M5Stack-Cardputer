@@ -5,6 +5,7 @@ App(
     entry_point="texas_holdem_app",
     requires=["gui"],
     stack_size=4 * 1024,
+    fap_icon="texas_holdem_icon.png",
     order=31,
     fap_category="Games",
 )

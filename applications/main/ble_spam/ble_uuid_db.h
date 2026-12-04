@@ -3,7 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <esp_gap_ble_api.h>
+#include "ble_types_compat.h"
 
 #define BLE_UUID_DB_DIR "/ext/ble"
 // Files loaded (each optional):

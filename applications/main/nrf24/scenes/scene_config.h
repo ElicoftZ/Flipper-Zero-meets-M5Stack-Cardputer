@@ -1,5 +1,6 @@
 ADD_SCENE(nrf24_app, menu, Menu)
 ADD_SCENE(nrf24_app, spectrum, Spectrum)
+ADD_SCENE(nrf24_app, sentinel, Sentinel)
 ADD_SCENE(nrf24_app, jam, Jam)
 ADD_SCENE(nrf24_app, jam_wifi_scan, JamWifiScan)
 ADD_SCENE(nrf24_app, jam_activity_scan, JamActivityScan)

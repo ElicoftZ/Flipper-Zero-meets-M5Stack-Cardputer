@@ -2,22 +2,86 @@
 
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <ctype.h>
 #include <time.h>
 #include <furi.h>
+#include <furi_hal_random.h>
 
-const char* const name_generator_left[] = {
-    "super",  "big",   "little", "liquid", "unknown", "cheeky",  "tricky",
-    "sneaky", "silly", "oh_my",  "quick",  "oh_no",   "quantum", "kurwa",
-    "great",  "smart", "mini",   "ultra",  "small",   "random",  "strange",
+/* Fixed list of exactly 100 names, used for suggested file names.
+ *
+ * Previously this was a random adjective/noun generator (21 left x 21 right =
+ * 441 combinations) which produced names like "super_maslina" or "kurwa_bobr".
+ * The list is now fixed and finite, and the pick advances deterministically so
+ * repeated saves get different names without any randomness. */
+
+const char* const name_generator_names[] = {
+    "Aurora",    "Badger",   "Basalt",    "Beacon",   "Birch",     "Bison",
+    "Blizzard",  "Bramble",  "Breeze",    "Canyon",   "Cedar",     "Cinder",
+    "Cobalt",    "Comet",    "Copper",    "Coral",    "Cosmos",    "Cotton",
+    "Crane",     "Crimson",  "Crystal",   "Cyclone",  "Delta",     "Dew",
+    "Dune",      "Eagle",    "Echo",      "Ember",    "Falcon",    "Fern",
+    "Fjord",     "Flint",    "Fossil",    "Fox",      "Frost",     "Galaxy",
+    "Garnet",    "Geyser",   "Glacier",   "Granite",  "Grove",     "Harbor",
+    "Hazel",     "Heron",    "Hollow",    "Indigo",   "Iris",      "Ivory",
+    "Jade",      "Jasper",   "Juniper",   "Kestrel",  "Lagoon",    "Lantern",
+    "Larch",     "Lava",     "Lily",      "Lunar",    "Lynx",      "Maple",
+    "Marlin",    "Meadow",   "Mesa",      "Meteor",   "Mistral",   "Monsoon",
+    "Moss",      "Nectar",   "Nimbus",    "North",    "Nova",      "Oak",
+    "Obsidian",  "Onyx",     "Opal",      "Orchid",   "Otter",     "Pebble",
+    "Pine",      "Plasma",   "Polaris",   "Prairie",  "Quartz",    "Quill",
+    "Raven",     "Reef",     "Ridge",     "River",    "Saffron",   "Sage",
+    "Sapphire",  "Sierra",   "Slate",     "Solstice", "Sparrow",   "Summit",
+    "Thunder",   "Tundra",   "Velvet",    "Willow",
 };
 
-const char* const name_generator_right[] = {
-    "maslina",  "sus",  "anomalija", "artefact", "bobr",   "chomik",  "sidorovich",
-    "stalker",  "kit",  "habar",     "jezyk",    "borov",  "juzyk",   "konserva",
-    "aptechka", "door", "zalaz",     "breeky",   "bunker", "pingwin", "kot",
-};
+_Static_assert(
+    COUNT_OF(name_generator_names) == 100,
+    "name list must hold exactly 100 entries");
+
+/* Name chosen in Momentum settings. Empty means "use the fixed list above".
+ * Copied rather than referenced: the caller's buffer can outlive the setting
+ * screen, and a dangling pointer here would corrupt every later file name. */
+static char name_override[32];
+static uint8_t name_next;
+static bool name_next_seeded;
+
+void name_generator_set_name(const char* name) {
+    if(name && name[0] != '\0') {
+        strncpy(name_override, name, sizeof(name_override) - 1);
+        name_override[sizeof(name_override) - 1] = '\0';
+    } else {
+        name_override[0] = '\0';
+    }
+}
+
+const char* name_generator_get_name(void) {
+    return name_override[0] != '\0' ? name_override : NULL;
+}
+
+const char* const* name_generator_get_names(size_t* count) {
+    if(count) *count = COUNT_OF(name_generator_names);
+    return name_generator_names;
+}
+
+static const char* name_generator_pick(void) {
+    if(name_override[0] != '\0') {
+        return name_override;
+    }
+    /* Start at a random offset once per boot. Without this the first capture of
+     * every session is always "Aurora" and collides with the previous session's
+     * file, because name_next is not persisted. The advance stays deterministic
+     * within a session. */
+    if(!name_next_seeded) {
+        name_next_seeded = true;
+        name_next = (uint8_t)(furi_hal_random_get() % COUNT_OF(name_generator_names));
+    }
+    const char* picked = name_generator_names[name_next % COUNT_OF(name_generator_names)];
+    name_next++;
+    return picked;
+}
 
 void name_generator_make_auto_datetime(
     char* name,
@@ -25,7 +89,7 @@ void name_generator_make_auto_datetime(
     const char* prefix,
     DateTime* custom_time) {
     /* ESP32 port: no FuriHalRtcFlagDetailedFilename flag available,
-       default to random name generation */
+       default to the fixed-name generator */
     UNUSED(custom_time);
     name_generator_make_random_prefixed(name, max_name_size, prefix);
 }
@@ -36,7 +100,7 @@ void name_generator_make_auto(char* name, size_t max_name_size, const char* pref
 
 void name_generator_make_auto_basic(char* name, size_t max_name_size, const char* prefix) {
     /* ESP32 port: no FuriHalRtcFlagDetailedFilename flag available,
-       default to random name generation */
+       default to the fixed-name generator */
     name_generator_make_random(name, max_name_size);
     UNUSED(prefix);
 }
@@ -45,17 +109,13 @@ void name_generator_make_random_prefixed(char* name, size_t max_name_size, const
     furi_check(name);
     furi_check(max_name_size);
 
-    uint8_t name_generator_left_i = rand() % COUNT_OF(name_generator_left);
-    uint8_t name_generator_right_i = rand() % COUNT_OF(name_generator_right);
-
     snprintf(
         name,
         max_name_size,
-        "%s%s%s_%s",
+        "%s%s%s",
         prefix ? prefix : "",
         prefix ? "_" : "",
-        name_generator_left[name_generator_left_i],
-        name_generator_right[name_generator_right_i]);
+        name_generator_pick());
 
     // Set first symbol to upper case
     if(islower((int)name[0])) name[0] = name[0] - 0x20;

@@ -27,6 +27,3 @@ void ble_spam_hal_stop_adv(void);
 
 /** Set a new random static BLE address. Call while advertising is stopped. */
 void ble_spam_hal_set_random_addr(void);
-
-/** Set a specific BLE address for cloning. Call while advertising is stopped. */
-void ble_spam_hal_set_addr(const uint8_t addr[6]);

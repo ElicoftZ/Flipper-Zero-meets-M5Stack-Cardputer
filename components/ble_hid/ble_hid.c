@@ -1,3 +1,20 @@
+/**
+ * @file ble_hid.c
+ * BLE HID device — ESP32 implementation on the NimBLE host
+ *
+ * Uses the esp-hidd component's NimBLE backend (nimble_hidd.c, requires
+ * CONFIG_BT_NIMBLE_HID_SERVICE), which registers the HID, DIS, BAS, GAP and
+ * GATT services itself. This module:
+ *  - brings the stack up through furi_ble_stack (services must be registered
+ *    while the GATT database is still mutable),
+ *  - configures the SMP parameters on ble_hs_cfg,
+ *  - drives connectable advertising with ble_gap_adv_start().
+ *
+ * Known behavioral change vs the Bluedroid backend: the NimBLE esp-hidd
+ * backend does not post ESP_HIDD_OUTPUT_EVENT, so ble_hid_get_led_state()
+ * always reads 0 (keyboard LED state is not tracked).
+ */
+
 #include "ble_hid.h"
 
 #include <inttypes.h>
@@ -8,17 +25,21 @@
 #include <freertos/semphr.h>
 
 #include <esp_bt.h>
-#include <esp_bt_defs.h>
-#include <esp_bt_main.h>
 #include <esp_err.h>
-#include <esp_gap_ble_api.h>
-#include <esp_gatts_api.h>
 #include <esp_hid_common.h>
 #include <esp_hidd.h>
-#include <esp_hidd_gatts.h>
 #include <esp_log.h>
 #include <esp_mac.h>
-#include <nvs_flash.h>
+
+#include <ble_stack.h>
+
+#include <host/ble_gap.h>
+#include <host/ble_hs.h>
+#include <host/ble_hs_hci.h>
+#include <host/ble_hs_id.h>
+#include <host/ble_sm.h>
+#include <host/ble_store.h>
+#include <services/gap/ble_svc_gap.h>
 
 #define TAG "ble_hid"
 
@@ -32,6 +53,9 @@
 #define BLE_HID_ADV_TYPE_NAME_FULL  0x09
 
 #define BLE_HID_KEYBOARD_KEYS_MAX 6
+
+/* Max bytes in a legacy advertising packet */
+#define BLE_HID_ADV_MAX_LEN 31
 
 typedef struct {
     uint8_t modifiers;
@@ -64,32 +88,18 @@ struct BleHid {
 };
 
 typedef struct {
-    bool initialized;
-    bool gap_registered;
-    bool gatts_registered;
-    bool hidd_started;
-    bool adv_data_pending;
-    bool rand_addr_pending;
-    bool rand_addr_enabled;
-    bool advertising_requested;
-    bool advertising;
     SemaphoreHandle_t mutex;
+    bool advertising_requested;
+    volatile bool advertising;
+    bool use_random_addr;
+    uint8_t random_addr[6];
+    uint8_t own_addr_type;
     BleHid* active;
-    esp_ble_adv_params_t adv_params;
+    uint8_t raw_adv[BLE_HID_ADV_MAX_LEN];
+    uint16_t raw_adv_len;
 } BleHidGlobalState;
 
-static BleHidGlobalState ble_hid_state = {
-    .mutex = NULL,
-    .adv_params =
-        {
-            .adv_int_min = 0x20,
-            .adv_int_max = 0x30,
-            .adv_type = ADV_TYPE_IND,
-            .own_addr_type = BLE_ADDR_TYPE_PUBLIC,
-            .channel_map = ADV_CHNL_ALL,
-            .adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
-        },
-};
+static BleHidGlobalState ble_hid_state = {0};
 
 static const uint8_t ble_hid_report_map[] = {
     0x05, 0x01,
@@ -206,24 +216,8 @@ static void ble_hid_unlock(BleHid* ble_hid) {
     }
 }
 
-static esp_ble_auth_req_t ble_hid_auth_req(bool bonding) {
-    return bonding ? ESP_LE_AUTH_REQ_SC_MITM_BOND : ESP_LE_AUTH_REQ_SC_MITM;
-}
-
-static esp_ble_io_cap_t ble_hid_io_cap(BleHidPairingMode pairing) {
-    switch(pairing) {
-    case BleHidPairingModeDisplayOnly:
-    case BleHidPairingModeInputOnly:
-        return ESP_IO_CAP_OUT;
-    case BleHidPairingModeVerifyYesNo:
-    default:
-        return ESP_IO_CAP_IO;
-    }
-}
-
 static void ble_hid_make_random_static_addr(uint8_t mac[6]) {
-    mac[0] &= 0xFE;
-    mac[0] |= 0xC0;
+    mac[5] |= 0xC0; /* top two bits: static random (NimBLE infers the type) */
 }
 
 void ble_hid_get_default_mac(uint8_t mac[6]) {
@@ -234,44 +228,6 @@ void ble_hid_get_default_mac(uint8_t mac[6]) {
 
     esp_derive_local_mac(mac, mac);
     ble_hid_make_random_static_addr(mac);
-}
-
-static bool ble_hid_try_start_advertising_locked(void) {
-    if(!ble_hid_state.active) {
-        ESP_LOGI(TAG, "adv_try skipped: no active profile");
-        return false;
-    }
-
-    if(!ble_hid_state.hidd_started || !ble_hid_state.advertising_requested ||
-       ble_hid_state.adv_data_pending || ble_hid_state.rand_addr_pending ||
-       ble_hid_state.advertising) {
-        ESP_LOGI(
-            TAG,
-            "adv_try blocked: hidd_started=%d requested=%d adv_pending=%d rand_pending=%d advertising=%d",
-            ble_hid_state.hidd_started,
-            ble_hid_state.advertising_requested,
-            ble_hid_state.adv_data_pending,
-            ble_hid_state.rand_addr_pending,
-            ble_hid_state.advertising);
-        return false;
-    }
-
-    ble_hid_state.adv_params.own_addr_type =
-        ble_hid_state.rand_addr_enabled ? BLE_ADDR_TYPE_RANDOM : BLE_ADDR_TYPE_PUBLIC;
-
-    esp_err_t err = esp_ble_gap_start_advertising(&ble_hid_state.adv_params);
-    if(err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_ble_gap_start_advertising failed: %s", esp_err_to_name(err));
-        return false;
-    }
-
-    ESP_LOGI(
-        TAG,
-        "adv_start request own_addr_type=%d name=%s",
-        ble_hid_state.adv_params.own_addr_type,
-        ble_hid_state.active->config.device_name);
-    ble_hid_state.advertising = true;
-    return true;
 }
 
 static void ble_hid_update_connection(BleHid* ble_hid, bool connected) {
@@ -288,67 +244,6 @@ static void ble_hid_update_connection(BleHid* ble_hid, bool connected) {
     if(callback) {
         callback(connected, context);
     }
-}
-
-static void ble_hid_gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
-    ble_hid_lock_global();
-
-    switch(event) {
-    case ESP_GAP_BLE_ADV_DATA_RAW_SET_COMPLETE_EVT:
-        ESP_LOGI(
-            TAG,
-            "gap event: ADV_DATA_RAW_SET_COMPLETE status=%d",
-            param->adv_data_raw_cmpl.status);
-        ble_hid_state.adv_data_pending = false;
-        ble_hid_try_start_advertising_locked();
-        break;
-    case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
-        ESP_LOGI(TAG, "gap event: ADV_DATA_SET_COMPLETE");
-        ble_hid_state.adv_data_pending = false;
-        ble_hid_try_start_advertising_locked();
-        break;
-    case ESP_GAP_BLE_SET_STATIC_RAND_ADDR_EVT:
-        ESP_LOGI(TAG, "gap event: SET_STATIC_RAND_ADDR");
-        ble_hid_state.rand_addr_pending = false;
-        ble_hid_try_start_advertising_locked();
-        break;
-    case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
-        ESP_LOGI(TAG, "gap event: ADV_START_COMPLETE status=%d", param->adv_start_cmpl.status);
-        if(param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
-            ESP_LOGE(TAG, "advertising start failed: status=%d", param->adv_start_cmpl.status);
-            ble_hid_state.advertising = false;
-        }
-        break;
-    case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
-        ESP_LOGI(TAG, "gap event: ADV_STOP_COMPLETE");
-        ble_hid_state.advertising = false;
-        break;
-    case ESP_GAP_BLE_SEC_REQ_EVT:
-        ESP_LOGI(TAG, "gap event: SEC_REQ");
-        esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr, true);
-        break;
-    case ESP_GAP_BLE_NC_REQ_EVT:
-        ESP_LOGI(TAG, "gap event: NC_REQ");
-        esp_ble_confirm_reply(param->ble_security.key_notif.bd_addr, true);
-        break;
-    case ESP_GAP_BLE_PASSKEY_NOTIF_EVT:
-        ESP_LOGI(TAG, "BLE passkey: %06" PRIu32, param->ble_security.key_notif.passkey);
-        break;
-    case ESP_GAP_BLE_AUTH_CMPL_EVT:
-        if(param->ble_security.auth_cmpl.success) {
-            ESP_LOGI(TAG, "BLE authentication complete");
-        } else {
-            ESP_LOGW(
-                TAG,
-                "BLE authentication failed: 0x%x",
-                param->ble_security.auth_cmpl.fail_reason);
-        }
-        break;
-    default:
-        break;
-    }
-
-    ble_hid_unlock_global();
 }
 
 static void ble_hid_device_event_handler(
@@ -372,10 +267,6 @@ static void ble_hid_device_event_handler(
     switch(event) {
     case ESP_HIDD_START_EVENT:
         ESP_LOGI(TAG, "hidd event: START");
-        ble_hid_lock_global();
-        ble_hid_state.hidd_started = true;
-        ble_hid_try_start_advertising_locked();
-        ble_hid_unlock_global();
         break;
     case ESP_HIDD_CONNECT_EVENT:
         ESP_LOGI(TAG, "hidd event: CONNECT");
@@ -388,10 +279,12 @@ static void ble_hid_device_event_handler(
         ESP_LOGI(TAG, "hidd event: DISCONNECT");
         ble_hid_update_connection(ble_hid, false);
         ble_hid_lock_global();
-        ble_hid_try_start_advertising_locked();
+        ble_hid_state.advertising = false;
         ble_hid_unlock_global();
         break;
     case ESP_HIDD_OUTPUT_EVENT:
+        /* Not posted by the NimBLE esp-hidd backend (kept for the Bluedroid
+         * backend shape); LED state stays 0. */
         if(data && data->output.length > 0 && data->output.data) {
             ble_hid_lock(ble_hid);
             ble_hid->led_state = data->output.data[0];
@@ -403,121 +296,27 @@ static void ble_hid_device_event_handler(
     }
 }
 
-static esp_err_t ble_hid_stack_init_once(void) {
-    esp_err_t err = ESP_OK;
-
-    if(!ble_hid_state.mutex) {
-        ble_hid_state.mutex = xSemaphoreCreateMutex();
-        if(!ble_hid_state.mutex) {
-            return ESP_ERR_NO_MEM;
-        }
+static void ble_hid_apply_security_config(const BleHidConfig* config) {
+    /* Secure Connections with MITM, like the Bluedroid setup (SC_MITM_BOND).
+     * The NimBLE host generates its own passkey/numeric comparison value —
+     * the static 123456 passkey of the Bluedroid build is not supported. */
+    switch(config->pairing) {
+    case BleHidPairingModeDisplayOnly:
+        ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_DISP_ONLY;
+        break;
+    case BleHidPairingModeInputOnly:
+        ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_KEYBOARD_ONLY;
+        break;
+    case BleHidPairingModeVerifyYesNo:
+    default:
+        ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_DISP_YES_NO;
+        break;
     }
-
-    ble_hid_lock_global();
-    if(ble_hid_state.initialized) {
-        ble_hid_unlock_global();
-        return ESP_OK;
-    }
-
-    ble_hid_unlock_global();
-
-    err = nvs_flash_init();
-    if((err == ESP_ERR_NVS_NO_FREE_PAGES) || (err == ESP_ERR_NVS_NEW_VERSION_FOUND)) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        err = nvs_flash_init();
-    }
-    if(err != ESP_OK) {
-        return err;
-    }
-
-    err = esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
-    if((err != ESP_OK) && (err != ESP_ERR_INVALID_STATE)) {
-        return err;
-    }
-
-    esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-    err = esp_bt_controller_init(&bt_cfg);
-    if((err != ESP_OK) && (err != ESP_ERR_INVALID_STATE)) {
-        return err;
-    }
-
-    err = esp_bt_controller_enable(ESP_BT_MODE_BLE);
-    if((err != ESP_OK) && (err != ESP_ERR_INVALID_STATE)) {
-        return err;
-    }
-
-    esp_bluedroid_config_t bluedroid_cfg = BT_BLUEDROID_INIT_CONFIG_DEFAULT();
-    err = esp_bluedroid_init_with_cfg(&bluedroid_cfg);
-    if((err != ESP_OK) && (err != ESP_ERR_INVALID_STATE)) {
-        return err;
-    }
-
-    err = esp_bluedroid_enable();
-    if((err != ESP_OK) && (err != ESP_ERR_INVALID_STATE)) {
-        return err;
-    }
-
-    ble_hid_lock_global();
-
-    if(!ble_hid_state.gap_registered) {
-        err = esp_ble_gap_register_callback(ble_hid_gap_event_handler);
-        if(err != ESP_OK) {
-            ble_hid_unlock_global();
-            return err;
-        }
-        ble_hid_state.gap_registered = true;
-    }
-
-    if(!ble_hid_state.gatts_registered) {
-        err = esp_ble_gatts_register_callback(esp_hidd_gatts_event_handler);
-        if(err != ESP_OK) {
-            ble_hid_unlock_global();
-            return err;
-        }
-        ble_hid_state.gatts_registered = true;
-    }
-
-    ble_hid_state.initialized = true;
-    ble_hid_unlock_global();
-
-    return ESP_OK;
-}
-
-static esp_err_t ble_hid_apply_security_config(const BleHidConfig* config) {
-    esp_ble_auth_req_t auth_req = ble_hid_auth_req(config->bonding);
-    esp_ble_io_cap_t io_cap = ble_hid_io_cap(config->pairing);
-    uint8_t init_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
-    uint8_t rsp_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
-    uint8_t key_size = 16;
-    uint32_t passkey = BLE_HID_PASSKEY_DEFAULT;
-
-    esp_err_t err = esp_ble_gap_set_security_param(ESP_BLE_SM_AUTHEN_REQ_MODE, &auth_req, 1);
-    if(err != ESP_OK) {
-        return err;
-    }
-
-    err = esp_ble_gap_set_security_param(ESP_BLE_SM_IOCAP_MODE, &io_cap, 1);
-    if(err != ESP_OK) {
-        return err;
-    }
-
-    err = esp_ble_gap_set_security_param(ESP_BLE_SM_SET_INIT_KEY, &init_key, 1);
-    if(err != ESP_OK) {
-        return err;
-    }
-
-    err = esp_ble_gap_set_security_param(ESP_BLE_SM_SET_RSP_KEY, &rsp_key, 1);
-    if(err != ESP_OK) {
-        return err;
-    }
-
-    err = esp_ble_gap_set_security_param(ESP_BLE_SM_MAX_KEY_SIZE, &key_size, 1);
-    if(err != ESP_OK) {
-        return err;
-    }
-
-    return esp_ble_gap_set_security_param(
-        ESP_BLE_SM_SET_STATIC_PASSKEY, &passkey, sizeof(passkey));
+    ble_hs_cfg.sm_bonding = config->bonding ? 1 : 0;
+    ble_hs_cfg.sm_mitm = 1;
+    ble_hs_cfg.sm_sc = 1;
+    ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
 }
 
 static bool ble_hid_append_adv_field(
@@ -526,7 +325,7 @@ static bool ble_hid_append_adv_field(
     uint8_t type,
     const void* payload,
     size_t payload_len) {
-    if(!raw_adv || !offset || ((*offset + payload_len + 2) > ESP_BLE_ADV_DATA_LEN_MAX)) {
+    if(!raw_adv || !offset || ((*offset + payload_len + 2) > BLE_HID_ADV_MAX_LEN)) {
         return false;
     }
 
@@ -540,35 +339,34 @@ static bool ble_hid_append_adv_field(
     return true;
 }
 
-static esp_err_t ble_hid_configure_advertising(const BleHidConfig* config) {
-    const uint8_t adv_flags = ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT;
+/* Build the raw advertising payload at sync time (name is known by then). */
+static void ble_hid_build_adv_data(const char* device_name) {
+    /* General discoverable, BR/EDR not supported */
+    const uint8_t adv_flags = 0x02 | 0x04;
     const uint8_t service_uuid[] = {BLE_HID_SERVICE_UUID & 0xFF, BLE_HID_SERVICE_UUID >> 8};
-    const size_t device_name_len = strlen(config->device_name);
-    uint8_t raw_adv[ESP_BLE_ADV_DATA_LEN_MAX] = {0};
+    const size_t device_name_len = strlen(device_name);
+    uint8_t raw_adv[BLE_HID_ADV_MAX_LEN] = {0};
     size_t raw_adv_len = 0;
     size_t advertised_name_len = device_name_len;
-    uint8_t name_type = BLE_HID_ADV_TYPE_NAME_FULL;
-    esp_err_t err = ESP_OK;
 
-    if(!ble_hid_append_adv_field(&raw_adv[0], &raw_adv_len, BLE_HID_ADV_TYPE_FLAGS, &adv_flags, 1)) {
-        return ESP_ERR_INVALID_SIZE;
+    if(!ble_hid_append_adv_field(raw_adv, &raw_adv_len, BLE_HID_ADV_TYPE_FLAGS, &adv_flags, 1)) {
+        return;
     }
 
     if(!ble_hid_append_adv_field(
-           &raw_adv[0], &raw_adv_len, BLE_HID_ADV_TYPE_UUID16, service_uuid, sizeof(service_uuid))) {
-        return ESP_ERR_INVALID_SIZE;
+           raw_adv, &raw_adv_len, BLE_HID_ADV_TYPE_UUID16, service_uuid, sizeof(service_uuid))) {
+        return;
     }
 
     while(advertised_name_len > 0 &&
           !ble_hid_append_adv_field(
-              &raw_adv[0],
-              &raw_adv_len,
-              (advertised_name_len == device_name_len) ? BLE_HID_ADV_TYPE_NAME_FULL :
+               raw_adv,
+               &raw_adv_len,
+               (advertised_name_len == device_name_len) ? BLE_HID_ADV_TYPE_NAME_FULL :
                                                           BLE_HID_ADV_TYPE_NAME_SHORT,
-              config->device_name,
-              advertised_name_len)) {
+               device_name,
+               advertised_name_len)) {
         advertised_name_len--;
-        name_type = BLE_HID_ADV_TYPE_NAME_SHORT;
     }
 
     if(advertised_name_len == 0) {
@@ -577,49 +375,162 @@ static esp_err_t ble_hid_configure_advertising(const BleHidConfig* config) {
 
     ESP_LOGI(
         TAG,
-        "adv_config name_len=%u adv_name_len=%u uuid=0x%04x name_type=0x%02x raw_len=%u",
+        "adv_config name_len=%u adv_name_len=%u uuid=0x%04x raw_len=%u",
         (unsigned)device_name_len,
         (unsigned)advertised_name_len,
         BLE_HID_SERVICE_UUID,
-        name_type,
         (unsigned)raw_adv_len);
 
-    err = esp_ble_gap_set_device_name(config->device_name);
+    ble_hid_lock_global();
+    memcpy(ble_hid_state.raw_adv, raw_adv, raw_adv_len);
+    ble_hid_state.raw_adv_len = raw_adv_len;
+    ble_hid_unlock_global();
+}
+
+/* The GAP event callback only tracks advertising completion; connection
+ * events come through the esp-hidd event loop (global GAP listener). */
+static int ble_hid_gap_event(struct ble_gap_event* event, void* arg) {
+    (void)arg;
+    switch(event->type) {
+    case BLE_GAP_EVENT_CONNECT:
+        if(event->connect.status != 0) {
+            /* Connection failed: advertising already stopped by the host. */
+            ble_hid_lock_global();
+            ble_hid_state.advertising = false;
+            ble_hid_unlock_global();
+        }
+        return 0;
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        ble_hid_lock_global();
+        ble_hid_state.advertising = false;
+        ble_hid_unlock_global();
+        return 0;
+    case BLE_GAP_EVENT_PASSKEY_ACTION: {
+        struct ble_sm_io pkey = {0};
+        pkey.action = event->passkey.params.action;
+        switch(pkey.action) {
+        case BLE_SM_IOACT_DISP:
+            ble_hs_hci_util_rand(&pkey.passkey, sizeof(pkey.passkey));
+            pkey.passkey %= 1000000;
+            ESP_LOGI(TAG, "passkey display: %06lu", (unsigned long)pkey.passkey);
+            break;
+        case BLE_SM_IOACT_NUMCMP:
+            /* Auto-confirm, same as the Bluedroid NC_REQ auto-accept. */
+            ESP_LOGI(
+                TAG, "numeric comparison: %06lu", (unsigned long)event->passkey.params.numcmp);
+            pkey.numcmp_accept = 1;
+            break;
+        case BLE_SM_IOACT_INPUT:
+            pkey.passkey = 0;
+            break;
+        default:
+            return 0;
+        }
+        int rc = ble_sm_inject_io(event->passkey.conn_handle, &pkey);
+        if(rc != 0) {
+            ESP_LOGE(TAG, "ble_sm_inject_io failed: %d", rc);
+        }
+        return 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+static bool ble_hid_try_start_advertising_locked(void) {
+    if(!ble_hid_state.active) {
+        return false;
+    }
+
+    if(!ble_hid_state.advertising_requested || ble_hid_state.advertising ||
+       !ble_hid_state.raw_adv_len || ble_hid_state.active->connected) {
+        return false;
+    }
+
+    struct ble_gap_adv_params adv_params = {
+        .conn_mode = BLE_GAP_CONN_MODE_UND,
+        .disc_mode = BLE_GAP_DISC_MODE_GEN,
+        /* 0x20..0x30 units of 0.625 ms — same as the Bluedroid setup */
+        .itvl_min = 0x20,
+        .itvl_max = 0x30,
+        .channel_map = BLE_GAP_ADV_DFLT_CHANNEL_MAP,
+    };
+
+    int rc = ble_gap_adv_start(
+        ble_hid_state.own_addr_type, NULL, BLE_HS_FOREVER, &adv_params, ble_hid_gap_event, NULL);
+    if(rc != 0) {
+        ESP_LOGE(TAG, "ble_gap_adv_start failed: %d", rc);
+        return false;
+    }
+
+    ble_hid_state.advertising = true;
+    return true;
+}
+
+/* ---- Stack hooks (see ble_stack.h) ---- */
+
+static int ble_hid_register_services(void* context) {
+    BleHid* ble_hid = context;
+    if(!ble_hid) return -1;
+
+    ble_hid_apply_security_config(&ble_hid->config);
+
+    /* Registers HID + DIS + BAS + GAP + GATT services. Must run while the
+     * GATT database is still mutable (before host start). Also overwrites
+     * ble_hs_cfg.sync_cb/reset_cb with its own; furi_ble_stack chains them
+     * behind its sync wrappers. */
+    esp_err_t err = esp_hidd_dev_init(
+        &ble_device_config, ESP_HID_TRANSPORT_BLE, ble_hid_device_event_handler, &ble_hid->dev);
     if(err != ESP_OK) {
-        return err;
+        ESP_LOGE(TAG, "BLE HID init failed: %s", esp_err_to_name(err));
+        return -1;
+    }
+
+    /* ble_svc_gap was initialized by the hidd backend just now; set the name. */
+    int rc = ble_svc_gap_device_name_set(ble_hid->config.device_name);
+    if(rc != 0) {
+        ESP_LOGW(TAG, "ble_svc_gap_device_name_set failed: %d", rc);
+    }
+
+    return 0;
+}
+
+static void ble_hid_on_sync(void* context) {
+    (void)context;
+
+    if(ble_hid_state.use_random_addr) {
+        uint8_t mac[6];
+        memcpy(mac, ble_hid_state.random_addr, 6);
+        ble_hid_make_random_static_addr(mac);
+        if(ble_hs_id_set_rnd(mac) == 0) {
+            ble_hid_state.own_addr_type = BLE_OWN_ADDR_RANDOM;
+        } else {
+            ESP_LOGE(TAG, "ble_hs_id_set_rnd failed");
+            ble_hid_state.own_addr_type = BLE_OWN_ADDR_PUBLIC;
+        }
+    } else {
+        ble_hid_state.own_addr_type = BLE_OWN_ADDR_PUBLIC;
     }
 
     ble_hid_lock_global();
-    ble_hid_state.adv_data_pending = true;
+    const char* name =
+        ble_hid_state.active ? ble_hid_state.active->config.device_name : "Flipper HID";
     ble_hid_unlock_global();
 
-    err = esp_ble_gap_config_adv_data_raw(raw_adv, raw_adv_len);
-    if(err != ESP_OK) {
+    ble_hid_build_adv_data(name);
+    int rc = ble_gap_adv_set_data(ble_hid_state.raw_adv, ble_hid_state.raw_adv_len);
+    if(rc != 0) {
+        ESP_LOGE(TAG, "ble_gap_adv_set_data failed: %d", rc);
         ble_hid_lock_global();
-        ble_hid_state.adv_data_pending = false;
+        ble_hid_state.raw_adv_len = 0;
         ble_hid_unlock_global();
     }
-
-    return err;
 }
 
-static esp_err_t ble_hid_set_random_address(const BleHidConfig* config) {
-    uint8_t mac[6];
-    memcpy(mac, config->mac, sizeof(mac));
-    ble_hid_make_random_static_addr(mac);
-
-    ble_hid_lock_global();
-    ble_hid_state.rand_addr_pending = true;
-    ble_hid_state.rand_addr_enabled = true;
-    ble_hid_unlock_global();
-
-    return esp_ble_gap_set_rand_addr(mac);
-}
-
-static bool ble_hid_has_custom_mac(const BleHidConfig* config) {
-    static const uint8_t zero_mac[6] = {0};
-    return memcmp(config->mac, zero_mac, sizeof(zero_mac)) != 0;
-}
+static const FuriBleStackHooks ble_hid_stack_hooks = {
+    .register_services = ble_hid_register_services,
+    .on_sync = ble_hid_on_sync,
+};
 
 static bool ble_hid_send_report(BleHid* ble_hid, uint8_t report_id, void* data, size_t length) {
     if(!ble_hid || !ble_hid->dev) {
@@ -638,10 +549,11 @@ BleHid* ble_hid_alloc(const BleHidConfig* config) {
         return NULL;
     }
 
-    esp_err_t err = ble_hid_stack_init_once();
-    if(err != ESP_OK) {
-        ESP_LOGE(TAG, "BLE stack init failed: %s", esp_err_to_name(err));
-        return NULL;
+    if(!ble_hid_state.mutex) {
+        ble_hid_state.mutex = xSemaphoreCreateMutex();
+        if(!ble_hid_state.mutex) {
+            return NULL;
+        }
     }
 
     BleHid* ble_hid = calloc(1, sizeof(BleHid));
@@ -669,8 +581,6 @@ BleHid* ble_hid_alloc(const BleHidConfig* config) {
         ble_hid->config.bonding,
         ble_hid->config.pairing);
 
-    ble_device_config.device_name = ble_hid->config.device_name;
-
     ble_hid_lock_global();
     if(ble_hid_state.active) {
         ble_hid_unlock_global();
@@ -681,36 +591,24 @@ BleHid* ble_hid_alloc(const BleHidConfig* config) {
     ble_hid_state.active = ble_hid;
     ble_hid_state.advertising = false;
     ble_hid_state.advertising_requested = false;
-    ble_hid_state.adv_data_pending = false;
-    ble_hid_state.hidd_started = false;
-    ble_hid_state.rand_addr_pending = false;
-    ble_hid_state.rand_addr_enabled = false;
-    ble_hid_unlock_global();
-
-    err = ble_hid_apply_security_config(&ble_hid->config);
-    if(err != ESP_OK) {
-        ESP_LOGE(TAG, "BLE security config failed: %s", esp_err_to_name(err));
-        goto error;
-    }
-
-    if(ble_hid_has_custom_mac(&ble_hid->config)) {
-        err = ble_hid_set_random_address(&ble_hid->config);
-        if(err != ESP_OK) {
-            ESP_LOGE(TAG, "BLE random address setup failed: %s", esp_err_to_name(err));
-            goto error;
+    ble_hid_state.raw_adv_len = 0;
+    ble_hid_state.use_random_addr = false;
+    {
+        static const uint8_t zero_mac[6] = {0};
+        if(memcmp(config->mac, zero_mac, 6) != 0) {
+            ble_hid_state.use_random_addr = true;
+            memcpy(ble_hid_state.random_addr, config->mac, 6);
         }
     }
+    ble_hid_unlock_global();
 
-    err = ble_hid_configure_advertising(&ble_hid->config);
-    if(err != ESP_OK) {
-        ESP_LOGE(TAG, "BLE advertising config failed: %s", esp_err_to_name(err));
-        goto error;
-    }
+    ble_device_config.device_name = ble_hid->config.device_name;
 
-    err = esp_hidd_dev_init(
-        &ble_device_config, ESP_HID_TRANSPORT_BLE, ble_hid_device_event_handler, &ble_hid->dev);
-    if(err != ESP_OK) {
-        ESP_LOGE(TAG, "BLE HID init failed: %s", esp_err_to_name(err));
+    /* Bring up controller + NimBLE host and register the HID services.
+     * The heap gate (BT_MIN_FREE_INTERNAL) must already have been checked by
+     * the BT service before reaching here. */
+    if(!furi_ble_stack_start(&ble_hid_stack_hooks, ble_hid)) {
+        ESP_LOGE(TAG, "BLE stack start failed");
         goto error;
     }
 
@@ -726,6 +624,7 @@ error:
     if(ble_hid->mutex) {
         vSemaphoreDelete(ble_hid->mutex);
     }
+
     free(ble_hid);
     return NULL;
 }
@@ -737,11 +636,10 @@ void ble_hid_free(BleHid* ble_hid) {
 
     ble_hid_lock_global();
     if(ble_hid_state.advertising) {
-        esp_ble_gap_stop_advertising();
+        ble_gap_adv_stop();
         ble_hid_state.advertising = false;
     }
     ble_hid_state.advertising_requested = false;
-    ble_hid_state.hidd_started = false;
     if(ble_hid_state.active == ble_hid) {
         ble_hid_state.active = NULL;
     }
@@ -1001,7 +899,7 @@ void ble_hid_stop_advertising(void) {
     ESP_LOGI(TAG, "stop_advertising requested");
     ble_hid_state.advertising_requested = false;
     if(ble_hid_state.advertising) {
-        esp_ble_gap_stop_advertising();
+        ble_gap_adv_stop();
         ble_hid_state.advertising = false;
     }
     ble_hid_unlock_global();
@@ -1011,8 +909,8 @@ bool ble_hid_is_advertising(void) {
     bool advertising = false;
 
     ble_hid_lock_global();
-    advertising = ble_hid_state.advertising_requested && ble_hid_state.active != NULL &&
-                  !ble_hid_state.active->connected;
+    advertising = ble_hid_state.advertising_requested && ble_hid_state.advertising &&
+                  ble_hid_state.active != NULL && !ble_hid_state.active->connected;
     ble_hid_unlock_global();
 
     return advertising;
@@ -1029,35 +927,16 @@ bool ble_hid_is_active(void) {
 }
 
 bool ble_hid_remove_pairing(void) {
-    if(!ble_hid_state.initialized) {
-        return false;
-    }
-
-    int device_count = esp_ble_get_bond_device_num();
-    if(device_count <= 0) {
-        return true;
-    }
-
-    esp_ble_bond_dev_t* devices = calloc(device_count, sizeof(esp_ble_bond_dev_t));
-    if(!devices) {
-        return false;
-    }
-
-    int requested = device_count;
-    esp_err_t err = esp_ble_get_bond_device_list(&requested, devices);
-    if(err != ESP_OK) {
-        free(devices);
-        return false;
-    }
-
+    /* Remove all bonds known to the NimBLE store (NVS-persisted). */
+    ble_addr_t peers[8];
+    int num_peers = 0;
+    int rc = ble_store_util_bonded_peers(peers, &num_peers, 8);
+    if(rc != 0 || num_peers <= 0) return true;
     bool success = true;
-    for(int i = 0; i < requested; i++) {
-        err = esp_ble_remove_bond_device(devices[i].bd_addr);
-        if(err != ESP_OK) {
+    for(int i = 0; i < num_peers; i++) {
+        if(ble_gap_unpair(&peers[i]) != 0) {
             success = false;
         }
     }
-
-    free(devices);
     return success;
 }

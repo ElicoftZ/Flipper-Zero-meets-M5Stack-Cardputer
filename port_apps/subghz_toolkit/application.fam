@@ -1,0 +1,21 @@
+App(
+    appid="subghz_toolkit",
+    name="SubGHz Toolkit",
+    apptype=FlipperAppType.MENUEXTERNAL,
+    entry_point="subghz_toolkit_app",
+    stack_size=8 * 1024,
+    icon="A_Sub1ghz_14",
+    order=53,
+    requires=[
+        "gui",
+        "storage",
+        "notification",
+        "subghz",
+    ],
+    fap_icon="subghz_toolkit.png",
+    fap_category="Sub-GHz",
+    fap_author="RocketGod",
+    fap_weburl="https://betaskynet.com",
+    fap_version=(1, 0),
+    fap_description="Inspect SubGhz protocols and decrypt KeeLoq manufacturer codes",
+)

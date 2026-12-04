@@ -26,7 +26,11 @@
 static Storage* s_lc_storage = NULL;
 static File* s_lc_file = NULL;
 static WlanCredEntry s_lc_scratch[LC_SCRATCH]; // Drain-Puffer (GUI-Stack ist knapp → static)
-static WlanCredEntry s_lc_snap[WLAN_CRED_RING_SIZE];
+/* The snapshot array is ~6 KB (WLAN_CRED_RING_SIZE * sizeof(WlanCredEntry)).
+ * As a file-scope static it stayed resident in internal .bss for the entire
+ * firmware lifetime, even with the MiTM scene never opened. Only this scene
+ * touches it, so it is allocated on enter and returned to the heap on disarm. */
+static WlanCredEntry* s_lc_snap;
 static bool s_lc_active; // true wenn Monitor läuft (sonst Fehlerbildschirm)
 static uint16_t s_lc_restoring_ticks; // > 0 während "Restoring..."-Overlay nach Back-Press
 
@@ -183,6 +187,9 @@ static void lc_show_error(WlanApp* app, const char* msg) {
 // Fallback) aus on_exit gerufen. Idempotent — ein zweiter Aufruf ist no-op.
 static bool lc_disarm_and_restore(WlanApp* app) {
     if(!s_lc_active) return false;
+    /* Clear the flag first: the tick handler stops reading the snapshot the
+     * moment it drops, so the buffer can go back to the heap right away. */
+    s_lc_active = false;
     lc_close_csv();
     wlan_cred_sniff_set_armed(app->cred_sniff, false);
     wlan_html_inject_set_armed(false);
@@ -190,7 +197,8 @@ static bool lc_disarm_and_restore(WlanApp* app) {
     lc_disarm_monitor(app);
     bool restore_triggered =
         wlan_netcut_apply(app->netcut, app->devices, (uint8_t)app->device_count);
-    s_lc_active = false;
+    free(s_lc_snap);
+    s_lc_snap = NULL;
     return restore_triggered;
 }
 
@@ -221,6 +229,15 @@ void wlan_app_scene_live_creds_on_enter(void* context) {
     /* Bring up the ~15 KB credential sniffer now (deferred at app start so
      * esp_wifi_init had room — see wlan_app.c). */
     if(!wlan_app_ensure_cred_sniff(app)) {
+        lc_disarm_monitor(app);
+        lc_show_error(app, "Out of memory");
+        return;
+    }
+
+    /* Reclaim any leftover from a previous visit before re-allocating. */
+    free(s_lc_snap);
+    s_lc_snap = malloc(sizeof(WlanCredEntry) * WLAN_CRED_RING_SIZE);
+    if(!s_lc_snap) {
         lc_disarm_monitor(app);
         lc_show_error(app, "Out of memory");
         return;
@@ -293,9 +310,11 @@ bool wlan_app_scene_live_creds_on_event(void* context, SceneManagerEvent event) 
                     for(uint32_t i = 0; i < n; i++) lc_write_csv(&s_lc_scratch[i]);
                 }
             } while(n == LC_SCRATCH);
-            uint32_t m =
-                wlan_cred_sniff_snapshot(app->cred_sniff, s_lc_snap, WLAN_CRED_RING_SIZE);
-            wlan_live_creds_view_set_entries(app->live_creds_view_obj, s_lc_snap, m);
+            if(s_lc_snap) {
+                uint32_t m =
+                    wlan_cred_sniff_snapshot(app->cred_sniff, s_lc_snap, WLAN_CRED_RING_SIZE);
+                wlan_live_creds_view_set_entries(app->live_creds_view_obj, s_lc_snap, m);
+            }
         }
     }
     return false;
