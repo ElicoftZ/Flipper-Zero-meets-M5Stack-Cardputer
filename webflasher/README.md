@@ -83,6 +83,29 @@ build. To enable it, deploy the Worker, then set both values in
 GitHub Pages only serves the static UI. The build service is a separate Worker
 (or equivalent runner) because Pages cannot run ESP-IDF builds or hold secrets.
 
+## Custom builds on GitHub Actions
+
+When the Worker isn't configured, the planner still produces a ready-to-run
+GitHub Actions command for your current selection (the **Copy GitHub Actions
+command** button on the build card).
+
+- **Web UI:** repo → **Actions** → *Build Cardputer-ADV firmware* → **Run
+  workflow** → set `apps` (comma-separated optional app IDs, empty = full
+  profile) and optional `label`.
+- **CLI:** `gh workflow run build.yml -f apps="subghz,nfc" -f label=my-build`
+  (run it from the repo with `gh auth login`; dispatch requires write access).
+- The workflow exports the selection as `FLIPPER_APPS`; `fam_config.py` keeps
+  every required service, adds dependency apps (XRemote → Infrared, …) and
+  rejects unknown or board-unavailable IDs before compiling.
+- The artifact contains the flat staging files plus
+  `<board>-merged.bin`, the full 8 MiB image at `0x0` for browser or
+  `esptool` flashing.
+
+The page is static, so it cannot start a private workflow itself. On a private
+repo, the raw Beta URL and Pages site are not anonymously readable: dispatch the
+workflow yourself, download the artifact while signed in, or attach the merged
+image to a public Release.
+
 ## Requirements
 - **Chrome or Edge on desktop** (Web Serial isn't in Firefox/Safari or mobile).
 - Must be served over **HTTPS** (GitHub Pages is HTTPS) or `http://localhost`.
