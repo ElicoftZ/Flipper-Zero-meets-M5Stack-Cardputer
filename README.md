@@ -10,7 +10,7 @@ Fill the form in [https://tally.so/r/Z92aMz]
 **V2.0:** ![Progress](https://progress-bar.xyz/78)
 
  - Current Version: 
-v2.0 Beta Closed Source on M5Burner 
+v2.0 Beta 3 Closed Source on M5Burner and Github
 > Note from Devleoper: I dont want that any will get crash if i missed Fatal bug.
 
 ## Discord [NEW SERVER IN LINK] 
