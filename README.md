@@ -16,7 +16,7 @@ v2.0 Beta Closed Source on M5Burner
 ## Discord [NEW SERVER IN LINK] 
 
 Join the [Flipper Zero meets Cardputer Adv - Discord](https://discord.gg/FYBMDFmWRQ) [NEW&FIXED] for support, releases, and announcements.
-
+to get updates 
 ## Supported Hardware
 
 ![M5Stack Cardputer](pic1.png)
