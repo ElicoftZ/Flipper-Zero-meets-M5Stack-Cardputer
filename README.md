@@ -11,7 +11,7 @@ Fill the form in [https://tally.so/r/Z92aMz]
 
  - Current Version: 
 v2.0 Beta 3 Closed Source on M5Burner and Github
-> Note from Devleoper: I dont want that any will get crash if i missed Fatal bug.
+https://github.com/ElicoftZ/Flipper-Zero-meets-M5Stack-Cardputer/releases/tag/v.2.0beta
 
 ## Discord [NEW SERVER IN LINK] 
 
