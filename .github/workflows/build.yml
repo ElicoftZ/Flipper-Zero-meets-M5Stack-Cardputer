@@ -91,6 +91,11 @@ jobs:
           echo "IDF_PATH=$IDF_PATH"
           idf.py --version
 
+      - name: Install icon generator dependency (Pillow)
+        run: |
+          source ~/esp/esp-idf/export.sh
+          python -m pip install --quiet --disable-pip-version-check pillow
+
       - name: Build
         env:
           FLIPPER_APPS: ${{ github.event.inputs.apps }}
