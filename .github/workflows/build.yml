@@ -135,7 +135,9 @@ jobs:
             -e "s/__FLASH_SIZE__/${FLASH_SIZE}/g" \
             tools/flash_windows.bat > "$STAGE/flash_windows.bat"
 
-          # Full merged image (bootloader + partition table + app) for browser flashing
+          # Full merged image (bootloader + partition table + app) for browser flashing.
+          # This step runs in a fresh shell, so re-source ESP-IDF for esptool.
+          source ~/esp/esp-idf/export.sh
           if python -m esptool --chip "$CHIP" merge_bin \
             -o "$STAGE/${BOARD}-merged.bin" \
             --flash_mode dio --flash_freq 80m --flash_size "$FLASH_SIZE" \
