@@ -257,6 +257,13 @@ python winbuild.py build --board cardputer
 ./build.sh --board cardputer --build-only
 ```
 
+The merged image is written automatically (`Flipper-<board>-merged.bin`); no manual
+`esptool merge_bin` step is needed. CI publishes the Beta files as well: after every
+push to `Main`, the *Publish Beta artifacts* job regenerates
+`Beta_Firmware/Flipper-universal-merged.bin` and `sdcard.zip`, then commits them back
+with `[skip ci]`. The web flasher therefore always serves the current build, with no
+manual copy step anywhere.
+
 ---
 
 ## How to Install (Step-by-Step)
@@ -274,7 +281,10 @@ You can flash the pre-compiled merged binary directly to your Cardputer:
 ### Step 2: Prepare the MicroSD Card
 The firmware requires specific asset files to run Flipper Zero apps:
 1. Format a MicroSD card to **FAT32**.
-2. Download the **`sdcard.zip`** starter pack.
+2. Download the **`sdcard.zip`** starter pack. It is generated from
+   `sd_card_build/` plus `sdcard/asset_packs/` by `tools/make_sdcard_zip.py` and is
+   refreshed automatically on every `Main` build, so the release asset and the
+   checked-in archive stay in sync without hand assembly.
 3. Extract the ZIP contents directly to the root directory of your MicroSD card.
 4. Insert the card into your Cardputer's SD slot.
 

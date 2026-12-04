@@ -7,7 +7,8 @@ Flow: **Connect** → pick the serial port → choose **Beta** or **Stable** →
 log + progress bar → *"Flash successful"*.
 
 - **Beta** pulls the merged image straight from `Beta_Firmware/Flipper-universal-merged.bin`
-  on the `Main` branch (raw GitHub URL).
+  on the `Main` branch (raw GitHub URL). That file is refreshed automatically by
+  the build workflow after every push to `Main` — no manual copy step.
 - **Stable** pulls the first `.bin` asset from the repo's **latest GitHub Release**.
   (If you haven't published a release yet, Stable shows a friendly "use Beta" message.)
 

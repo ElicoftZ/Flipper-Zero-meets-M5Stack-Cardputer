@@ -166,3 +166,64 @@ jobs:
           # Users unzip and immediately run flash_linux.sh or flash_windows.bat.
           path: artifact_staging/
           retention-days: 30
+
+  # Publish the Beta files the web flasher fetches so a Main build never needs a
+  # manual copy step. The commit carries [skip ci] so this workflow does not loop.
+  publish-beta:
+    name: Publish Beta artifacts
+    if: github.event_name == 'push' && github.ref == 'refs/heads/Main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Main
+        uses: actions/checkout@v4
+        with:
+          ref: Main
+          fetch-depth: 0
+
+      - name: Download ADV firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: flipper-cardputer-adv
+          path: beta
+
+      - name: Refresh Beta image and SD pack
+        run: |
+          set -euo pipefail
+          if [ ! -f "beta/m5stack_cardputer_adv-merged.bin" ]; then
+            echo "::error::ADV artifact does not contain m5stack_cardputer_adv-merged.bin"
+            find beta -maxdepth 2 -type f | head -40
+            exit 1
+          fi
+          cp beta/m5stack_cardputer_adv-merged.bin Beta_Firmware/Flipper-universal-merged.bin
+          python3 tools/make_sdcard_zip.py sdcard.zip
+          rm -rf beta
+
+      - name: Commit Beta refresh
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Beta_Firmware/Flipper-universal-merged.bin sdcard.zip
+          if git diff --cached --quiet; then
+            echo "Beta artifacts already up to date."
+            exit 0
+          fi
+          git commit -m "beta: refresh firmware image and SD pack [skip ci]" \
+            -m "Automated publish from the build workflow: the merged ADV image and the deterministic sdcard.zip are regenerated from source on every Main build, so the web flasher never depends on a manual copy step." \
+            -m "Co-authored-by: Codex <267193182+codex@users.noreply.github.com>" \
+            -m "Co-authored-by: OpenCode <219766164+opencode-agent[bot]@users.noreply.github.com>" \
+            -m "Co-authored-by: DeepSeek <noreply@deepseek.com>" \
+            -m "Co-authored-by: GLM <service@zhipuai.cn>"
+          for attempt in 1 2 3; do
+            if git pull --rebase --autostash origin Main && git push origin HEAD:Main; then
+              exit 0
+            fi
+            echo "Push attempt $attempt failed; retrying..."
+            sleep 5
+          done
+          echo "::error::Could not push the refreshed Beta artifacts after 3 attempts."
+          exit 1
