@@ -6,9 +6,13 @@ it uses **Web Serial + esptool-js** to flash directly from a Chromium browser.
 Flow: **Connect** → pick the serial port → choose **Beta** or **Stable** → watch the
 log + progress bar → *"Flash successful"*.
 
-- **Beta** pulls the merged image straight from `Beta_Firmware/Flipper-universal-merged.bin`
-  on the `Main` branch (raw GitHub URL). That file is refreshed automatically by
-  the build workflow after every push to `Main` — no manual copy step.
+- **Beta** pulls `firmware/Flipper-universal-merged.bin` from this same Pages
+  site (deployed from `Beta_Firmware/Flipper-universal-merged.bin`), so flashing
+  needs only github.io — not raw.githubusercontent.com, the GitHub API, or an
+  account. The raw URL is kept only as a fallback for local previews.
+- **Local .bin** lets you pick a merged image already on this PC and flash it via
+  the same flow — useful when GitHub is unreachable or you built the image
+  yourself.
 - **Stable** pulls the first `.bin` asset from the repo's **latest GitHub Release**.
   (If you haven't published a release yet, Stable shows a friendly "use Beta" message.)
 

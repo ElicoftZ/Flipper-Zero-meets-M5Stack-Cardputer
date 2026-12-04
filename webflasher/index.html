@@ -188,7 +188,12 @@
           <span class="tag">📦</span>
           <span><b>Stable</b><small>Latest published GitHub Release — tested build.</small></span>
         </button>
+        <button class="choice local" id="btn-local">
+          <span class="tag">💾</span>
+          <span><b>Local .bin</b><small>Pick a merged image you already have on this PC — no GitHub access needed.</small></span>
+        </button>
       </div>
+      <input type="file" id="local-bin" accept=".bin" hidden>
       <button id="btn-plan-connected" class="primary">Plan a custom image</button>
     </section>
 
@@ -351,7 +356,11 @@ import {
 // --- config: point at THIS repo (branch = Main) ---
 const REPO = "ElicoftZ/Flipper-Zero-meets-M5Stack-Cardputer";
 const BRANCH = "Main";
-const BETA_BIN = `https://raw.githubusercontent.com/${REPO}/${BRANCH}/Beta_Firmware/Flipper-universal-merged.bin`;
+// Beta is served from this same Pages site (deploy-pages copies Beta_Firmware/
+// into the site), so flashing does not need raw.githubusercontent.com or the
+// GitHub API. The raw URL remains as a fallback for local previews.
+const BETA_BIN = "./firmware/Flipper-universal-merged.bin";
+const BETA_RAW = `https://raw.githubusercontent.com/${REPO}/${BRANCH}/Beta_Firmware/Flipper-universal-merged.bin`;
 const RELEASES_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 const FLASH_OFFSET = 0; // merged image (bootloader+partition+app) starts at 0x0
 
@@ -1115,8 +1124,19 @@ $("btn-connect").onclick = async () => {
 // ---- 2. choose -> 3. flash ----
 $("btn-beta").onclick   = () => startFlash("Beta", () => resolveBeta());
 $("btn-stable").onclick = () => startFlash("Stable", () => resolveStable());
+$("btn-local").onclick  = () => $("local-bin").click();
+$("local-bin").onchange = () => {
+  const file = $("local-bin").files[0];
+  if (file) startFlash("Local .bin", () => ({ name: file.name, buffer: file.arrayBuffer() }));
+};
 
-async function resolveBeta(){ return { url: BETA_BIN, name: "Beta (Beta_Firmware)" }; }
+async function resolveBeta(){
+  try {
+    const probe = await fetch(BETA_BIN, { method: "HEAD", cache: "no-store" });
+    if (probe.ok) return { url: BETA_BIN, name: "Beta — same-site merged image" };
+  } catch {}
+  return { url: BETA_RAW, name: "Beta — GitHub raw fallback" };
+}
 
 async function resolveStable(){
   const r = await fetch(RELEASES_API, { headers: { "Accept": "application/vnd.github+json" } });
@@ -1141,13 +1161,19 @@ async function startFlash(label, resolver){
   $("fwname").textContent = label + " firmware";
   try {
     fs.textContent = "Locating " + label + " firmware…";
-    const { url, name } = await resolver();
-    $("fwname").textContent = name;
-    logLine("Downloading: " + url + "\n");
-    const resp = await fetch(url);
-    if (!resp.ok) throw new Error("Download failed (" + resp.status + ").");
-    const buf = await resp.arrayBuffer();
-    logLine("Downloaded " + (buf.byteLength/1024/1024).toFixed(2) + " MB\n");
+    const resolved = await resolver();
+    $("fwname").textContent = resolved.name;
+    let buf;
+    if (resolved.buffer) {
+      logLine("Reading local file: " + resolved.name + "\n");
+      buf = await resolved.buffer;
+    } else {
+      logLine("Downloading: " + resolved.url + "\n");
+      const resp = await fetch(resolved.url);
+      if (!resp.ok) throw new Error("Download failed (" + resp.status + ").");
+      buf = await resp.arrayBuffer();
+    }
+    logLine("Image: " + (buf.byteLength/1024/1024).toFixed(2) + " MB\n");
     const data = toBinaryString(buf);
 
     fs.textContent = "Flashing… do not unplug.";

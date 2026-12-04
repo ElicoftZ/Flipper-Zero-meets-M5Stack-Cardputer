@@ -10,6 +10,7 @@ on:
     branches: [Main]
     paths:
       - "webflasher/**"
+      - "Beta_Firmware/**"
       - ".github/workflows/deploy-pages.yml"
   workflow_dispatch:
 
@@ -29,17 +30,28 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Checkout (only the flasher)
+      - name: Checkout (flasher + Beta firmware)
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
-          sparse-checkout: webflasher
+          sparse-checkout: |
+            webflasher
+            Beta_Firmware
       - name: Configure Pages
         uses: actions/configure-pages@v5
-      - name: Upload webflasher as the site
+      - name: Stage site (flasher + same-origin firmware)
+        run: |
+          set -euo pipefail
+          rm -rf site
+          mkdir -p site/firmware
+          cp -r webflasher/. site/
+          cp Beta_Firmware/Flipper-universal-merged.bin site/firmware/Flipper-universal-merged.bin
+          ls -lh site/firmware
+
+      - name: Upload site
         uses: actions/upload-pages-artifact@v3
         with:
-          path: webflasher
+          path: site
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

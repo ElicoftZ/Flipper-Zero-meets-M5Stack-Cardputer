@@ -272,6 +272,10 @@ manual copy step anywhere.
 You can flash the pre-compiled merged binary directly to your Cardputer:
 1. Connect your M5Stack Cardputer to your PC using a USB-C cable.
 2. Download the latest `Flipper-cardputer_adv-merged.bin` (or build it yourself).
+   If you don't want to install esptool, open the web flasher on its github.io site
+   (Chrome/Edge, USB connected) and choose **Beta** — it now fetches the image from
+   the same site — or **Local .bin** and pick the downloaded file. Both use Web
+   Serial and need no GitHub account.
 3. Use `esptool.py` to write the image directly to the flash offset `0x0`:
    ```powershell
    esptool.py --chip esp32s3 -b 460800 write_flash 0x0 Flipper-cardputer_adv-merged.bin
