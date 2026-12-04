@@ -1,10 +1,11 @@
 name: Build Flipper ESP32 Variants
 
 on:
+  # Default branch here is Main (capital M); GitHub filters are case-sensitive.
   push:
-    branches: [main, master]
+    branches: [Main, main, master]
   pull_request:
-    branches: [main, master]
+    branches: [Main, main, master]
   workflow_dispatch:
     inputs:
       apps:
