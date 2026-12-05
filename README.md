@@ -212,7 +212,7 @@ esptool.py --chip esp32s3 -b 460800 write_flash 0x0 Flipper-cardputer_adv-merged
 Most applications require database and asset files on an SD card. 
 1. Format a MicroSD card to **FAT32**.
 2. Download the SD card files from the releases section or use the starter files:
-   [sdcard.zip](https://github.com/Sor3nt/Flipper-Zero-ESP32-Port/releases/download/v1.1.5/sdcard.zip)
+   [sdcard.zip](https://github.com/ElicoftZ/Flipper-Zero-meets-M5Stack-Cardputer/releases/download/v.2.0beta/sdcard.zip)
 3. Extract the contents directly to the root of the MicroSD card **OR** sdcard folder in root and place inside of **sdcard** folder [Must put folder name sdcard] and insert it into your Cardputer.
 
 
@@ -261,10 +261,8 @@ The merged image is written automatically (`Flipper-<board>-merged.bin`); no man
 `esptool merge_bin` step is needed. CI publishes the Beta files as well: after every
 push to `Main`, the *Publish Beta artifacts* job regenerates
 `Beta_Firmware/Flipper-universal-merged.bin` and `sdcard.zip`, then commits them back
-back to `Main`. The firmware workflow ignores those two paths, so the commit does not
-start another build; the Pages workflow republishes the flasher when the build workflow
-completes, so the new image is live without any manual step.
-The web flasher therefore always serves the current build, with no manual copy step anywhere.
+with `[skip ci]`. The web flasher therefore always serves the current build, with no
+manual copy step anywhere.
 
 ---
 
@@ -315,6 +313,7 @@ The firmware requires specific asset files to run Flipper Zero apps:
 
 ## Credits
 
+* **[Next-Flip](https://github.com/Next-Flip/Momentum-Firmware)
 * **[Sor3nt](https://github.com/Sor3nt/Flipper-Zero-ESP32-Port)** for the original Flipper Zero port for ESP32.
 * **[0xhalloween](https://github.com/0xhalloween/Flipper-Zero-ESP32-ADV)** for adding the M5Stack Cardputer support.
 * **Flipper Devices Inc.** for the original firmware and application framework.
