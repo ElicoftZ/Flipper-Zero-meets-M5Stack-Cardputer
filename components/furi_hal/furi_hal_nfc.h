@@ -553,6 +553,13 @@ bool furi_hal_nfc_pn532_mf_is_authed(void);
  */
 void furi_hal_nfc_pn532_mf_deauth(void);
 
+/**
+ * @brief Whether the active front-end performs Mifare Classic auth natively
+ * (PN532-class chips that manage Crypto1 inside the chip and cannot relay
+ * raw Crypto1 frames with custom parity).
+ */
+bool furi_hal_nfc_uses_native_mf_auth(void);
+
 #ifdef __cplusplus
 }
 #endif

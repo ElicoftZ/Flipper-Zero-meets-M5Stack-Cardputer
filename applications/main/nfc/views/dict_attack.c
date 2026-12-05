@@ -120,10 +120,16 @@ static void dict_attack_draw_mf_classic(Canvas* canvas, DictAttackViewModel* m) 
                             (float)(m->dict_keys_current) / (float)(m->dict_keys_total);
         if(m->dict_keys_current == 0) {
             // Cause when people see 0 they think it's broken
-            snprintf(draw_str, sizeof(draw_str), "%d/%zu", 1, m->dict_keys_total);
+            /* %u, not %zu: CONFIG_NEWLIB_NANO_FORMAT has no C99 'z' length
+             * modifier, %zu renders as the literal text "zu". */
+            snprintf(draw_str, sizeof(draw_str), "%d/%u", 1, (unsigned)m->dict_keys_total);
         } else {
             snprintf(
-                draw_str, sizeof(draw_str), "%zu/%zu", m->dict_keys_current, m->dict_keys_total);
+                draw_str,
+                sizeof(draw_str),
+                "%u/%u",
+                (unsigned)m->dict_keys_current,
+                (unsigned)m->dict_keys_total);
         }
     }
     if(dict_progress > 1.0f) {
@@ -154,9 +160,14 @@ static void dict_attack_draw_mf_ultralight_c(Canvas* canvas, DictAttackViewModel
     float dict_progress =
         m->dict_keys_total == 0 ? 0 : (float)(m->dict_keys_current) / (float)(m->dict_keys_total);
     if(m->dict_keys_current == 0) {
-        snprintf(draw_str, sizeof(draw_str), "%d/%zu", 1, m->dict_keys_total);
+        snprintf(draw_str, sizeof(draw_str), "%d/%u", 1, (unsigned)m->dict_keys_total);
     } else {
-        snprintf(draw_str, sizeof(draw_str), "%zu/%zu", m->dict_keys_current, m->dict_keys_total);
+        snprintf(
+            draw_str,
+            sizeof(draw_str),
+            "%u/%u",
+            (unsigned)m->dict_keys_current,
+            (unsigned)m->dict_keys_total);
     }
     if(dict_progress > 1.0f) {
         dict_progress = 1.0f;

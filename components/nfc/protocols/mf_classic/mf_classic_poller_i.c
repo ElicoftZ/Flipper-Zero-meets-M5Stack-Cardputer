@@ -152,8 +152,20 @@ MfClassicError mf_classic_poller_auth_common(
                 }
                 break;
             }
+            /* Chips that authenticate natively (PN532) cannot relay raw
+             * Crypto1 frames: the standard-auth fallback below can never
+             * succeed on them. In the dictionary attack this fallback ran
+             * for every wrong key - one full PN532 exchange plus WARN logs
+             * per key attempt. The failed native auth already invalidated
+             * the target cache (the card returns to IDLE after a failed
+             * auth), so the poller re-activates for the next key exactly as
+             * before. Report the failure and stop here. */
+            if(furi_hal_nfc_uses_native_mf_auth()) {
+                ret = MfClassicErrorAuth;
+                break;
+            }
             /* If PN532 auth fails, fall through to standard auth attempt */
-            FURI_LOG_W(TAG, "PN532 native auth failed, trying standard auth");
+            FURI_LOG_D(TAG, "PN532 native auth failed, trying standard auth");
         }
 
         MfClassicNt nt = {};

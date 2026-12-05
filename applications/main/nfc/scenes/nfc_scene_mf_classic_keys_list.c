@@ -11,6 +11,13 @@ void nfc_scene_mf_classic_keys_list_submenu_callback(void* context, uint32_t ind
 void nfc_scene_mf_classic_keys_list_on_enter(void* context) {
     NfcApp* instance = context;
 
+    /* This scene owns the dict: a sub-scene (delete) may have used it while
+     * we stayed on the stack. Free the previous instance before re-allocing
+     * so re-entry after the delete flow can neither leak nor double-free. */
+    if(instance->mf_user_dict) {
+        mf_user_dict_free(instance->mf_user_dict);
+        instance->mf_user_dict = NULL;
+    }
     instance->mf_user_dict = mf_user_dict_alloc(NFC_SCENE_MF_CLASSIC_KEYS_LIST_MAX);
 
     submenu_set_header(instance->submenu, "Select key to delete:");
@@ -39,6 +46,7 @@ bool nfc_scene_mf_classic_keys_list_on_event(void* context, SceneManagerEvent ev
         scene_manager_next_scene(instance->scene_manager, NfcSceneMfClassicKeysDelete);
     } else if(event.type == SceneManagerEventTypeBack) {
         mf_user_dict_free(instance->mf_user_dict);
+        instance->mf_user_dict = NULL;
     }
 
     return consumed;
@@ -47,5 +55,12 @@ bool nfc_scene_mf_classic_keys_list_on_event(void* context, SceneManagerEvent ev
 void nfc_scene_mf_classic_keys_list_on_exit(void* context) {
     NfcApp* instance = context;
 
+    /* Guarded: the Back handler already frees and NULLs, and the delete
+     * sub-scene used to free the same pointer again (double free -> heap
+     * corruption -> reboot on the next allocation, often at app exit). */
+    if(instance->mf_user_dict) {
+        mf_user_dict_free(instance->mf_user_dict);
+        instance->mf_user_dict = NULL;
+    }
     submenu_reset(instance->submenu);
 }

@@ -2500,7 +2500,9 @@ FuriHalNfcError furi_hal_nfc_iso14443a_poller_trx_short_frame(FuriHalNfcaShortFr
         pn532_rx_buf[0] = pn532_target_atqa[0];
         pn532_rx_buf[1] = pn532_target_atqa[1];
         pn532_rx_bits = 16;
-        FURI_LOG_I(TAG, "REQA cache hit (target=%u ATQA=%02X%02X)",
+        /* Fires once per card activation - inside the dictionary attack
+         * that is once per key attempt, so keep it debug-only. */
+        FURI_LOG_D(TAG, "REQA cache hit (target=%u ATQA=%02X%02X)",
             pn532_target_number, pn532_target_atqa[0], pn532_target_atqa[1]);
         if(nfc_event_flags)
             furi_event_flag_set(nfc_event_flags,
@@ -2510,11 +2512,10 @@ FuriHalNfcError furi_hal_nfc_iso14443a_poller_trx_short_frame(FuriHalNfcaShortFr
 
     FuriHalNfcError err = pn532_iso14443a_poll_target(1000);
 
-    /* Bounded scan-attempt diagnostics: one INFO line per REQA attempt. The
-     * scanner issues at most a few per second, and success is also reported by
-     * the helper, so this only adds the "no card" case that used to be silent
-     * at the configured INFO log level. */
-    FURI_LOG_I(TAG, "InListPassiveTarget attempt: %s (err=%d)",
+    /* Fires once per card activation - inside the dictionary attack that is
+     * once per key attempt, so keep it debug-only (each INFO line busy-waits
+     * the ROM UART at ~87 us per character on this board). */
+    FURI_LOG_D(TAG, "InListPassiveTarget attempt: %s (err=%d)",
         err == FuriHalNfcErrorNone ? "target found" : "no target", (int)err);
 
     if(err == FuriHalNfcErrorNone) {
@@ -2837,9 +2838,22 @@ FuriHalNfcError furi_hal_nfc_pn532_mf_auth(
         return FuriHalNfcErrorNone;
     }
 
-    FURI_LOG_W(TAG, "MF auth FAILED: block=%d err=%d status=%02X",
+    /* Per-attempt log: the dictionary attack lands here for every wrong key,
+     * and each log line busy-waits the ROM UART at ~87 us per character. Keep
+     * it debug-only so INFO builds don't pay milliseconds per key. */
+    FURI_LOG_D(TAG, "MF auth FAILED: block=%d err=%d status=%02X",
         block_num, (int)err, resp_len > 0 ? resp[0] : 0xFF);
     pn532_mf_authed = false;
+    /* A failed MIFARE authentication returns the card to IDLE: it answers
+     * REQA again but not the next InDataExchange. Invalidate the cached
+     * target (same rule as the InDataExchange error path below) so the
+     * poller re-activates for the next key instead of failing on a stale
+     * session. */
+    pn532_target_number = 0;
+    pn532_iso_dep_active = false;
+    pn532_iso_dep_mode = false;
+    pn532_cached_ats_len = 0;
+    pn532_target_uid_len = 0;
     return FuriHalNfcErrorCommunication;
 }
 
@@ -2849,6 +2863,10 @@ bool furi_hal_nfc_pn532_mf_is_authed(void) {
 
 void furi_hal_nfc_pn532_mf_deauth(void) {
     pn532_mf_authed = false;
+}
+
+bool furi_hal_nfc_uses_native_mf_auth(void) {
+    return nfc_backend == NfcBackendPn532I2c;
 }
 
 #else /* !BOARD_HAS_NFC */
@@ -2928,5 +2946,6 @@ FuriHalNfcError furi_hal_nfc_pn532_mf_auth(uint8_t b, const uint8_t* k, uint8_t 
 }
 bool furi_hal_nfc_pn532_mf_is_authed(void) { return false; }
 void furi_hal_nfc_pn532_mf_deauth(void) {}
+bool furi_hal_nfc_uses_native_mf_auth(void) { return false; }
 
 #endif /* BOARD_HAS_NFC */

@@ -48,6 +48,10 @@ struct Nfc {
     NfcConfigurationState config_state;
     NfcMode mode;
     bool hal_acquired;
+    /* Set by nfc_stop()/nfc_free(). Poller handlers can block for up to a
+     * transaction timeout, so the worker checks this flag between handler
+     * invocations instead of relying on the state field alone. */
+    volatile bool stop_requested;
 
     uint32_t fdt_listen_fc;
     uint32_t mask_rx_time_fc;
@@ -118,6 +122,13 @@ static int32_t nfc_worker_listener(void* context) {
     instance->state = NfcStateRunning;
 
     furi_hal_nfc_event_start();
+
+    /* nfc_start() resets the flag, but abort/stop may have raced the thread
+     * start; never enter an infinite event wait after a stop request. */
+    if(instance->stop_requested) {
+        instance->config_state = NfcConfigurationStateIdle;
+        return 0;
+    }
 
     NfcEventData event_data = {};
     event_data.buffer = bit_buffer_alloc(NFC_MAX_BUFFER_SIZE);
@@ -257,6 +268,9 @@ static int32_t nfc_worker_poller(void* context) {
 
     bool exit = false;
     while(!exit) {
+        if(instance->stop_requested) {
+            instance->poller_state = NfcPollerStateStop;
+        }
         exit = nfc_worker_poller_state_handlers[instance->poller_state](instance);
     }
 
@@ -277,6 +291,7 @@ Nfc* nfc_alloc(void) {
     Nfc* instance = malloc(sizeof(Nfc));
     if(!instance) return NULL; /* out of RAM */
     instance->hal_acquired = false;
+    instance->stop_requested = false;
     instance->state = NfcStateIdle;
     instance->comm_state = NfcCommStateIdle;
     instance->config_state = NfcConfigurationStateIdle;
@@ -296,9 +311,21 @@ Nfc* nfc_alloc(void) {
 
 void nfc_free(Nfc* instance) {
     furi_check(instance);
-    furi_check(instance->state == NfcStateIdle);
 
+    /* App teardown must never abort: a scene that left the worker running
+     * (or a stop that raced the worker's first tick) used to hit the
+     * furi_check below and reboot the board on app exit. Shut the worker
+     * down cleanly instead. */
     if(instance->worker_thread) {
+        instance->stop_requested = true;
+        if(instance->mode == NfcModeListener) {
+            furi_hal_nfc_abort();
+        }
+        /* The worker can be running even if a start/stop race left the state
+         * field behind; joining here prevents it from touching this instance
+         * after free. Handler runs are bounded, so the join terminates. */
+        furi_thread_join(instance->worker_thread);
+        instance->state = NfcStateIdle;
         furi_thread_free(instance->worker_thread);
     }
 
@@ -361,6 +388,7 @@ void nfc_start(Nfc* instance, NfcEventCallback callback, void* context) {
 
     instance->callback = callback;
     instance->context = context;
+    instance->stop_requested = false;
     if(!instance->worker_thread) {
         instance->worker_thread = furi_thread_alloc_ex(
             "NfcWorker", 8 * 1024, nfc_worker_poller, instance);
@@ -384,7 +412,19 @@ void nfc_start(Nfc* instance, NfcEventCallback callback, void* context) {
 
 void nfc_stop(Nfc* instance) {
     furi_check(instance);
-    furi_check(instance->state == NfcStateRunning);
+
+    /* Tolerate stop on a worker that never reached Running: the worker is
+     * created lazily on first start and only the worker thread itself sets
+     * state to Running, so a stop issued before its first tick (or after an
+     * out-of-RAM start failure) used to abort here and reboot the board.
+     * Still ask the worker to stop and join it, otherwise the thread would
+     * keep running against a torn-down scene. */
+    if(!instance->worker_thread) {
+        instance->state = NfcStateIdle;
+        return;
+    }
+
+    instance->stop_requested = true;
 
     if(instance->mode == NfcModeListener) {
         furi_hal_nfc_abort();

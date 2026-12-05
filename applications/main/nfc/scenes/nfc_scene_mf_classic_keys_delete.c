@@ -72,6 +72,9 @@ bool nfc_scene_mf_classic_keys_delete_on_event(void* context, SceneManagerEvent 
 void nfc_scene_mf_classic_keys_delete_on_exit(void* context) {
     NfcApp* instance = context;
 
-    mf_user_dict_free(instance->mf_user_dict);
+    /* The keys-list scene owns mf_user_dict (it frees it on Back/exit and
+     * re-allocs on re-enter). Freeing it here too double-freed the same
+     * pointer whenever this scene was left after the list had already
+     * released it. */
     widget_reset(instance->widget);
 }
