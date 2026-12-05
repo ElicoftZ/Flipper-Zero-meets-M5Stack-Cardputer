@@ -2,7 +2,6 @@
 #include <furi.h>
 #include <furi_hal_usb_hid.h>
 #include <gui/elements.h>
-#include <RGB_LED_icons.h>
 
 struct RgbLedDefault{
     View* view;
