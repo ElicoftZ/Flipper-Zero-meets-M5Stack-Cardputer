@@ -261,8 +261,9 @@ The merged image is written automatically (`Flipper-<board>-merged.bin`); no man
 `esptool merge_bin` step is needed. CI publishes the Beta files as well: after every
 push to `Main`, the *Publish Beta artifacts* job regenerates
 `Beta_Firmware/Flipper-universal-merged.bin` and `sdcard.zip`, then commits them back
-with `[skip ci]`. The web flasher therefore always serves the current build, with no
-manual copy step anywhere.
+back to `Main`. The firmware workflow ignores those two paths, so the commit does not
+start another build, while the Pages workflow redeploys the flasher with the new image.
+The web flasher therefore always serves the current build, with no manual copy step anywhere.
 
 ---
 

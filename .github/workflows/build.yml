@@ -4,6 +4,12 @@ on:
   # Default branch here is Main (capital M); GitHub filters are case-sensitive.
   push:
     branches: [Main, main, master]
+    # The publish-beta job commits these two files after a successful build.
+    # Ignore them here so that commit does not start another firmware build;
+    # deploy-pages still rebuilds the site (its paths include Beta_Firmware/).
+    paths-ignore:
+      - "Beta_Firmware/**"
+      - "sdcard.zip"
   pull_request:
     branches: [Main, main, master]
   workflow_dispatch:
@@ -176,7 +182,9 @@ jobs:
           retention-days: 30
 
   # Publish the Beta files the web flasher fetches so a Main build never needs a
-  # manual copy step. The commit carries [skip ci] so this workflow does not loop.
+  # manual copy step. The commit must not carry [skip ci]: that would also skip
+  # the Pages deploy. build.yml ignores Beta_Firmware/** and sdcard.zip instead,
+  # while deploy-pages.yml rebuilds the site from the new files.
   publish-beta:
     name: Publish Beta artifacts
     if: github.event_name == 'push' && github.ref == 'refs/heads/Main'
@@ -220,7 +228,7 @@ jobs:
             echo "Beta artifacts already up to date."
             exit 0
           fi
-          git commit -m "beta: refresh firmware image and SD pack [skip ci]" \
+          git commit -m "beta: refresh firmware image and SD pack" \
             -m "Automated publish from the build workflow: the merged ADV image and the deterministic sdcard.zip are regenerated from source on every Main build, so the web flasher never depends on a manual copy step." \
             -m "Co-authored-by: Codex <267193182+codex@users.noreply.github.com>" \
             -m "Co-authored-by: OpenCode <219766164+opencode-agent[bot]@users.noreply.github.com>" \
