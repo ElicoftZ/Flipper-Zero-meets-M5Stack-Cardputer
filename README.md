@@ -262,7 +262,8 @@ The merged image is written automatically (`Flipper-<board>-merged.bin`); no man
 push to `Main`, the *Publish Beta artifacts* job regenerates
 `Beta_Firmware/Flipper-universal-merged.bin` and `sdcard.zip`, then commits them back
 back to `Main`. The firmware workflow ignores those two paths, so the commit does not
-start another build, while the Pages workflow redeploys the flasher with the new image.
+start another build; the Pages workflow republishes the flasher when the build workflow
+completes, so the new image is live without any manual step.
 The web flasher therefore always serves the current build, with no manual copy step anywhere.
 
 ---

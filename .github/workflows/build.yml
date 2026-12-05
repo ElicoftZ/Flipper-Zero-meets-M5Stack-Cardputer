@@ -182,9 +182,9 @@ jobs:
           retention-days: 30
 
   # Publish the Beta files the web flasher fetches so a Main build never needs a
-  # manual copy step. The commit must not carry [skip ci]: that would also skip
-  # the Pages deploy. build.yml ignores Beta_Firmware/** and sdcard.zip instead,
-  # while deploy-pages.yml rebuilds the site from the new files.
+  # manual copy step. This commit is pushed with the workflow token, so it cannot
+  # trigger push workflows at all; deploy-pages.yml listens for this workflow's
+  # completion (workflow_run) and republishes the site from the new files.
   publish-beta:
     name: Publish Beta artifacts
     if: github.event_name == 'push' && github.ref == 'refs/heads/Main'

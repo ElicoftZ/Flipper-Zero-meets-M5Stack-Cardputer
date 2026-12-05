@@ -12,6 +12,13 @@ on:
       - "webflasher/**"
       - "Beta_Firmware/**"
       - ".github/workflows/deploy-pages.yml"
+  # The Beta refresh is committed with the workflow token, and such pushes
+  # never trigger workflows (GitHub suppresses them to avoid loops). Deploy
+  # when the firmware build that published the Beta image finishes instead.
+  workflow_run:
+    workflows: ["Build Flipper ESP32 Variants"]
+    types: [completed]
+    branches: [Main]
   workflow_dispatch:
 
 permissions:
@@ -25,6 +32,9 @@ concurrency:
 
 jobs:
   deploy:
+    # workflow_run also fires for failed builds; never publish a half-built
+    # tree (the Beta image then still points at the previous good build).
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
