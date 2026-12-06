@@ -10,7 +10,7 @@ Fill the form in [https://tally.so/r/Z92aMz]
 **V2.0:** ![Progress](https://progress-bar.xyz/81)
 
  - Current Version: 
-v2.0 Beta 3 Closed Source on M5Burner and Github
+v2.0 Beta 3 on M5Burner and Github
 https://github.com/ElicoftZ/Flipper-Zero-meets-M5Stack-Cardputer/releases/tag/v.2.0beta
 
 ## Discord [NEW SERVER IN LINK] 
