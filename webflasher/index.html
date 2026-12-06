@@ -182,7 +182,7 @@
       <div class="choices">
         <button class="choice beta" id="btn-beta">
           <span class="tag">🧪</span>
-          <span><b>Beta</b><small>Latest build from the Beta_Firmware folder — newest features, may be rough.</small></span>
+          <span><b>Current build</b><small>Built from Main by CI and served from this site — newest features, may be rough.</small></span>
         </button>
         <button class="choice stable" id="btn-stable">
           <span class="tag">📦</span>
@@ -356,11 +356,12 @@ import {
 // --- config: point at THIS repo (branch = Main) ---
 const REPO = "ElicoftZ/Flipper-Zero-meets-M5Stack-Cardputer";
 const BRANCH = "Main";
-// Beta is served from this same Pages site (deploy-pages copies Beta_Firmware/
-// into the site), so flashing does not need raw.githubusercontent.com or the
-// GitHub API. The raw URL remains as a fallback for local previews.
+// The current build is served from this same Pages site: the deploy workflow
+// downloads the ADV build artifact and copies the merged image to
+// ./firmware/Flipper-universal-merged.bin. No firmware binary is committed to
+// the repository, so flashing never needs raw.githubusercontent.com.
 const BETA_BIN = "./firmware/Flipper-universal-merged.bin";
-const BETA_RAW = `https://raw.githubusercontent.com/${REPO}/${BRANCH}/Beta_Firmware/Flipper-universal-merged.bin`;
+const BETA_RAW = BETA_BIN;
 const RELEASES_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 const FLASH_OFFSET = 0; // merged image (bootloader+partition+app) starts at 0x0
 

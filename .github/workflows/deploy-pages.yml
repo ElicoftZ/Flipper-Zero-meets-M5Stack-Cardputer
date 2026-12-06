@@ -1,8 +1,10 @@
 name: Deploy web flasher to Pages
 
-# The default "Deploy from a branch" Pages mode tries to Jekyll-build and deploy the
-# WHOLE firmware repo (~500 MB), which fails at the deploy step. This workflow
-# publishes ONLY the webflasher/ folder, so the site is tiny and deploys reliably.
+# Publishes ONLY the webflasher/ folder. No firmware binary is committed to the
+# repository: this workflow downloads the ADV build artifact from the newest
+# successful build run and stages the merged image as
+# /firmware/Flipper-universal-merged.bin, so the flasher still serves the
+# current build same-origin (no raw.githubusercontent.com).
 # Requires: repo Settings -> Pages -> Source = "GitHub Actions".
 
 on:
@@ -10,11 +12,8 @@ on:
     branches: [Main]
     paths:
       - "webflasher/**"
-      - "Beta_Firmware/**"
       - ".github/workflows/deploy-pages.yml"
-  # The Beta refresh is committed with the workflow token, and such pushes
-  # never trigger workflows (GitHub suppresses them to avoid loops). Deploy
-  # when the firmware build that published the Beta image finishes instead.
+  # Fires when the firmware build finishes; artifact download needs its run id.
   workflow_run:
     workflows: ["Build Flipper ESP32 Variants"]
     types: [completed]
@@ -23,6 +22,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
   pages: write
   id-token: write
 
@@ -32,36 +32,70 @@ concurrency:
 
 jobs:
   deploy:
-    # workflow_run also fires for failed builds; never publish a half-built
-    # tree (the Beta image then still points at the previous good build).
+    # workflow_run also fires for failed builds; never publish a half-built tree.
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Checkout (flasher + Beta firmware)
+      - name: Checkout flasher
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
-          sparse-checkout: |
-            webflasher
-            Beta_Firmware
+          sparse-checkout: webflasher
+
+      - name: Resolve build run
+        id: build-run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_run" ]; then
+            run_id="${{ github.event.workflow_run.id }}"
+          else
+            run_id=$(gh api \
+              "repos/${{ github.repository }}/actions/workflows/build.yml/runs?branch=Main&status=success&per_page=1" \
+              --jq '.workflow_runs[0].id')
+          fi
+          if [ -z "${run_id:-}" ] || [ "${run_id}" = "null" ]; then
+            echo "::error::No successful build run found for Main."
+            exit 1
+          fi
+          echo "Resolved build run ${run_id}"
+          echo "id=${run_id}" >> "$GITHUB_OUTPUT"
+
+      - name: Download ADV firmware artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: flipper-cardputer-adv
+          run-id: ${{ steps.build-run.outputs.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: fw
+
       - name: Configure Pages
         uses: actions/configure-pages@v5
+
       - name: Stage site (flasher + same-origin firmware)
         run: |
           set -euo pipefail
           rm -rf site
           mkdir -p site/firmware
           cp -r webflasher/. site/
-          cp Beta_Firmware/Flipper-universal-merged.bin site/firmware/Flipper-universal-merged.bin
+          src="fw/m5stack_cardputer_adv-merged.bin"
+          if [ ! -f "${src}" ]; then
+            echo "::error::ADV artifact does not contain ${src}"
+            find fw -maxdepth 2 -type f | head -40
+            exit 1
+          fi
+          cp "${src}" site/firmware/Flipper-universal-merged.bin
           ls -lh site/firmware
 
       - name: Upload site
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

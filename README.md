@@ -19,7 +19,7 @@ Join the [Flipper Zero meets Cardputer Adv - Discord](https://discord.gg/FYBMDFm
 to get updates 
 ## Supported Hardware
 
-![M5Stack Cardputer](pic1.png)
+![M5Stack Cardputer](docs/img/pic1.png)
 
 | Feature | M5Stack Cardputer (Standard) | M5Stack Cardputer ADV |
 |---|---|---|
@@ -34,10 +34,10 @@ to get updates
 | **RGB LED** | — | WS2812 (GPIO 21) |
 | **SD Card Slot** | Yes (SPI3) | Yes (SPI3) |
 
-> ⚠️ M5Stack Cardputer is available, ONLY IN BETA_FIRMWARE
+> Build target `m5stack_cardputer` is supported by both build scripts.
 
 
-![M5Stack Cardputer Side](pic2.png)
+![M5Stack Cardputer Side](docs/img/pic2.png)
 
 ---
 # **Frequent Question**
@@ -46,7 +46,7 @@ to get updates
 - Set up **[SD Card](https://github.com/ElicoftZ/Flipper-Zero-meets-M5Stack-Cardputer#setup-sd-card)**
 ## Where to get the files?
  - Answer:
- ![SD Card](pic4.png)
+ ![SD Card](docs/img/pic4.png)
 ## There is Custom Qflipper?
 - Answer: Yes, But its just UI tweak.  You can use standard Qflipper. 
 link: [QPuter](https://github.com/Adam-neeeds-help/QPuter) Thanks to Adam for make custom Qflipper.
@@ -216,7 +216,7 @@ Most applications require database and asset files on an SD card.
 3. Extract the contents directly to the root of the MicroSD card **OR** sdcard folder in root and place inside of **sdcard** folder [Must put folder name sdcard] and insert it into your Cardputer.
 
 
-![SD Folder](pic3.png)
+![SD Folder](docs/img/pic3.png)
 ---
 
 ## Building from Source
@@ -258,11 +258,20 @@ python winbuild.py build --board cardputer
 ```
 
 The merged image is written automatically (`Flipper-<board>-merged.bin`); no manual
-`esptool merge_bin` step is needed. CI publishes the Beta files as well: after every
-push to `Main`, the *Publish Beta artifacts* job regenerates
-`Beta_Firmware/Flipper-universal-merged.bin` and `sdcard.zip`, then commits them back
-with `[skip ci]`. The web flasher therefore always serves the current build, with no
-manual copy step anywhere.
+`esptool merge_bin` step is needed.
+
+No firmware binary or SD archive is committed to this repository. CI builds them on
+every push to `Main` and publishes them as **workflow artifacts**
+(*Actions -> Build Flipper ESP32 Variants -> latest run*):
+
+| Artifact | Contents |
+|---|---|
+| `flipper-cardputer-adv` | app + bootloader + partition table, flash scripts, `m5stack_cardputer_adv-merged.bin`, `sdcard.zip` |
+| `flipper-cardputer` | same set for the standard Cardputer |
+
+The Pages workflow downloads the ADV artifact from the successful build and copies the
+merged image next to the web flasher, so the flasher still serves the current build
+same-origin with no manual copy step.
 
 ---
 
@@ -271,10 +280,11 @@ manual copy step anywhere.
 ### Step 1: Flash the Firmware
 You can flash the pre-compiled merged binary directly to your Cardputer:
 1. Connect your M5Stack Cardputer to your PC using a USB-C cable.
-2. Download the latest `Flipper-cardputer_adv-merged.bin` (or build it yourself).
+2. Download the latest `m5stack_cardputer_adv-merged.bin` from the Actions artifact
+   (or build it yourself).
    If you don't want to install esptool, open the web flasher on its github.io site
-   (Chrome/Edge, USB connected) and choose **Beta** — it now fetches the image from
-   the same site — or **Local .bin** and pick the downloaded file. Both use Web
+   (Chrome/Edge, USB connected) and choose **Current build** — it fetches the image
+   from the same site — or **Local .bin** and pick the downloaded file. Both use Web
    Serial and need no GitHub account.
 3. Use `esptool.py` to write the image directly to the flash offset `0x0`:
    ```powershell
@@ -285,10 +295,10 @@ You can flash the pre-compiled merged binary directly to your Cardputer:
 ### Step 2: Prepare the MicroSD Card
 The firmware requires specific asset files to run Flipper Zero apps:
 1. Format a MicroSD card to **FAT32**.
-2. Download the **`sdcard.zip`** starter pack. It is generated from
-   `sd_card_build/` plus `sdcard/asset_packs/` by `tools/make_sdcard_zip.py` and is
-   refreshed automatically on every `Main` build, so the release asset and the
-   checked-in archive stay in sync without hand assembly.
+2. Download the **`sdcard.zip`** starter pack from the `flipper-cardputer-adv`
+   workflow artifact. It is generated from `sd_card_build/` plus
+   `sdcard/asset_packs/` by `tools/make_sdcard_zip.py` and rebuilt on every `Main`
+   build, so it always matches the source tree.
 3. Extract the ZIP contents directly to the root directory of your MicroSD card.
 4. Insert the card into your Cardputer's SD slot.
 

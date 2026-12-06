@@ -51,3 +51,13 @@ build_stream_log.txt
 Elicoftz-SD-Card.zip
 build_wd2/
 build_wd2*.log
+
+# ---------------------------------------------------------------------------
+# Generated firmware images, archives and CI staging are never committed.
+# They are published as workflow artifacts (see .github/workflows/build.yml).
+# ---------------------------------------------------------------------------
+/Beta_Firmware/
+/firmware/
+/artifact_staging/
+/sdcard.zip
+*.exe
