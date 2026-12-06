@@ -18,6 +18,8 @@
 
 #define TAG "Wardriving"
 
+_Static_assert(sizeof(WardrivingApp) == 840, "TEMP size probe");
+
 /* The radios themselves live in wardriving_radio_wifi.c,
  * wardriving_radio_ble.c and wardriving_radio_subghz.c. This file only
  * owns the UI, the CSV logs, the worker loop and the session policy. */
@@ -68,6 +70,43 @@ void wd_mac_str(char* out, const uint8_t* mac) {
     snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
+/* The receiver flags a fix as valid as soon as a GGA sentence carries a fix
+ * quality, but only RMC has coordinates: until it arrives the position is 0/0,
+ * which is not a place anyone recorded from. */
+bool wd_gps_fix(FuriHalGpsFix* fix) {
+    if(!furi_hal_gps_get_fix(fix)) return false;
+    return fix->latitude != 0.0 || fix->longitude != 0.0;
+}
+
+/* Integer fixed point rather than %f: exact rounding of the last decimal
+ * without depending on the nano float formatter. */
+void wd_fmt_coord(char* out, size_t len, double deg) {
+    /* Micro-degrees: +-180.000000 fits in int32 with room to spare. */
+    int32_t micro = (int32_t)(deg * 1000000.0 + (deg >= 0.0 ? 0.5 : -0.5));
+    const bool neg = micro < 0;
+    if(neg) micro = -micro;
+    snprintf(
+        out,
+        len,
+        "%s%ld.%06ld",
+        neg ? "-" : "",
+        (long)(micro / 1000000),
+        (long)(micro % 1000000));
+}
+
+void wd_fmt_alt(char* out, size_t len, float altitude_m) {
+    int32_t decimeters = (int32_t)(altitude_m * 10.0f + (altitude_m >= 0.0f ? 0.5f : -0.5f));
+    const bool neg = decimeters < 0;
+    if(neg) decimeters = -decimeters;
+    snprintf(
+        out,
+        len,
+        "%s%ld.%01ld",
+        neg ? "-" : "",
+        (long)(decimeters / 10),
+        (long)(decimeters % 10));
+}
+
 void wd_set_error(WardrivingApp* app, const char* fmt, ...) {
     char text[32];
     va_list args;
@@ -83,6 +122,20 @@ void wd_set_error(WardrivingApp* app, const char* fmt, ...) {
             m->error_until = until;
         },
         true);
+}
+
+/* A radio module may have set a specific reason (WiFi OOM, RAM low, ...)
+ * right before returning false. Keep that line instead of overwriting it with
+ * the generic session error. */
+static void wd_set_error_fallback(WardrivingApp* app, const char* text) {
+    bool have;
+    uint32_t now = furi_get_tick();
+    with_view_model(
+        app->view,
+        WardrivingModel * m,
+        { have = (m->error[0] != 0) && m->error_until && now < m->error_until; },
+        false);
+    if(!have) wd_set_error(app, "%s", text);
 }
 
 void wd_csv_wifi(WardrivingApp* app, const char* line) {
@@ -136,7 +189,7 @@ static bool wd_open_csv(WardrivingApp* app, bool with_sg) {
         snprintf(spath, sizeof(spath), WD_DIR "/%s_sg.csv", base);
         sg = storage_file_alloc(app->storage);
         if(sg && storage_file_open(sg, spath, FSAM_WRITE, FSOM_CREATE_ALWAYS)) {
-            const char* shdr = "timestamp,freq_hz,rssi\n";
+            const char* shdr = "timestamp,freq_hz,rssi,latitude,longitude\n";
             storage_file_write(sg, shdr, strlen(shdr));
         } else {
             if(sg) storage_file_free(sg);
@@ -223,6 +276,18 @@ static void wd_session_stop(WardrivingApp* app) {
     app->active_mask = 0;
     app->deed_awarded = 0; /* a new session can earn again */
     wd_led_update(app);
+    /* The receiver belongs to the session, not to the radio slices, so rows
+     * from all three radios are logged against the same position. */
+    furi_hal_gps_deinit();
+}
+
+/* Only the Cap LoRa carries the ATGM336H. On any other board the receiver
+ * pins are the CC1101 CSN/GDO0 or the U219 band switch, and a UART on them
+ * would take those lines away from the Sub-GHz radio. */
+static void wd_gps_start(void) {
+    if(furi_hal_subghz_is_lora()) {
+        furi_hal_gps_init();
+    }
 }
 
 /* All mode rotates Wi-Fi -> BLE -> Sub-GHz. The three never run together:
@@ -306,13 +371,17 @@ static void wd_session_start(WardrivingApp* app) {
     if(app->active_mask == 0) {
         wd_session_stop(app);
         wd_close_csv(app);
-        wd_set_error(app, "radio start failed");
+        wd_set_error_fallback(app, "radio start failed");
         return;
     }
 
     app->recording = true;
     app->slice_idx = 0;
     app->slice_tick = furi_get_tick();
+    /* After the first radio is up: Wi-Fi gates its bring-up on free internal
+     * heap, and the receiver's ~4 KB must not be what tips it under. A start
+     * that fails just leaves the rows without a position. */
+    wd_gps_start();
 }
 
 /* All mode: exactly one radio runs at a time and the radio is handed over
@@ -348,12 +417,13 @@ static void wd_all_start(WardrivingApp* app) {
     if(!app->active_mask) {
         wd_session_stop(app);
         wd_close_csv(app);
-        wd_set_error(app, "no radio available");
+        wd_set_error_fallback(app, "no radio available");
         return;
     }
 
     app->recording = true;
     app->slice_tick = furi_get_tick();
+    wd_gps_start(); /* same heap-gate ordering as wd_session_start */
 }
 
 /* Moves All mode to the next radio. Worker context only. */
@@ -373,12 +443,12 @@ static void wd_slice_advance(WardrivingApp* app) {
             return;
         }
         /* Failed or absent: report and keep rotating rather than dying. */
-        wd_set_error(app, r == WD_RADIO_SG ? "Sub-GHz absent" : "radio start failed");
+        wd_set_error_fallback(app, r == WD_RADIO_SG ? "Sub-GHz absent" : "radio start failed");
     }
 
     wd_session_stop(app);
     wd_close_csv(app);
-    wd_set_error(app, "no radio available");
+    wd_set_error_fallback(app, "no radio available");
 }
 
 /* ------------------------------------------------------------------ */
@@ -393,6 +463,8 @@ static int32_t wd_worker(void* context) {
     int ui_rssi = 0;
     bool ui_rec = false, ui_err = false;
     uint8_t ui_mode = 0xFF, ui_active = 0xFF, ui_avail = 0xFF;
+    uint8_t ui_gps_sats = 0xFF;
+    bool ui_gps_fix = false;
 
     while(!app->stop) {
         uint32_t now = furi_get_tick();
@@ -450,11 +522,15 @@ static int32_t wd_worker(void* context) {
             last_ui = now ? now : 1;
             wd_led_update(app); /* cheap: only writes when the radio changes */
             bool err_before = ui_err;
+            FuriHalGpsFix gps;
+            const bool gps_fix = wd_gps_fix(&gps);
+            const uint8_t gps_sats = gps_fix ? gps.satellites : 0;
             bool changed = (ui_wifi != app->wifi_count) || (ui_ble != app->ble_count) ||
                            (ui_sg != app->sg_count) || (ui_freq != app->sg_freq) ||
                            (ui_rssi != app->sg_rssi) || (ui_rec != app->recording) ||
                            (ui_mode != app->mode) || (ui_active != app->active_mask) ||
-                           (ui_avail != app->avail_mask);
+                           (ui_avail != app->avail_mask) || (ui_gps_fix != gps_fix) ||
+                           (ui_gps_sats != gps_sats);
             if(changed) {
                 ui_wifi = app->wifi_count;
                 ui_ble = app->ble_count;
@@ -465,6 +541,8 @@ static int32_t wd_worker(void* context) {
                 ui_mode = app->mode;
                 ui_active = app->active_mask;
                 ui_avail = app->avail_mask;
+                ui_gps_fix = gps_fix;
+                ui_gps_sats = gps_sats;
             }
             bool errActive;
             with_view_model(
@@ -480,6 +558,8 @@ static int32_t wd_worker(void* context) {
                     m->mode = ui_mode;
                     m->active_mask = ui_active;
                     m->avail_mask = ui_avail;
+                    m->gps_fix = ui_gps_fix;
+                    m->gps_sats = ui_gps_sats;
                     m->sd_ok = true;
                     if(m->error[0] && m->error_until && now >= m->error_until) {
                         m->error[0] = 0;
@@ -569,6 +649,20 @@ static void wd_draw(Canvas* canvas, void* model) {
         canvas_draw_str(canvas, 1, 45, m->file);
     } else {
         canvas_draw_str(canvas, 1, 45, "no log yet");
+    }
+
+    /* Shares the file/error row: the 128x64 canvas has no sixth line and
+     * every row above is full. Dropped for as long as that row's text is too
+     * long to sit next to it. */
+    char gps[16];
+    const char* gps_str = "GPS: no fix";
+    if(m->gps_fix) {
+        snprintf(gps, sizeof(gps), "GPS: %u sats", (unsigned)m->gps_sats);
+        gps_str = gps;
+    }
+    const char* row = m->error[0] ? m->error : (m->file[0] ? m->file : "no log yet");
+    if(canvas_string_width(canvas, row) + 4 + canvas_string_width(canvas, gps_str) <= 126) {
+        canvas_draw_str_aligned(canvas, 127, 45, AlignRight, AlignBottom, gps_str);
     }
 
     if(m->recording) {

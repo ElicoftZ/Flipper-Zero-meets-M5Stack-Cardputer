@@ -14,10 +14,23 @@
 #include <furi_hal_spi_bus.h>
 #include <furi_hal_resources.h>
 #include <cc1101.h>
+#include <sx126x.h>
 #include "boards/board.h"
 #include "furi_hal_diag.h"
 
 static const char* TAG = "FuriHalSubGhz";
+
+/* Which radio answered the last probe; written by furi_hal_subghz_probe_auto()
+ * only. When it is Sx1262 every CC1101-only entry point in this file returns
+ * early instead of issuing SPI traffic. The HAL deliberately keeps no SX1262
+ * instance of its own: the radio is owned by the sx1262_int interconnect, and
+ * a second owner would interleave its transactions with the app's. The HAL only
+ * records the backend so callers can pick the right device. */
+typedef enum {
+    FuriHalSubGhzBackendNone,
+    FuriHalSubGhzBackendCc1101,
+    FuriHalSubGhzBackendSx1262,
+} FuriHalSubGhzBackend;
 
 typedef enum {
     FuriHalSubGhzStateInit,
@@ -66,6 +79,7 @@ typedef struct {
     bool ext_leds_and_amp;
     bool dangerous_frequency_i;
     bool connected;
+    FuriHalSubGhzBackend backend;
     volatile bool async_tx_complete;
     FuriHalSubGhzCaptureCallback async_rx_callback;
     void* async_rx_context;
@@ -90,6 +104,7 @@ static FuriHalSubGhzContext furi_hal_subghz = {
     .ext_leds_and_amp = true,
     .dangerous_frequency_i = false,
     .connected = false,
+    .backend = FuriHalSubGhzBackendNone,
     .async_tx_complete = true,
     .async_rx_callback = NULL,
     .async_rx_context = NULL,
@@ -121,6 +136,10 @@ static bool subghz_u219_cap = false;
 static uint16_t subghz_legacy_csn = UINT16_MAX;
 static uint16_t subghz_legacy_gdo0 = UINT16_MAX;
 static FuriHalSubGhzPath subghz_current_path = FuriHalSubGhzPathIsolate;
+
+static bool furi_hal_subghz_lora_backend(void) {
+    return furi_hal_subghz.backend == FuriHalSubGhzBackendSx1262;
+}
 
 static void furi_hal_subghz_capture_gpio_callback(void* context) {
     UNUSED(context);
@@ -490,6 +509,27 @@ static void furi_hal_subghz_deselect_spi3_others(void) {
 #endif
 }
 
+#ifdef BOARD_PIN_LORA_NSS
+static bool furi_hal_subghz_probe_sx1262(void) {
+    /* Detection only: the instance lives on the stack and is never kept, the
+     * sx1262_int interconnect does the real init. sx126x_init releases RST,
+     * hard-resets the chip and validates GetStatus, ending in standby.
+     * DIO1 is deliberately not handed over so the pin (NRF24 CE on this board)
+     * is left exactly as early init set it when no LoRa cap is fitted. */
+    furi_hal_spi_bus_handle_deinit(&furi_hal_spi_bus_handle_lora);
+    furi_hal_spi_bus_handle_init(&furi_hal_spi_bus_handle_lora);
+
+    Sx126x radio = {0};
+    const bool found = sx126x_init(
+        &radio, &furi_hal_spi_bus_handle_lora, &gpio_lora_rst, &gpio_lora_busy, NULL);
+    if(!found) {
+        furi_hal_spi_bus_handle_deinit(&furi_hal_spi_bus_handle_lora);
+        furi_hal_gpio_init_simple(&gpio_lora_rst, GpioModeAnalog);
+    }
+    return found;
+}
+#endif
+
 static bool furi_hal_subghz_probe_auto(FuriHalSubGhzProbe* probe, bool log_result) {
     if(subghz_legacy_csn == UINT16_MAX) {
         subghz_legacy_csn = gpio_ext_pa4.pin;
@@ -506,6 +546,32 @@ static bool furi_hal_subghz_probe_auto(FuriHalSubGhzProbe* probe, bool log_resul
      * was in flight. The lock is recursive, so probe_read's acquire nests. */
     furi_hal_spi_bus_lock();
 
+#ifdef BOARD_PIN_LORA_NSS
+    /* 0. M5Stack Cap LoRa (SX1262) first. It shares the EXT header with the
+     * CC1101 caps but not the pinout: the CC1101 passes below would drive
+     * CSN/GDO0 into LoRa control pins and send CC1101 commands to the SX1262's
+     * NSS, and deselect_spi3_others() has already driven GPIO6, the LoRa BUSY
+     * input, high as an output. On a hit nothing below runs and the CC1101
+     * pins are left untouched. */
+    if(furi_hal_subghz_probe_sx1262()) {
+        furi_hal_subghz.backend = FuriHalSubGhzBackendSx1262;
+        subghz_u219_cap = false;
+        furi_hal_spi_bus_unlock();
+        if(log_result) {
+            ESP_LOGI(
+                TAG,
+                "Detected M5Stack Cap LoRa (SX1262): NSS=%u RST=%u BUSY=%u DIO1=%u",
+                BOARD_PIN_LORA_NSS,
+                BOARD_PIN_LORA_RST,
+                BOARD_PIN_LORA_BUSY,
+                BOARD_PIN_LORA_DIO1);
+        }
+        return true;
+    }
+#endif
+
+    furi_hal_subghz.backend = FuriHalSubGhzBackendNone;
+
     /* 1. Legacy Cardputer-ADV / configured module pins first. Probing the U219
      * pinout first drives this board's GDO0 (GPIO5) as chip select against the
      * module's output, and an ambiguous read could then latch the cap path,
@@ -517,6 +583,7 @@ static bool furi_hal_subghz_probe_auto(FuriHalSubGhzProbe* probe, bool log_resul
     furi_hal_spi_bus_handle_init(&furi_hal_spi_bus_handle_subghz);
     if(furi_hal_subghz_probe_read(probe, true)) {
         subghz_u219_cap = false;
+        furi_hal_subghz.backend = FuriHalSubGhzBackendCc1101;
         furi_hal_spi_bus_unlock();
         if(log_result) {
             furi_hal_subghz_log_probe(probe, true);
@@ -532,6 +599,7 @@ static bool furi_hal_subghz_probe_auto(FuriHalSubGhzProbe* probe, bool log_resul
     furi_hal_spi_bus_handle_init(&furi_hal_spi_bus_handle_subghz);
     if(furi_hal_subghz_probe_read(probe, true)) {
         subghz_u219_cap = true;
+        furi_hal_subghz.backend = FuriHalSubGhzBackendCc1101;
         subghz_current_path = FuriHalSubGhzPathIsolate;
         static const GpioPin u219_sw0 = {.port = NULL, .pin = 13};
         furi_hal_gpio_init_simple(&u219_sw0, GpioModeOutputPushPull);
@@ -614,8 +682,21 @@ bool furi_hal_subghz_reprobe(void) {
     return furi_hal_subghz.connected;
 }
 
+bool furi_hal_subghz_is_lora(void) {
+    return furi_hal_subghz_lora_backend();
+}
+
+bool furi_hal_subghz_raw_capable(void) {
+    return !furi_hal_subghz_lora_backend();
+}
+
 void furi_hal_subghz_sleep(void) {
     if(furi_hal_subghz.state == FuriHalSubGhzStateInit) furi_hal_subghz_init();
+
+    if(furi_hal_subghz_lora_backend()) {
+        furi_hal_subghz.state = FuriHalSubGhzStateIdle;
+        return;
+    }
 
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     cc1101_switch_to_idle(&furi_hal_spi_bus_handle_subghz);
@@ -625,6 +706,11 @@ void furi_hal_subghz_sleep(void) {
 }
 
 void furi_hal_subghz_dump_state(void) {
+    if(furi_hal_subghz_lora_backend()) {
+        printf("[furi_hal_subghz] sx1262 (M5Stack Cap LoRa), raw mode unavailable\r\n");
+        return;
+    }
+
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     printf(
         "[furi_hal_subghz] cc1101 chip %u, version %u\r\n",
@@ -635,6 +721,7 @@ void furi_hal_subghz_dump_state(void) {
 
 void furi_hal_subghz_load_custom_preset(const uint8_t* preset_data) {
     furi_check(preset_data);
+    if(furi_hal_subghz_lora_backend()) return;
     furi_hal_subghz_reset();
 
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
@@ -652,6 +739,7 @@ void furi_hal_subghz_load_custom_preset(const uint8_t* preset_data) {
 
 void furi_hal_subghz_load_registers(const uint8_t* data) {
     furi_check(data);
+    if(furi_hal_subghz_lora_backend()) return;
     furi_hal_subghz_reset();
 
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
@@ -665,6 +753,7 @@ void furi_hal_subghz_load_registers(const uint8_t* data) {
 
 void furi_hal_subghz_load_patable(const uint8_t data[8]) {
     furi_check(data);
+    if(furi_hal_subghz_lora_backend()) return;
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     cc1101_set_pa_table(&furi_hal_spi_bus_handle_subghz, data);
     furi_hal_spi_release(&furi_hal_spi_bus_handle_subghz);
@@ -673,6 +762,7 @@ void furi_hal_subghz_load_patable(const uint8_t data[8]) {
 void furi_hal_subghz_write_packet(const uint8_t* data, uint8_t size) {
     furi_check(data);
     furi_check(size);
+    if(furi_hal_subghz_lora_backend()) return;
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     cc1101_flush_tx(&furi_hal_spi_bus_handle_subghz);
     cc1101_write_reg(&furi_hal_spi_bus_handle_subghz, CC1101_FIFO, size);
@@ -681,6 +771,8 @@ void furi_hal_subghz_write_packet(const uint8_t* data, uint8_t size) {
 }
 
 bool furi_hal_subghz_rx_pipe_not_empty(void) {
+    if(furi_hal_subghz_lora_backend()) return false;
+
     CC1101RxBytes status = {0};
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     cc1101_read_reg(
@@ -692,6 +784,8 @@ bool furi_hal_subghz_rx_pipe_not_empty(void) {
 }
 
 bool furi_hal_subghz_is_rx_data_crc_valid(void) {
+    if(furi_hal_subghz_lora_backend()) return false;
+
     uint8_t data = 0;
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     cc1101_read_reg(&furi_hal_spi_bus_handle_subghz, CC1101_STATUS_LQI | CC1101_BURST, &data);
@@ -702,18 +796,27 @@ bool furi_hal_subghz_is_rx_data_crc_valid(void) {
 void furi_hal_subghz_read_packet(uint8_t* data, uint8_t* size) {
     furi_check(data);
     furi_check(size);
+    if(furi_hal_subghz_lora_backend()) {
+        *size = 0;
+        return;
+    }
+
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     cc1101_read_fifo(&furi_hal_spi_bus_handle_subghz, data, size);
     furi_hal_spi_release(&furi_hal_spi_bus_handle_subghz);
 }
 
 void furi_hal_subghz_flush_rx(void) {
+    if(furi_hal_subghz_lora_backend()) return;
+
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     cc1101_flush_rx(&furi_hal_spi_bus_handle_subghz);
     furi_hal_spi_release(&furi_hal_spi_bus_handle_subghz);
 }
 
 void furi_hal_subghz_flush_tx(void) {
+    if(furi_hal_subghz_lora_backend()) return;
+
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     cc1101_flush_tx(&furi_hal_spi_bus_handle_subghz);
     furi_hal_spi_release(&furi_hal_spi_bus_handle_subghz);
@@ -724,6 +827,10 @@ void furi_hal_subghz_shutdown(void) {
 }
 
 void furi_hal_subghz_reset(void) {
+    /* Also skips the CC1101 re-probe below, which would re-run CC1101 passes
+     * on pins that belong to the SX1262 and the LoRa cap's GNSS. */
+    if(furi_hal_subghz_lora_backend()) return;
+
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     cc1101_switch_to_idle(&furi_hal_spi_bus_handle_subghz);
     cc1101_reset(&furi_hal_spi_bus_handle_subghz);
@@ -735,6 +842,11 @@ void furi_hal_subghz_reset(void) {
 }
 
 void furi_hal_subghz_idle(void) {
+    if(furi_hal_subghz_lora_backend()) {
+        furi_hal_subghz.state = FuriHalSubGhzStateIdle;
+        return;
+    }
+
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     cc1101_switch_to_idle(&furi_hal_spi_bus_handle_subghz);
     cc1101_wait_status_state(&furi_hal_spi_bus_handle_subghz, CC1101StateIDLE, 10000);
@@ -743,6 +855,8 @@ void furi_hal_subghz_idle(void) {
 }
 
 void furi_hal_subghz_rx(void) {
+    if(furi_hal_subghz_lora_backend()) return;
+
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     cc1101_switch_to_rx(&furi_hal_spi_bus_handle_subghz);
     cc1101_wait_status_state(&furi_hal_spi_bus_handle_subghz, CC1101StateRX, 10000);
@@ -751,6 +865,7 @@ void furi_hal_subghz_rx(void) {
 
 bool furi_hal_subghz_tx(void) {
     if(furi_hal_subghz.regulation != FuriHalSubGhzRegulationTxRx) return false;
+    if(furi_hal_subghz_lora_backend()) return false;
 
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     cc1101_switch_to_tx(&furi_hal_spi_bus_handle_subghz);
@@ -760,6 +875,8 @@ bool furi_hal_subghz_tx(void) {
 }
 
 float furi_hal_subghz_get_rssi(void) {
+    if(furi_hal_subghz_lora_backend()) return -127.0f;
+
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     int32_t rssi_dec = cc1101_get_rssi(&furi_hal_spi_bus_handle_subghz);
     furi_hal_spi_release(&furi_hal_spi_bus_handle_subghz);
@@ -774,6 +891,8 @@ float furi_hal_subghz_get_rssi(void) {
 }
 
 uint8_t furi_hal_subghz_get_lqi(void) {
+    if(furi_hal_subghz_lora_backend()) return 0;
+
     uint8_t data = 0;
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     cc1101_read_reg(&furi_hal_spi_bus_handle_subghz, CC1101_STATUS_LQI | CC1101_BURST, &data);
@@ -821,6 +940,13 @@ uint32_t furi_hal_subghz_set_frequency(uint32_t value) {
                                      FuriHalSubGhzRegulationTxRx :
                                      FuriHalSubGhzRegulationOnlyRx;
 
+    if(furi_hal_subghz_lora_backend()) {
+        /* The SX1262 interconnect programs the frequency; report the request
+         * as granted so the app keeps its own regulation logic unchanged. */
+        furi_hal_subghz.frequency = value;
+        return value;
+    }
+
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     uint32_t real_frequency = cc1101_set_frequency(&furi_hal_spi_bus_handle_subghz, value);
     cc1101_calibrate(&furi_hal_spi_bus_handle_subghz);
@@ -833,6 +959,8 @@ uint32_t furi_hal_subghz_set_frequency(uint32_t value) {
 }
 
 void furi_hal_subghz_set_path(FuriHalSubGhzPath path) {
+    if(furi_hal_subghz_lora_backend()) return;
+
     if(subghz_u219_cap) {
         /* M5Stack U219 Cap RF switch: RF_SW0=GPIO13, RF_SW1=CC1101 GDO2 (IOCFG2)
          * SW0=0, GDO2=0 (0x2F) -> 315 MHz
@@ -911,6 +1039,9 @@ void furi_hal_subghz_set_path(FuriHalSubGhzPath path) {
 void furi_hal_subghz_start_async_rx(FuriHalSubGhzCaptureCallback callback, void* context) {
     furi_check(callback);
 
+    /* Would reconfigure GDO0, which on this board is the SX1262 NSS. */
+    if(furi_hal_subghz_lora_backend()) return;
+
     ESP_LOGI(TAG, "start_async_rx: GDO0=GPIO%d freq=%lu connected=%d",
         gpio_cc1101_g0.pin, (unsigned long)furi_hal_subghz.frequency, furi_hal_subghz.connected);
 
@@ -936,6 +1067,16 @@ void furi_hal_subghz_start_async_rx(FuriHalSubGhzCaptureCallback callback, void*
 }
 
 void furi_hal_subghz_stop_async_rx(void) {
+    if(furi_hal_subghz_lora_backend()) {
+        /* Only software state: below re-inits GDO0, the SX1262 NSS. */
+        furi_hal_subghz.async_rx_callback = NULL;
+        furi_hal_subghz.async_rx_context = NULL;
+        furi_hal_subghz.async_rx_last_timestamp = 0;
+        furi_hal_subghz.async_rx_last_level = false;
+        furi_hal_subghz.state = FuriHalSubGhzStateIdle;
+        return;
+    }
+
     furi_hal_gpio_remove_int_callback(&gpio_cc1101_g0);
     furi_hal_gpio_init(&gpio_cc1101_g0, GpioModeInput, GpioPullNo, GpioSpeedLow);
     furi_hal_subghz.async_rx_callback = NULL;
@@ -949,6 +1090,9 @@ void furi_hal_subghz_stop_async_rx(void) {
 bool furi_hal_subghz_start_async_tx(FuriHalSubGhzAsyncTxCallback callback, void* context) {
     furi_check(furi_hal_subghz.state == FuriHalSubGhzStateIdle);
     furi_check(callback);
+
+    /* The SX1262 cannot emit a LevelDuration waveform (see sx1262_int). */
+    if(furi_hal_subghz_lora_backend()) return false;
 
     if(furi_hal_subghz.regulation != FuriHalSubGhzRegulationTxRx) return false;
 

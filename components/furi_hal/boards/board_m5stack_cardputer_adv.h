@@ -140,6 +140,33 @@
 #define BOARD_CC1101_SPI_SHARED 0
 #define BOARD_SUBGHZ_SPI_HOST   SPI3_HOST
 
+/* ---- M5Stack Cap LoRa-868 / Cap LoRa-1262 (SX1262 + ATGM336H) ----
+ * Snaps onto the same EXT header as the CC1101 cap, so only one radio cap is
+ * ever populated. Pin map is the M5Stack Cap_LoRa868 table:
+ *   RST=G3  IRQ(DIO1)=G4  BUSY=G6  SCK=G40  MOSI=G14  MISO=G39  NSS=G5
+ * BUSY (G6) collides with the NRF24 CS line and DIO1 (G4) with NRF24 CE;
+ * with the LoRa cap fitted the NRF24 app must stay closed. On the LoRa cap
+ * G13 is the GNSS module's UART RX, G5 its NSS: the CC1101 passes would send
+ * CC1101 commands to the SX1262, so the SX1262 has to be probed before
+ * anything talks CC1101 on these pins. */
+#define BOARD_HAS_LORA          1
+#define BOARD_PIN_LORA_NSS      5
+#define BOARD_PIN_LORA_RST      3
+#define BOARD_PIN_LORA_BUSY     6
+#define BOARD_PIN_LORA_DIO1     4
+
+/* ATGM336H on the same cap. G15 = module TX (ESP32 RX), G13 = module RX
+ * (ESP32 TX). G13/G15 are the CC1101 CSN/GDO0 lines, which is why the GNSS
+ * worker only makes sense with a LoRa cap fitted. */
+#define BOARD_HAS_GPS           1
+#define BOARD_PIN_GPS_RX        15
+#define BOARD_PIN_GPS_TX        13
+#define BOARD_PIN_GPS_BAUD      115200
+#define BOARD_PIN_LORA_SCK      40
+#define BOARD_PIN_LORA_MISO     39
+#define BOARD_PIN_LORA_MOSI     14
+#define BOARD_LORA_SPI_HOST     SPI3_HOST
+
 /* ---- NRF24L01 (EXT 14P Bus) ---- */
 #define BOARD_HAS_NRF24         1
 #define BOARD_PIN_NRF24_SCK     40

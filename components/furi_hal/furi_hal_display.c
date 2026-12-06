@@ -398,19 +398,15 @@ void furi_hal_display_init(void) {
     };
     gpio_config(&rst_cfg);
     gpio_set_level((gpio_num_t)gpio_lcd_rst.pin, 1);   /* ensure a clean falling edge */
-    vTaskDelay(pdMS_TO_TICKS(10));
+    vTaskDelay(pdMS_TO_TICKS(2));
     gpio_set_level((gpio_num_t)gpio_lcd_rst.pin, 0);   /* assert reset (active low) */
-    vTaskDelay(pdMS_TO_TICKS(20));                      /* RESX min low is 10us; be generous */
+    vTaskDelay(pdMS_TO_TICKS(2));                      /* RESX min low is 10us; be generous */
     gpio_set_level((gpio_num_t)gpio_lcd_rst.pin, 1);   /* release reset */
-    vTaskDelay(pdMS_TO_TICKS(150));                     /* ST7789: wait ≥120ms after reset */
+    vTaskDelay(pdMS_TO_TICKS(120));                     /* ST7789: wait ≥120ms after reset */
 
-    /* 2) Software reset (0x01) — re-loads all registers to factory defaults
-     *    even if the RESX pulse above didn't fully take (e.g. a glitch on the
-     *    line right after the ESP32 digital reset). The display still draws
-     *    pixels in that case, so this command reaches it just fine. */
-    ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(io_handle, 0x01 /* SWRESET */, NULL, 0));
-    vTaskDelay(pdMS_TO_TICKS(150));
-
+    /* No SWRESET here: esp_lcd_panel_reset() below issues its own hardware
+     * reset and waits again, so a software reset on top of the RESX pulse only
+     * cost 120 ms of boot. One reset path, one settle time. */
     ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(io_handle, &panel_config, &panel_handle));
 
     /* 3) esp_lcd does another RESX pulse, then SLPOUT + COLMOD + MADCTL. */

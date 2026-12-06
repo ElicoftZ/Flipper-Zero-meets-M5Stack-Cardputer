@@ -3,6 +3,7 @@
 #include "wardriving_radio.h"
 
 #include <furi.h>
+#include <furi_hal_gps.h>
 #include <gui/gui.h>
 #include <gui/view.h>
 #include <gui/view_dispatcher.h>
@@ -11,9 +12,9 @@
 #include <subghz/devices/devices.h>
 
 #define WD_DIR "/ext/wardriving"
-#define WD_WIFI_MAX 32
-#define WD_BLE_MAX 64
-#define WD_BLE_RING 32
+#define WD_WIFI_MAX 24 /* Wi-Fi scan records and seen-BSSID table (one per AP) */
+#define WD_BLE_MAX 48 /* BLE device table, one MAC per discovered peer */
+#define WD_BLE_RING 24 /* BLE hit ring drained by the worker */
 #define WD_SG_FREQ_COUNT 4
 #define WD_UI_INTERVAL_MS 250
 #define WD_CSV_FLUSH_MS 5000
@@ -34,6 +35,8 @@ typedef struct {
     uint8_t mode;
     uint8_t active_mask;
     uint8_t avail_mask;
+    bool gps_fix; /* the last UI tick read a position off the receiver */
+    uint8_t gps_sats;
     uint32_t wifi_count;
     uint32_t ble_count;
     uint32_t sg_count;
@@ -49,6 +52,9 @@ typedef struct {
     int8_t rssi;
 } WardrivingBleHit;
 
+/* sizeof(WardrivingApp) is 840 B on this 32-bit target (4-byte pointers,
+ * 4-byte struct alignment). It is malloc'd once per app run; re-check this
+ * number whenever a WD_* size or a field below changes. */
 struct WardrivingApp {
     Gui* gui;
     ViewDispatcher* dispatcher;
@@ -122,6 +128,9 @@ struct WardrivingApp {
 /* Shared plumbing, implemented in wardriving_app.c. */
 void wd_time(char* buf, size_t len);
 void wd_mac_str(char* out, const uint8_t* mac);
+bool wd_gps_fix(FuriHalGpsFix* fix);
+void wd_fmt_coord(char* out, size_t len, double deg);
+void wd_fmt_alt(char* out, size_t len, float altitude_m);
 void wd_csv_wifi(WardrivingApp* app, const char* line);
 void wd_csv_sg(WardrivingApp* app, const char* line);
 void wd_set_error(WardrivingApp* app, const char* fmt, ...);

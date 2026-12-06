@@ -1,6 +1,11 @@
 #include "registry.h"
 
+#include <boards/board.h>
+
 #include "cc1101_int/cc1101_int_interconnect.h"
+#ifdef BOARD_PIN_LORA_NSS
+#include "sx1262_int/sx1262_int_interconnect.h"
+#endif
 
 #define TAG "SubGhzDeviceRegistry"
 
@@ -12,16 +17,25 @@ struct SubGhzDeviceRegistry {
 static SubGhzDeviceRegistry* subghz_device_registry = NULL;
 extern const SubGhzDevice subghz_device_cc1101_ext;
 
+/* Single source of truth for what gets registered; size is derived from it. */
+static const SubGhzDevice* const subghz_device_registry_items[] = {
+    &subghz_device_cc1101_int,
+    &subghz_device_cc1101_ext,
+#ifdef BOARD_PIN_LORA_NSS
+    &subghz_device_sx1262_int,
+#endif
+};
+
 void subghz_device_registry_init(void) {
     SubGhzDeviceRegistry* subghz_device =
         (SubGhzDeviceRegistry*)malloc(sizeof(SubGhzDeviceRegistry));
-    subghz_device->size = 2;
-    subghz_device->items =
-        (const SubGhzDevice**)malloc(sizeof(SubGhzDevice*) * subghz_device->size);
-    subghz_device->items[0] = &subghz_device_cc1101_int;
-    subghz_device->items[1] = &subghz_device_cc1101_ext;
+    const size_t count = COUNT_OF(subghz_device_registry_items);
+    subghz_device->size = count;
+    subghz_device->items = (const SubGhzDevice**)malloc(sizeof(SubGhzDevice*) * count);
+    memcpy(subghz_device->items, subghz_device_registry_items, sizeof(SubGhzDevice*) * count);
 
-    FURI_LOG_I(TAG, "Loaded %zu radio device", subghz_device->size);
+    /* nano-format newlib prints %zu verbatim */
+    FURI_LOG_I(TAG, "Loaded %u radio device", (unsigned)count);
     subghz_device_registry = subghz_device;
 }
 

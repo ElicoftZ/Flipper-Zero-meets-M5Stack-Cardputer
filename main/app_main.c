@@ -11,19 +11,6 @@
 
 
 
-static int32_t bt_off_thread(void* context) {
-    UNUSED(context);
-    furi_delay_ms(6000);
-    Bt* bt = furi_record_open(RECORD_BT);
-    BtSettings s = {.enabled = false};
-    bt_set_settings(bt, &s);
-    furi_delay_ms(500);
-    BtSettings now = {0};
-    bt_get_settings(bt, &now);
-    ESP_LOGW("BtOff", "BT clear done, enabled=%d", (int)now.enabled);
-    furi_record_close(RECORD_BT);
-    return 0;
-}
 static const char* TAG = "Main";
 
 static void log_internal_registry(
@@ -165,7 +152,10 @@ void app_main(void) {
             momentum_settings_load();
         }
 
-        furi_delay_ms(10);
+        /* Stagger service starts so each one can install its record before
+         * the next opens it. 5 ms is enough for the queue/timer setup and
+         * halves the boot cost of the 11 services (was 10 ms each). */
+        furi_delay_ms(5);
     }
 
     for(size_t i = 0; i < FLIPPER_ON_SYSTEM_START_COUNT; i++) {
@@ -176,10 +166,9 @@ void app_main(void) {
 
 
 
-    {
-        FuriThread* t = furi_thread_alloc_ex("BtOff", 4096, bt_off_thread, NULL);
-        if(t) furi_thread_start(t);
-    }
+    /* No BtOff thread any more: btshim already forces bt_settings.enabled off
+     * at boot on no-PSRAM boards, so a 4 KB thread that slept 6 s only to write
+     * the same value back was pure cost. */
     // This blocks forever (thread scrubber)
     furi_background();
 }

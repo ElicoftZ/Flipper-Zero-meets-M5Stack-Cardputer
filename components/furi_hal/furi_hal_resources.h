@@ -9,6 +9,11 @@
 #include <furi_hal_gpio.h>
 #include <input.h>
 
+/* The board header has to be in scope before the BOARD_PIN_* guards below,
+ * otherwise a translation unit that includes this header first silently gets
+ * no peripheral pins at all. */
+#include <boards/board.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -71,6 +76,12 @@ extern GpioPin gpio_ext_pa7; /* CC1101 MOSI */
 extern GpioPin gpio_cc1101_g0; /* CC1101 GDO0 */
 extern GpioPin gpio_nrf24_cs; /* NRF24 CSN */
 extern GpioPin gpio_nrf24_ce; /* NRF24 CE */
+#ifdef BOARD_PIN_LORA_NSS
+extern GpioPin gpio_lora_nss; /* SX1262 NSS */
+extern GpioPin gpio_lora_rst; /* SX1262 NRESET */
+extern GpioPin gpio_lora_busy; /* SX1262 BUSY */
+extern GpioPin gpio_lora_dio1; /* SX1262 DIO1 */
+#endif
 extern GpioPin gpio_ir_tx; /* IR TX */
 extern GpioPin gpio_ir_rx; /* IR RX */
 extern const GpioPin gpio_ibutton;

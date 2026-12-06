@@ -19,6 +19,11 @@
  * inside ESP-IDF when the internal heap cannot afford the scan. */
 #define WD_BLE_MIN_FREE_INTERNAL (48 * 1024)
 #define WD_BLE_MIN_LARGEST_INTERNAL (24 * 1024)
+/* GAP discovery allocates its report state and per-report buffers on top of
+ * the stack footprint. After a Wi-Fi session the heap can clear the stack
+ * gate above and still be too small for the scan, so the scan has its own
+ * floor; below it the controller aborts instead of failing the call. */
+#define WD_BLE_MIN_SCAN_FREE_INTERNAL (24 * 1024)
 #define WD_BLE_RETRY_MS 10000
 
 static portMUX_TYPE s_ble_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -165,6 +170,16 @@ bool wd_radio_ble_start(WardrivingApp* app) {
 
     app->ble_up = true;
     app->ble_scan_tick = 0;
+
+    /* Mirror image of the Wi-Fi gate: a scan right after a Wi-Fi session is
+     * where the controller OOMs, so refuse before arming it. */
+    size_t scan_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    if(scan_free < WD_BLE_MIN_SCAN_FREE_INTERNAL) {
+        wd_set_error(app, "BLE RAM %lu KB", (unsigned long)(scan_free / 1024));
+        wd_radio_ble_stop(app);
+        return false;
+    }
+
     if(!wd_ble_scan_arm(app)) {
         wd_radio_ble_stop(app);
         wd_set_error(app, "BLE scan failed");

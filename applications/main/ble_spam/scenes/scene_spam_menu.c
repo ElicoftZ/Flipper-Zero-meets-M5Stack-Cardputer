@@ -13,6 +13,7 @@ static const char* attack_names[] = {
     [BleSpamAttackPairSpamRickroll] = "Pair Spam (Rickroll)",
     [BleSpamAttackPairSpamCustom] = "Pair Spam (Custom)",
     [BleSpamAttackKitchenSink] = "Kitchen Sink (all)",
+    [BleSpamAttackAppleSink] = "Apple All-In-One",
 };
 
 static void spam_menu_callback(void* context, uint32_t index) {
@@ -31,8 +32,16 @@ void ble_spam_scene_spam_menu_on_enter(void* context) {
         spam_menu_callback,
         app);
 
+    submenu_add_item(
+        app->submenu,
+        attack_names[BleSpamAttackAppleSink],
+        BleSpamAttackAppleSink,
+        spam_menu_callback,
+        app);
+
     for(int i = 0; i < BleSpamAttackCount; i++) {
         if(i == BleSpamAttackKitchenSink) continue;
+        if(i == BleSpamAttackAppleSink) continue;
         submenu_add_item(app->submenu, attack_names[i], i, spam_menu_callback, app);
     }
 

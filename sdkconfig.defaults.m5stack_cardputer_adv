@@ -214,3 +214,17 @@ CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=n
 CONFIG_ESP_INT_WDT=y
 CONFIG_ESP_INT_WDT_TIMEOUT_MS=800
 CONFIG_ESP_INT_WDT_CHECK_CPU1=n
+
+# --- Boot cost ---------------------------------------------------------------
+# eFuse on this board is already strapped for quad flash; DIO left half the bus
+# idle on every instruction fetch.
+CONFIG_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+# The second-stage bootloader narrates its setup over a 115200 console. Every
+# character blocks the boot it is describing.
+CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y
+
+# Console output is synchronous UART: every line printed before the desktop is
+# up is time spent not booting. Warnings and errors still come through.
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+CONFIG_LOG_DEFAULT_LEVEL=2

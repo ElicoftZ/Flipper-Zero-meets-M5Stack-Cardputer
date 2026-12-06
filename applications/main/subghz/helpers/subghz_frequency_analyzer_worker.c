@@ -91,6 +91,16 @@ static int32_t subghz_frequency_analyzer_worker_thread(void* context) {
     float rssi_temp = 0;
     uint32_t frequency_temp = 0;
 
+    /* This worker programs the CC1101 straight over SPI and asserts on its state
+     * machine; an SX1262 cannot serve that, so stay idle until stopped rather
+     * than abort in furi_check(). */
+    if(!furi_hal_subghz_raw_capable()) {
+        while(instance->worker_running) {
+            furi_delay_ms(10);
+        }
+        return 0;
+    }
+
     //Start CC1101
     furi_hal_subghz_reset();
 

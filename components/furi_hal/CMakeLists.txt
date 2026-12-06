@@ -35,6 +35,7 @@ set(FURI_HAL_SRCS
     "furi_hal_subghz.c"
     "furi_hal_nfc.c"
     "furi_hal_m5unit.c"
+    "furi_hal_gps.c"
     "furi_hal_random.c"
     "furi_hal_sd.c"
     "furi_hal_touch.c"

@@ -18,6 +18,9 @@
 #include <gui/view_port.h>
 #include <gui/canvas.h>
 #include <dolphin/dolphin.h>
+#include <furi_hal_rtc.h>
+#include <apps/esp_sntp.h>
+#include <sys/time.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -133,6 +136,56 @@ static bool s_event_handlers_registered = false;
 static volatile uint32_t s_own_ip = 0;
 static volatile uint32_t s_own_netmask = 0;
 
+/* ---- Wall clock over NTP ------------------------------------------------
+ *
+ * lwIP's SNTP client ships in this image but nothing ever started it, so the
+ * clock stayed wherever boot left it. It starts on the first DHCP lease and is
+ * stopped as soon as a server answers: this board has no PSRAM, and the SNTP
+ * task's stack is worth more to whatever runs after WiFi. The offset that
+ * furi_hal_rtc keeps is what holds the time once the client is gone, so there
+ * is nothing to restart until the next cold boot.
+ * ---------------------------------------------------------------------- */
+static bool s_ntp_started = false;
+static bool s_ntp_synced = false;
+static esp_timer_handle_t s_ntp_stop_timer = NULL;
+
+static void wlan_ntp_stop_cb(void* arg) {
+    UNUSED(arg);
+    if(s_ntp_started) {
+        esp_sntp_stop();
+        s_ntp_started = false;
+        ESP_LOGI(TAG, "NTP: clock set, client stopped");
+    }
+}
+
+static void wlan_ntp_sync_cb(struct timeval* tv) {
+    if(!tv) return;
+    /* Same setter the GNSS worker calls: one clock, three sources. */
+    furi_hal_rtc_set_timestamp((uint32_t)tv->tv_sec);
+    s_ntp_synced = true;
+    /* Not from inside the callback: this thread is the one being deleted. */
+    if(s_ntp_stop_timer) esp_timer_start_once(s_ntp_stop_timer, 2 * 1000 * 1000ULL);
+}
+
+static void wlan_ntp_kick(void) {
+    if(s_ntp_started || s_ntp_synced) return;
+
+    if(!s_ntp_stop_timer) {
+        const esp_timer_create_args_t args = {
+            .callback = wlan_ntp_stop_cb,
+            .name = "ntp_stop",
+        };
+        if(esp_timer_create(&args, &s_ntp_stop_timer) != ESP_OK) s_ntp_stop_timer = NULL;
+    }
+
+    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "pool.ntp.org");
+    esp_sntp_set_time_sync_notification_cb(wlan_ntp_sync_cb);
+    esp_sntp_init();
+    s_ntp_started = true;
+    ESP_LOGI(TAG, "NTP: client started");
+}
+
 static QueueHandle_t s_cmd_queue = NULL;
 static TaskHandle_t s_worker_task = NULL;
 static StackType_t* s_worker_stack = NULL;
@@ -152,6 +205,8 @@ static void wlan_event_handler(void* arg, esp_event_base_t event_base, int32_t e
         s_own_ip = event->ip_info.ip.addr;
         s_own_netmask = event->ip_info.netmask.addr;
         s_wifi_connected = true;
+        /* Route is up, so a time server is reachable now. */
+        wlan_ntp_kick();
     }
 }
 
@@ -241,6 +296,12 @@ static void wlan_worker_fn(void* arg) {
 
         case WCMD_STOP_DEINIT: {
             const int64_t t_stop0 = esp_timer_get_time();
+            /* Stop the time client before lwIP goes away, and leave the flag
+             * clear so the next association retries if this one never synced. */
+            if(s_ntp_started) {
+                esp_sntp_stop();
+                s_ntp_started = false;
+            }
             s_wifi_auto_reconnect = false;
             esp_wifi_disconnect();
             s_wifi_connected = false;

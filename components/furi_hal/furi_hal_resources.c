@@ -42,6 +42,14 @@ GpioPin gpio_ext_pa6  = {.port = NULL, .pin = BOARD_PIN_CC1101_MISO};
 GpioPin gpio_ext_pa7  = {.port = NULL, .pin = BOARD_PIN_CC1101_MOSI};
 GpioPin gpio_cc1101_g0 = {.port = NULL, .pin = BOARD_PIN_CC1101_GDO0};
 
+#ifdef BOARD_PIN_LORA_NSS
+/* M5Stack Cap LoRa (SX1262). Only one radio cap is populated at a time. */
+GpioPin gpio_lora_nss  = {.port = NULL, .pin = BOARD_PIN_LORA_NSS};
+GpioPin gpio_lora_rst  = {.port = NULL, .pin = BOARD_PIN_LORA_RST};
+GpioPin gpio_lora_busy = {.port = NULL, .pin = BOARD_PIN_LORA_BUSY};
+GpioPin gpio_lora_dio1 = {.port = NULL, .pin = BOARD_PIN_LORA_DIO1};
+#endif
+
 #ifdef BOARD_PIN_NRF24_CSN
 GpioPin gpio_nrf24_cs = {.port = NULL, .pin = BOARD_PIN_NRF24_CSN};
 #else

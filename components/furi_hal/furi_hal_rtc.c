@@ -1,6 +1,14 @@
 #include "furi_hal_rtc.h"
 
+#include <stdio.h>
+#include <string.h>
 #include <time.h>
+
+#include <esp_attr.h>
+#include <nvs.h>
+#include <nvs_flash.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 typedef struct {
     FuriHalRtcHeapTrackMode heap_track_mode;
@@ -34,8 +42,107 @@ static FuriHalRtcState furi_hal_rtc = {
     .locale_units = FuriHalRtcLocaleUnitsMetric,
 };
 
+
+/* This board has no battery-backed RTC: there is no clock domain that keeps
+ * counting while the power is off. What exists is RTC slow memory, which
+ * survives a software reset and a deep-sleep wake. The UTC offset is kept
+ * there so a firmware reboot keeps the time instead of snapping back to 1970,
+ * and a cold boot falls back to the build timestamp (below) so the clock is
+ * never older than the image that is running. A real wall-clock value still
+ * has to come from the network, the GNSS receiver, or the user. */
+#define FURI_HAL_RTC_RETAINED_MAGIC 0x52544331u /* "RTC1" */
+
+RTC_SLOW_ATTR static int64_t furi_hal_rtc_retained_offset;
+RTC_SLOW_ATTR static uint32_t furi_hal_rtc_retained_magic;
+
+/* The offset is 64-bit and this core is 32-bit, so a reader can catch a write
+ * halfway and see a timestamp that never existed. Readers take a copy under a
+ * short critical section; time() is called outside it because newlib may touch
+ * its own locks. */
+static portMUX_TYPE furi_hal_rtc_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static int64_t furi_hal_rtc_offset_read(void) {
+    taskENTER_CRITICAL(&furi_hal_rtc_mux);
+    const int64_t offset = furi_hal_rtc.time_offset;
+    taskEXIT_CRITICAL(&furi_hal_rtc_mux);
+    return offset;
+}
+
+static void furi_hal_rtc_offset_write(int64_t offset) {
+    taskENTER_CRITICAL(&furi_hal_rtc_mux);
+    furi_hal_rtc.time_offset = offset;
+    taskEXIT_CRITICAL(&furi_hal_rtc_mux);
+    furi_hal_rtc_retained_offset = offset;
+    furi_hal_rtc_retained_magic = FURI_HAL_RTC_RETAINED_MAGIC;
+}
+
+
+/* Last clock value that survived a power cycle. NVS rather than the SD card:
+ * the card may be absent when the clock is set, and eight bytes need no
+ * filesystem to read back at boot. */
+#define FURI_HAL_RTC_NVS_NAMESPACE "furi_hal"
+#define FURI_HAL_RTC_NVS_KEY_TIME  "utc_epoch"
+#define FURI_HAL_RTC_NVS_MAGIC     0x52544354u /* "RTCT" */
+/* Outside this range the blob is garbage, or older than the build timestamp
+ * and therefore a worse starting point than the image itself. */
+#define FURI_HAL_RTC_MIN_EPOCH 946684800u  /* 2000-01-01 */
+#define FURI_HAL_RTC_MAX_EPOCH 4102444800u /* 2100-01-01 */
+/* Every GNSS fix and every NTP reply calls the setter. Writing NVS at that
+ * rate would burn the partition for a value nobody reads to the second, so a
+ * save only happens when the clock moved by a minute or ten minutes passed. */
+#define FURI_HAL_RTC_SAVE_INTERVAL_MS (10u * 60u * 1000u)
+#define FURI_HAL_RTC_SAVE_MIN_DELTA_S 60u
+typedef struct {
+    uint32_t magic;
+    uint32_t epoch;
+} FuriHalRtcSavedTime;
+static uint32_t furi_hal_rtc_saved_epoch;
+static TickType_t furi_hal_rtc_saved_tick;
+static int64_t furi_hal_rtc_offset_read(void);
+static bool furi_hal_rtc_load_saved(uint32_t* epoch) {
+    nvs_handle_t nvs;
+    if(nvs_open(FURI_HAL_RTC_NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) return false;
+    FuriHalRtcSavedTime saved = {0};
+    size_t size = sizeof(saved);
+    const esp_err_t err = nvs_get_blob(nvs, FURI_HAL_RTC_NVS_KEY_TIME, &saved, &size);
+    nvs_close(nvs);
+    if(err != ESP_OK || size != sizeof(saved) || saved.magic != FURI_HAL_RTC_NVS_MAGIC) {
+        return false;
+    }
+    if(saved.epoch < FURI_HAL_RTC_MIN_EPOCH || saved.epoch > FURI_HAL_RTC_MAX_EPOCH) return false;
+    *epoch = saved.epoch;
+    return true;
+}
+static void furi_hal_rtc_store_saved(uint32_t epoch) {
+    if(epoch < FURI_HAL_RTC_MIN_EPOCH || epoch > FURI_HAL_RTC_MAX_EPOCH) return;
+    nvs_handle_t nvs;
+    if(nvs_open(FURI_HAL_RTC_NVS_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) return;
+    const FuriHalRtcSavedTime saved = {.magic = FURI_HAL_RTC_NVS_MAGIC, .epoch = epoch};
+    if(nvs_set_blob(nvs, FURI_HAL_RTC_NVS_KEY_TIME, &saved, sizeof(saved)) == ESP_OK) {
+        nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+    furi_hal_rtc_saved_epoch = epoch;
+    furi_hal_rtc_saved_tick = xTaskGetTickCount();
+}
+static void furi_hal_rtc_store_throttled(void) {
+    const int64_t now = (int64_t)time(NULL) + furi_hal_rtc_offset_read();
+    if(now <= 0) return;
+    const uint32_t epoch = (uint32_t)now;
+    if(furi_hal_rtc_saved_epoch != 0) {
+        const int64_t delta = (int64_t)epoch - (int64_t)furi_hal_rtc_saved_epoch;
+        const TickType_t elapsed = xTaskGetTickCount() - furi_hal_rtc_saved_tick;
+        if(delta < (int64_t)FURI_HAL_RTC_SAVE_MIN_DELTA_S &&
+           elapsed < pdMS_TO_TICKS(FURI_HAL_RTC_SAVE_INTERVAL_MS)) {
+            return;
+        }
+    }
+    furi_hal_rtc_store_saved(epoch);
+}
+
+
 static time_t furi_hal_rtc_now(void) {
-    return time(NULL) + (time_t)furi_hal_rtc.time_offset;
+    return time(NULL) + (time_t)furi_hal_rtc_offset_read();
 }
 
 void furi_hal_rtc_init_early(void) {
@@ -44,7 +151,65 @@ void furi_hal_rtc_init_early(void) {
 void furi_hal_rtc_deinit_early(void) {
 }
 
+/* "Mmm dd yyyy HH:MM:SS" from the compiler, converted to UTC. */
+static time_t furi_hal_rtc_build_time(void) {
+    static const char stamp[] = __DATE__ " " __TIME__;
+    static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+
+    int month = -1;
+    for(int i = 0; i < 12; i++) {
+        if(strncmp(stamp, months + (i * 3), 3) == 0) {
+            month = i;
+            break;
+        }
+    }
+    if(month < 0) return 0;
+
+    int day = 0;
+    int year = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+    if(sscanf(stamp + 4, "%d %d %d:%d:%d", &day, &year, &hour, &minute, &second) != 5) {
+        return 0;
+    }
+
+    struct tm built = {0};
+    built.tm_year = year - 1900;
+    built.tm_mon = month;
+    built.tm_mday = day;
+    built.tm_hour = hour;
+    built.tm_min = minute;
+    built.tm_sec = second;
+    built.tm_isdst = -1;
+    return mktime(&built);
+}
+
 void furi_hal_rtc_init(void) {
+    const time_t built = furi_hal_rtc_build_time();
+    int64_t offset = built > 0 ? (int64_t)built - (int64_t)time(NULL) : 0;
+    uint32_t restored = 0;
+
+    if(furi_hal_rtc_retained_magic == FURI_HAL_RTC_RETAINED_MAGIC) {
+        /* Warm reset: RTC slow memory still holds the live offset. */
+        offset = furi_hal_rtc_retained_offset;
+        restored = (uint32_t)((int64_t)time(NULL) + offset);
+    } else {
+        uint32_t saved = 0;
+        if(furi_hal_rtc_load_saved(&saved) && (int64_t)saved > (int64_t)built) {
+            /* Powered off later than this image was built. Starting from the
+             * last known minute beats starting from the build date. */
+            offset = (int64_t)saved - (int64_t)time(NULL);
+            restored = saved;
+        }
+    }
+
+    furi_hal_rtc_offset_write(offset);
+
+    /* Seed the throttle so a clock that did not actually move is not written
+     * back just for having been read. */
+    furi_hal_rtc_saved_epoch = restored;
+    furi_hal_rtc_saved_tick = xTaskGetTickCount();
 }
 
 void furi_hal_rtc_prepare_for_shutdown(void) {
@@ -172,8 +337,14 @@ void furi_hal_rtc_set_datetime(DateTime* datetime) {
 
     const time_t target = mktime(&desired);
     if(target != (time_t)-1) {
-        furi_hal_rtc.time_offset = (int64_t)target - (int64_t)time(NULL);
+        furi_hal_rtc_offset_write((int64_t)target - (int64_t)time(NULL));
+        furi_hal_rtc_store_throttled();
     }
+}
+
+void furi_hal_rtc_set_timestamp(uint32_t timestamp) {
+    furi_hal_rtc_offset_write((int64_t)timestamp - (int64_t)time(NULL));
+    furi_hal_rtc_store_throttled();
 }
 
 uint32_t furi_hal_rtc_get_timestamp(void) {

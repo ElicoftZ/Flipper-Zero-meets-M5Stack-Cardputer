@@ -104,6 +104,10 @@ void furi_hal_rtc_get_datetime(DateTime* datetime);
 void furi_hal_rtc_set_datetime(DateTime* datetime);
 uint32_t furi_hal_rtc_get_timestamp(void);
 
+/** Set the clock from a Unix UTC timestamp (NTP, GNSS, manual entry).
+ * Kept in RTC slow memory so a firmware reboot does not lose it. */
+void furi_hal_rtc_set_timestamp(uint32_t timestamp);
+
 FuriHalRtcLocaleTimeFormat furi_hal_rtc_get_locale_timeformat(void);
 void furi_hal_rtc_set_locale_timeformat(FuriHalRtcLocaleTimeFormat format);
 FuriHalRtcLocaleDateFormat furi_hal_rtc_get_locale_dateformat(void);

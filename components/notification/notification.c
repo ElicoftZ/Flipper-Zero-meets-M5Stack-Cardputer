@@ -934,7 +934,10 @@ static NotificationApp* notification_app_alloc(void) {
     /* Load the persisted Status LED enable flag now (before the first ambient LED
      * apply below) so the apply-guard sees the right value. */
     {
-        uint8_t sl = 0;
+        /* Default ON: the status LED is the only activity indicator the board
+         * has, and a first boot should show it without a trip to the menu.
+         * A saved setting still wins, including an explicit "Off". */
+        uint8_t sl = 1;
         saved_struct_load(STATUS_LED_PATH, &sl, sizeof(sl), STATUS_LED_MAGIC, STATUS_LED_VERSION);
         app->status_led_on = sl ? true : false;
     }

@@ -94,6 +94,24 @@ FuriHalSpiBusHandle furi_hal_spi_bus_handle_nrf24 = {
     .mode = 0,
 };
 
+#ifdef BOARD_PIN_LORA_NSS
+/* M5Stack Cap LoRa (SX1262) on the same SPI3 host as the SD card and CC1101.
+ * Its own CS pin, 8 MHz: the SX126x tops out at 16 MHz but every transaction
+ * also takes the bus-wide lock, so the lower clock costs nothing real. */
+FuriHalSpiBusHandle furi_hal_spi_bus_handle_lora = {
+    .bus = &furi_hal_spi_bus_subghz,
+    /* Same physical SCK/MOSI/MISO as the CC1101 cap (EXT 40/14/39). */
+    .miso = &gpio_ext_pa6,
+    .mosi = &gpio_ext_pa7,
+    .sck = &gpio_ext_pb3,
+    .cs = &gpio_lora_nss,
+    .device = NULL,
+    .initialized = false,
+    .frequency_hz = 8 * 1000 * 1000,
+    .mode = 0,
+};
+#endif
+
 static bool furi_hal_spi_pin_valid(const GpioPin* pin) {
     return pin && pin->pin != FURI_HAL_SPI_PIN_UNMAPPED;
 }

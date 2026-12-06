@@ -6,6 +6,9 @@
 
 #include <furi_hal_gpio.h>
 
+/* Required before the BOARD_PIN_* guards at the bottom of this header. */
+#include <boards/board.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -42,6 +45,9 @@ extern FuriHalSpiBus furi_hal_spi_bus_subghz;
 extern FuriHalSpiBusHandle furi_hal_spi_bus_handle_external;
 extern FuriHalSpiBusHandle furi_hal_spi_bus_handle_subghz;
 extern FuriHalSpiBusHandle furi_hal_spi_bus_handle_nrf24;
+#ifdef BOARD_PIN_LORA_NSS
+extern FuriHalSpiBusHandle furi_hal_spi_bus_handle_lora;
+#endif
 
 #ifdef __cplusplus
 }

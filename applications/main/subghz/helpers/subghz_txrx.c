@@ -3,6 +3,7 @@
 #include <lib/subghz/protocols/protocol_items.h>
 #include <applications/drivers/subghz/cc1101_ext/cc1101_ext_interconnect.h>
 #include <lib/subghz/devices/cc1101_int/cc1101_int_interconnect.h>
+#include <lib/subghz/devices/sx1262_int/sx1262_int_interconnect.h>
 #include <lib/subghz/blocks/custom_btn.h>
 
 #define TAG "SubGhzTxRx"
@@ -576,7 +577,12 @@ SubGhzRadioDeviceType
     subghz_txrx_radio_device_set(SubGhzTxRx* instance, SubGhzRadioDeviceType radio_device_type) {
     furi_assert(instance);
 
-    if(radio_device_type == SubGhzRadioDeviceTypeExternalCC1101 &&
+    /* With the M5Stack Cap LoRa fitted there is no CC1101 behind cc1101_ext:
+     * its is_connect() always answers yes, so it must be skipped explicitly or
+     * the CC1101 register calls would hit the SX1262. */
+    const bool lora = furi_hal_subghz_is_lora();
+
+    if(!lora && radio_device_type == SubGhzRadioDeviceTypeExternalCC1101 &&
        subghz_txrx_radio_device_is_external_connected(instance, SUBGHZ_DEVICE_CC1101_EXT_NAME)) {
         subghz_txrx_radio_device_power_on(instance);
         instance->radio_device = subghz_devices_get_by_name(SUBGHZ_DEVICE_CC1101_EXT_NAME);
@@ -587,7 +593,13 @@ SubGhzRadioDeviceType
         if(instance->radio_device_type != SubGhzRadioDeviceTypeInternal) {
             subghz_devices_end(instance->radio_device);
         }
-        instance->radio_device = subghz_devices_get_by_name(SUBGHZ_DEVICE_CC1101_INT_NAME);
+        instance->radio_device = subghz_devices_get_by_name(
+            lora ? SUBGHZ_DEVICE_SX1262_INT_NAME : SUBGHZ_DEVICE_CC1101_INT_NAME);
+        /* Only the SX1262 has a begin(): it resets and configures the chip. The
+         * internal CC1101 has none (subghz_devices_begin would return false). */
+        if(lora) {
+            subghz_devices_begin(instance->radio_device);
+        }
         instance->radio_device_type = SubGhzRadioDeviceTypeInternal;
     }
 

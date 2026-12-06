@@ -1,6 +1,7 @@
 file(GLOB_RECURSE SUBGHZ_SOURCES
     "../../lib/subghz/*.c"
     "../../lib/drivers/cc1101.c"
+    "../../lib/drivers/sx126x.c"
     "../../applications/drivers/subghz/cc1101_ext/cc1101_ext.c"
     "../../applications/drivers/subghz/cc1101_ext/cc1101_ext_interconnect.c"
 )

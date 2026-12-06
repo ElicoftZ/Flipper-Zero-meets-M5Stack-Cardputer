@@ -32,9 +32,17 @@ void furi_hal_subghz_set_async_mirror_pin(const GpioPin* pin);
 const GpioPin* furi_hal_subghz_get_data_gpio(void);
 void furi_hal_subghz_init(void);
 
-/** Whether a CC1101 responded to the probe at init (part/version not all-0/all-F).
- * False means no SubGHz radio is present (e.g. no external CC1101 module). */
+/** Whether a radio responded to the probe at init (CC1101, or SX1262 on boards
+ * with the M5Stack Cap LoRa). False means no SubGHz radio is present. */
 bool furi_hal_subghz_is_connected(void);
+
+/** True when the detected radio is an SX1262 (M5Stack Cap LoRa). */
+bool furi_hal_subghz_is_lora(void);
+
+/** Whether the radio can stream raw level/duration edges. False on SX1262, which
+ * is packet-only. True when no radio was detected so callers keep their own
+ * "not connected" handling. */
+bool furi_hal_subghz_raw_capable(void);
 
 void furi_hal_subghz_sleep(void);
 void furi_hal_subghz_dump_state(void);

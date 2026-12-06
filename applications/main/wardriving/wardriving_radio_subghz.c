@@ -3,6 +3,7 @@
 #include <furi_hal_subghz.h>
 #include <subghz/devices/registry.h>
 #include <subghz/devices/cc1101_int/cc1101_int_interconnect.h>
+#include <subghz/devices/sx1262_int/sx1262_int_interconnect.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -21,10 +22,11 @@ static const uint32_t wd_sg_freqs[WD_SG_FREQ_COUNT] = {
 };
 
 bool wd_radio_sg_present(void) {
-    /* furi_hal_subghz_is_connected() probes the SPI bus for a real CC1101.
-     * The internal registry entry exists even without hardware and its
-     * interconnect begin() is NULL, so a registry walk would always look
-     * "present"; the HAL probe is the authoritative answer. */
+    /* furi_hal_subghz_is_connected() probes the SPI bus for a real radio
+     * (CC1101, or SX1262 on the LoRa cap). The internal registry entry exists
+     * even without hardware and its interconnect begin() is NULL, so a
+     * registry walk would always look "present"; the HAL probe is the
+     * authoritative answer. */
     return furi_hal_subghz_is_connected();
 }
 
@@ -39,8 +41,13 @@ bool wd_radio_sg_start(WardrivingApp* app) {
         app->sg_owned = true;
     }
 
-    const SubGhzDevice* dev = subghz_devices_get_by_name(SUBGHZ_DEVICE_CC1101_INT_NAME);
-    if(!dev) {
+    /* With the M5Stack Cap LoRa fitted the radio is the SX1262 device. Unlike
+     * the internal CC1101 it has a begin(), which resets and configures the
+     * chip, so a failed begin means the radio is unusable. */
+    const bool lora = furi_hal_subghz_is_lora();
+    const SubGhzDevice* dev = subghz_devices_get_by_name(
+        lora ? SUBGHZ_DEVICE_SX1262_INT_NAME : SUBGHZ_DEVICE_CC1101_INT_NAME);
+    if(!dev || (lora && !subghz_devices_begin(dev))) {
         if(app->sg_owned) {
             subghz_devices_deinit();
             app->sg_owned = false;
@@ -48,10 +55,11 @@ bool wd_radio_sg_start(WardrivingApp* app) {
         return false;
     }
 
-    /* The internal device has begin == NULL: subghz_devices_begin() always
-     * returns false for it, which is what made a present radio look absent.
-     * The Sub-GHz app itself never calls begin() on the internal device; it
-     * checks furi_hal_subghz_is_connected() and then drives the radio. */
+    /* The internal CC1101 device has begin == NULL: subghz_devices_begin()
+     * always returns false for it, which is what made a present radio look
+     * absent. The Sub-GHz app itself never calls begin() on the internal
+     * device; it checks furi_hal_subghz_is_connected() and then drives the
+     * radio. */
     app->sg = dev;
     subghz_devices_reset(dev);
     subghz_devices_idle(dev);
@@ -99,8 +107,20 @@ static void wd_sg_step(WardrivingApp* app) {
             app->sg_last_hit[idx] = now;
             char ts[24];
             wd_time(ts, sizeof(ts));
-            char line[64];
-            snprintf(line, sizeof(line), "%s,%lu,%d\n", ts, (unsigned long)freq, (int)rssi);
+            /* Position trails the three columns every reader of the side log
+             * splits first; empty without a fix so the row keeps its width. */
+            char pos[40]; /* ",lat,lon" — two 15-byte coords plus separators */
+            FuriHalGpsFix fix;
+            if(wd_gps_fix(&fix)) {
+                char lat[16], lon[16];
+                wd_fmt_coord(lat, sizeof(lat), fix.latitude);
+                wd_fmt_coord(lon, sizeof(lon), fix.longitude);
+                snprintf(pos, sizeof(pos), ",%s,%s", lat, lon);
+            } else {
+                strcpy(pos, ",,");
+            }
+            char line[96];
+            snprintf(line, sizeof(line), "%s,%lu,%d%s\n", ts, (unsigned long)freq, (int)rssi, pos);
             wd_csv_sg(app, line);
             app->sg_count++;
         }

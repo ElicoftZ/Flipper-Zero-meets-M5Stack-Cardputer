@@ -27,6 +27,9 @@ typedef enum {
     // Rotates every brand family in one cycle. Appended last so the existing
     // mode values are unchanged.
     BleSpamAttackKitchenSink,
+    // Same rotation restricted to the Apple payload families in
+    // ble_spam_payloads.h.
+    BleSpamAttackAppleSink,
     BleSpamAttackCount,
 } BleSpamAttackType;
 
