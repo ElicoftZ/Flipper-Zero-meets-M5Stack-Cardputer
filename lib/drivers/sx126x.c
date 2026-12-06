@@ -691,6 +691,14 @@ float sx126x_get_rssi(Sx126x* dev) {
     return -(float)raw / 2.0f;
 }
 
+float sx126x_get_packet_rssi(Sx126x* dev) {
+    if(!dev || dev->packet_type != Sx126xPacketTypeLora) return -127.0f;
+    uint8_t status[3] = {0};
+    if(!sx126x_query(dev, SX126X_GET_PACKET_STATUS, status, sizeof(status))) return -127.0f;
+    /* rssiPkt is a signed value in -0.5 dBm steps. */
+    return -(float)(int8_t)status[0] / 2.0f;
+}
+
 float sx126x_get_snr(Sx126x* dev) {
     if(!dev || dev->packet_type != Sx126xPacketTypeLora) return 0.0f;
     uint8_t status[3] = {0};

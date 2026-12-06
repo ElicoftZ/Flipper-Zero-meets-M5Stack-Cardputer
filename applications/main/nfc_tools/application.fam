@@ -1,7 +1,10 @@
 App(
     appid="nfc_tools",
     name="NFC",
-    apptype=FlipperAppType.MENUEXTERNAL,
+    # Hidden from the main menu: its "NFC" row would otherwise sit next to the
+    # native NFC app, which is the menu entry itself now. Still reachable through
+    # the Applications list, which lists every EXTERNAL app.
+    apptype=FlipperAppType.EXTERNAL,
     entry_point="nfc_tools_app",
     requires=[
         "gui",

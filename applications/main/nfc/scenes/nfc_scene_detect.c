@@ -66,40 +66,27 @@ static void nfc_scene_detect_chameleon_worker_stop(void) {
     s_cham.running = false;
 }
 
-static void nfc_scene_detect_button_callback(
-    GuiButtonType result,
-    InputType type,
-    void* context) {
+/* Center key on the dolphin screen. Same job the widget's Chameleon button
+ * had; the animated view has no button bar, so the hook is a plain callback. */
+static void nfc_scene_detect_center_callback(void* context) {
     NfcApp* instance = context;
-    if(type == InputTypeShort && result == GuiButtonTypeCenter) {
-        view_dispatcher_send_custom_event(
-            instance->view_dispatcher, NfcCustomEventChameleonButton);
-    }
+    view_dispatcher_send_custom_event(
+        instance->view_dispatcher, NfcCustomEventChameleonButton);
 }
 
 static void nfc_scene_detect_build_view(NfcApp* instance) {
-    bool connected = chameleon_is_connected();
-    widget_reset(instance->widget);
-    widget_add_icon_element(
-        instance->widget,
-        0,
-        1,
-        connected ? &I_NFC_manual_chameleon_60x50 : &I_NFC_manual_60x50);
-    widget_add_string_multiline_element(
-        instance->widget,
-        94,
-        10,
-        AlignCenter,
-        AlignTop,
-        FontSecondary,
-        connected ? "Place Card\nat\nChameleon" : "Hold card\nnext to\nDevice");
-    widget_add_button_element(
-        instance->widget,
-        GuiButtonTypeCenter,
-        connected ? "Disconnect" : "Chameleon",
-        nfc_scene_detect_button_callback,
-        instance);
-    view_dispatcher_switch_to_view(instance->view_dispatcher, NfcViewWidget);
+    const bool connected = chameleon_is_connected();
+
+    nfc_scan_view_set_mode(instance->scan_view, NfcScanModeScanning);
+    nfc_scan_view_set_text(
+        instance->scan_view,
+        connected ? "Chameleon" : "Scanning",
+        connected ? "place card\nat the\nChameleon" : "hold card\nnext to\nthe device",
+        connected ? "OK: disconnect" : "OK: Chameleon");
+    nfc_scan_view_set_center_callback(
+        instance->scan_view, nfc_scene_detect_center_callback, instance);
+
+    view_dispatcher_switch_to_view(instance->view_dispatcher, NfcViewScan);
 }
 
 void nfc_scene_detect_scan_callback(NfcScannerEvent event, void* context) {
@@ -166,16 +153,13 @@ bool nfc_scene_detect_on_event(void* context, SceneManagerEvent event) {
                     nfc_scanner_free(instance->scanner);
                     s_cham.scanner_started = false;
                 }
-                widget_reset(instance->widget);
-                widget_add_string_element(
-                    instance->widget,
-                    64,
-                    28,
-                    AlignCenter,
-                    AlignCenter,
-                    FontPrimary,
-                    "Connecting Chameleon...");
-                view_dispatcher_switch_to_view(instance->view_dispatcher, NfcViewWidget);
+                nfc_scan_view_set_mode(instance->scan_view, NfcScanModeIdle);
+                nfc_scan_view_set_text(
+                    instance->scan_view,
+                    "Chameleon",
+                    "connecting\nover BLE...",
+                    NULL);
+                view_dispatcher_switch_to_view(instance->view_dispatcher, NfcViewScan);
                 nfc_scene_detect_chameleon_worker_start(instance);
             }
             consumed = true;
@@ -207,6 +191,8 @@ void nfc_scene_detect_on_exit(void* context) {
         nfc_scanner_free(instance->scanner);
         s_cham.scanner_started = false;
     }
+    nfc_scan_view_set_mode(instance->scan_view, NfcScanModeIdle);
+    nfc_scan_view_set_center_callback(instance->scan_view, NULL, NULL);
     widget_reset(instance->widget);
     popup_reset(instance->popup);
 

@@ -117,6 +117,9 @@ _board = os.environ.get("FLIPPER_BOARD", "")
 if _board == "m5stack_cardputer_adv":
     APPS.append("desktop_settings")
     APPS.append("macro_pad")
+    # Native SX1262 LoRa app. Only the ADV board exposes the Cap LoRa pins
+    # (BOARD_PIN_LORA_NSS and friends), so the app is not built elsewhere.
+    APPS.append("lora")
     # RocketGod's SubGHz Toolkit: read-only protocol inspection and KeeLoq key
     # export. Embedded because this board has no SD card in normal use.
     APPS.append("subghz_toolkit")

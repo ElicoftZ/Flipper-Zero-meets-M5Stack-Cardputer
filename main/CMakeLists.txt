@@ -12,6 +12,11 @@ endif()
 
 set(ENV{FLIPPER_BOARD} "${FLIPPER_BOARD}")
 
+# The app list lives in fam_config.py, which CMake cannot see on its own. Without
+# this, adding or removing an app leaves the previous generated registry and
+# source list in place and the new app silently never builds.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ESP32_DIR}/fam_config.py")
+
 execute_process(
     COMMAND
         ${Python3_EXECUTABLE}

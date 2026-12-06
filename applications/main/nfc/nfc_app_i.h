@@ -22,7 +22,7 @@
 #include <gui/modules/widget.h>
 #include "views/dict_attack.h"
 #include "views/detect_reader.h"
-#include "views/dict_attack.h"
+#include "views/nfc_scan_view.h"
 
 #include <nfc/scenes/nfc_scene.h>
 #include "helpers/nfc_detected_protocols.h"
@@ -166,6 +166,7 @@ struct NfcApp {
     Widget* widget;
     DetectReader* detect_reader;
     DictAttack* dict_attack;
+    NfcScanView* scan_view;
 
     Nfc* nfc;
     NfcPoller* poller;
@@ -207,6 +208,7 @@ typedef enum {
     NfcViewWidget,
     NfcViewDictAttack,
     NfcViewDetectReader,
+    NfcViewScan,
 } NfcView;
 
 typedef enum {

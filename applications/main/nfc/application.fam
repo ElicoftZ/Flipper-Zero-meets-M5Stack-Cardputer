@@ -1,7 +1,9 @@
 App(
     appid="nfc",
     name="NFC",
-    apptype=FlipperAppType.EXTERNAL,
+    # MENUEXTERNAL so the main menu's NFC entry opens this app directly. It was
+    # EXTERNAL, which buried it behind the nfc_tools menu: two menus to one app.
+    apptype=FlipperAppType.MENUEXTERNAL,
     targets=["f7", "f32"],
     entry_point="nfc_app",
     icon="A_NFC_14",

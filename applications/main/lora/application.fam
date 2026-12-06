@@ -1,0 +1,12 @@
+App(
+    appid="lora",
+    name="LoRa",
+    apptype=FlipperAppType.MENUEXTERNAL,
+    entry_point="lora_app",
+    stack_size=8 * 1024,
+    # Own glyph: the mesh mark lives in lora_icon.c, not the shared asset pack,
+    # so the menu tile does not duplicate the Sub-GHz remote.
+    icon="A_Lora_14",
+    order=12,
+    fap_libs=["assets"],
+)

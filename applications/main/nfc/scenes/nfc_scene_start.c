@@ -21,10 +21,8 @@ void nfc_scene_start_submenu_callback(void* context, uint32_t index);
  * scene shows what is missing, keeps the app open, and polls until the module
  * appears, then unlocks itself with no user action.
  *
- * Single app instance, so file-scope state is safe here. The popup does not copy
- * the strings it is given, hence the static body buffer. */
+ * Single app instance, so file-scope state is safe here. */
 static FuriTimer* nfc_start_module_timer = NULL;
-static char nfc_start_module_text[96];
 
 static bool nfc_start_module_attached(void) {
     FuriHalNfcError err = furi_hal_nfc_is_hal_ready();
@@ -86,18 +84,18 @@ static void nfc_start_show_lock(NfcApp* nfc) {
     /* The trailing backend name is the on-screen diagnostic: it tells the user
      * (and whoever they report to) whether nothing answered on the Grove bus at
      * all, or a front-end was found and then lost. FURI_LOG is unreadable on
-     * this board, so this line is the only probe output that exists. */
-    snprintf(
-        nfc_start_module_text,
-        sizeof(nfc_start_module_text),
-        "Plug the NFC/RFID unit\ninto the Grove port.\nUnlocks automatically.\n[%s]",
+     * this board, so this line is the only probe output that exists.
+     *
+     * Dolphin instead of a bare popup: the mascot waits with the user, and the
+     * slow wave makes "still polling the Grove port" visible without a spinner
+     * that looks like a freeze. */
+    nfc_scan_view_set_mode(nfc->scan_view, NfcScanModeIdle);
+    nfc_scan_view_set_text(
+        nfc->scan_view,
+        "NFC",
+        "not attached\nplug the unit\ninto Grove",
         furi_hal_nfc_get_backend_name());
-
-    Popup* popup = nfc->popup;
-    popup_reset(popup);
-    popup_set_header(popup, "NFC not attached", 64, 2, AlignCenter, AlignTop);
-    popup_set_text(popup, nfc_start_module_text, 64, 18, AlignCenter, AlignTop);
-    view_dispatcher_switch_to_view(nfc->view_dispatcher, NfcViewPopup);
+    view_dispatcher_switch_to_view(nfc->view_dispatcher, NfcViewScan);
 
     if(!nfc_start_module_timer) {
         nfc_start_module_timer =
@@ -193,5 +191,6 @@ void nfc_scene_start_on_exit(void* context) {
         furi_timer_free(nfc_start_module_timer);
         nfc_start_module_timer = NULL;
     }
+    nfc_scan_view_set_mode(nfc->scan_view, NfcScanModeIdle);
     submenu_reset(nfc->submenu);
 }

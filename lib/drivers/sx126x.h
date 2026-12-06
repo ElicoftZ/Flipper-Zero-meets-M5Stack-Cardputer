@@ -159,6 +159,10 @@ bool sx126x_read_packet(Sx126x* dev, uint8_t* data, uint8_t* size);
 /** Instantaneous RSSI in dBm. */
 float sx126x_get_rssi(Sx126x* dev);
 
+/** RSSI of the packet that just arrived, in dBm. Valid until the next packet;
+ * reads GetPacketStatus, which the SX126x latches on CRC completion. */
+float sx126x_get_packet_rssi(Sx126x* dev);
+
 /** Packet SNR in dB (LoRa only, 0 for GFSK). */
 float sx126x_get_snr(Sx126x* dev);
 

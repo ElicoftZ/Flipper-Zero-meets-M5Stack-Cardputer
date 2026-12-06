@@ -143,6 +143,11 @@ NfcApp* nfc_app_alloc(void) {
         NfcViewDetectReader,
         detect_reader_get_view(instance->detect_reader));
 
+    // Animated dolphin scan screen
+    instance->scan_view = nfc_scan_view_alloc();
+    view_dispatcher_add_view(
+        instance->view_dispatcher, NfcViewScan, nfc_scan_view_get_view(instance->scan_view));
+
     instance->iso14443_3a_edit_data = iso14443_3a_alloc();
     instance->file_path = furi_string_alloc_set(NFC_APP_FOLDER);
     instance->file_name = furi_string_alloc();
@@ -213,6 +218,10 @@ void nfc_app_free(NfcApp* instance) {
     // Detect reader
     view_dispatcher_remove_view(instance->view_dispatcher, NfcViewDetectReader);
     detect_reader_free(instance->detect_reader);
+
+    // Animated dolphin scan screen
+    view_dispatcher_remove_view(instance->view_dispatcher, NfcViewScan);
+    nfc_scan_view_free(instance->scan_view);
 
     // View Dispatcher
     view_dispatcher_free(instance->view_dispatcher);
@@ -451,9 +460,19 @@ void nfc_show_loading_popup(void* context, bool show) {
     NfcApp* nfc = context;
 
     if(show) {
-        // Raise timer priority so that animations can play
+        /* Dolphin with live field arcs instead of the generic A_Loading_24
+         * spinner. Same contract as before: switch in, let the caller switch
+         * out, and keep the elevated timer priority so the animation runs.
+         * nfc_device_set_loading_callback is registered before the view exists,
+         * so an early call must fall through to the plain Loading view. */
         furi_timer_set_thread_priority(FuriTimerThreadPriorityElevated);
-        view_dispatcher_switch_to_view(nfc->view_dispatcher, NfcViewLoading);
+        if(nfc->scan_view) {
+            nfc_scan_view_set_mode(nfc->scan_view, NfcScanModeScanning);
+            nfc_scan_view_set_text(nfc->scan_view, "Working", "please wait", NULL);
+            view_dispatcher_switch_to_view(nfc->view_dispatcher, NfcViewScan);
+        } else {
+            view_dispatcher_switch_to_view(nfc->view_dispatcher, NfcViewLoading);
+        }
     } else {
         // Restore default timer priority
         furi_timer_set_thread_priority(FuriTimerThreadPriorityNormal);
