@@ -3,13 +3,13 @@
 A browser-based flasher for the **M5Stack Cardputer-ADV** (ESP32-S3). No install —
 it uses **Web Serial + esptool-js** to flash directly from a Chromium browser.
 
-Flow: **Connect** → pick the serial port → choose **Beta** or **Stable** → watch the
-log + progress bar → *"Flash successful"*.
+Flow: **Connect** → pick the serial port → choose **Current build** or **Stable** →
+watch the log + progress bar → *"Flash successful"*.
 
-- **Beta** pulls `firmware/Flipper-universal-merged.bin` from this same Pages
-  site (deployed from `Beta_Firmware/Flipper-universal-merged.bin`), so flashing
-  needs only github.io — not raw.githubusercontent.com, the GitHub API, or an
-  account. The raw URL is kept only as a fallback for local previews.
+- **Current build** pulls `firmware/Flipper-universal-merged.bin` from this same
+  Pages site. The image is never committed: the deploy workflow downloads the ADV
+  build artifact and stages it there, so flashing needs only github.io — not
+  raw.githubusercontent.com, the GitHub API, or an account.
 - **Local .bin** lets you pick a merged image already on this PC and flash it via
   the same flow — useful when GitHub is unreachable or you built the image
   yourself.
