@@ -160,6 +160,13 @@ jobs:
           echo "=== Staged artifact contents ==="
           ls -lh "$STAGE" "$STAGE/bootloader" "$STAGE/partition_table"
 
+      - name: Validate SD card pack (ADV only)
+        if: matrix.board.name == 'm5stack_cardputer_adv'
+        run: |
+          # Fails the build if an animation frame, meta.txt or asset-pack
+          # manifest no longer matches what the desktop reads off the card.
+          python3 tools/check_sdcard_pack.py
+
       - name: Package SD card starter (ADV only)
         if: matrix.board.name == 'm5stack_cardputer_adv'
         run: |
