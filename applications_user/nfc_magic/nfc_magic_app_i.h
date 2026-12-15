@@ -42,6 +42,7 @@ extern const Icon I_DolphinCommon_56x48;
 #include "magic/protocols/gen4/gen4_poller.h"
 
 #include "nfc/protocols/mf_classic/mf_classic_poller.h"
+#include "nfc/protocols/mf_classic/mf_classic_poller_sync.h"
 
 #define NFC_APP_FOLDER           ANY_PATH("nfc")
 #define NFC_APP_EXTENSION        ".nfc"
@@ -139,6 +140,10 @@ struct NfcMagicApp {
 
     Gen4Poller* gen4_poller;
     UscuidUlPoller* uscuid_ul_poller;
+
+    bool cuid_std_mode;
+    FuriThread* cuid_std_worker;
+    volatile bool cuid_std_stop;
 
     Gen4* gen4_data;
 

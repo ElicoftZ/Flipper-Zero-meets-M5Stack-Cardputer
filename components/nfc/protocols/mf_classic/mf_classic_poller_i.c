@@ -379,27 +379,24 @@ MfClassicError mf_classic_poller_write_block(
     Iso14443_3aError error = Iso14443_3aErrorNone;
     bool pn532_auth = furi_hal_nfc_pn532_mf_is_authed();
 
+    if(pn532_auth) {
+        FuriHalNfcError hal_err = furi_hal_nfc_pn532_mf_write(block_num, data->data);
+        return (hal_err == FuriHalNfcErrorNone) ? MfClassicErrorNone : MfClassicErrorProtocol;
+    }
+
     do {
         /* Phase 1: Send write command */
         uint8_t write_block_cmd[2] = {MF_CLASSIC_CMD_WRITE_BLOCK, block_num};
         bit_buffer_copy_bytes(instance->tx_plain_buffer, write_block_cmd, sizeof(write_block_cmd));
         iso14443_crc_append(Iso14443CrcTypeA, instance->tx_plain_buffer);
 
-        if(pn532_auth) {
-            error = iso14443_3a_poller_send_standard_frame(
-                instance->iso14443_3a_poller,
-                instance->tx_plain_buffer,
-                instance->rx_plain_buffer,
-                MF_CLASSIC_FWT_FC);
-        } else {
-            crypto1_encrypt(
-                instance->crypto, NULL, instance->tx_plain_buffer, instance->tx_encrypted_buffer);
-            error = iso14443_3a_poller_txrx_custom_parity(
-                instance->iso14443_3a_poller,
-                instance->tx_encrypted_buffer,
-                instance->rx_encrypted_buffer,
-                MF_CLASSIC_FWT_FC);
-        }
+        crypto1_encrypt(
+            instance->crypto, NULL, instance->tx_plain_buffer, instance->tx_encrypted_buffer);
+        error = iso14443_3a_poller_txrx_custom_parity(
+            instance->iso14443_3a_poller,
+            instance->tx_encrypted_buffer,
+            instance->rx_encrypted_buffer,
+            MF_CLASSIC_FWT_FC);
         if(error != Iso14443_3aErrorNone) {
             ret = mf_classic_process_error(error);
             break;

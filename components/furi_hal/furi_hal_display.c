@@ -116,6 +116,27 @@ static volatile bool panel_suspended = false;
 static const uint8_t* last_frame = NULL;
 static uint32_t last_frame_size = 0;
 
+static FuriMutex* display_mutex = NULL;
+
+static void display_bus_lock(void) {
+    if(!display_mutex) {
+        display_mutex = furi_mutex_alloc(FuriMutexTypeRecursive);
+        furi_check(display_mutex);
+    }
+    furi_check(furi_mutex_acquire(display_mutex, FuriWaitForever) == FuriStatusOk);
+#if BOARD_CC1101_SPI_SHARED || (defined(BOARD_SD_SPI_HOST) && BOARD_LCD_SPI_HOST == BOARD_SD_SPI_HOST)
+    furi_hal_spi_bus_lock();
+#endif
+}
+
+static void display_bus_unlock(void) {
+#if BOARD_CC1101_SPI_SHARED || (defined(BOARD_SD_SPI_HOST) && BOARD_LCD_SPI_HOST == BOARD_SD_SPI_HOST)
+    furi_hal_spi_bus_unlock();
+#endif
+    furi_check(display_mutex);
+    furi_check(furi_mutex_release(display_mutex) == FuriStatusOk);
+}
+
 static bool furi_hal_display_flush_done_callback(
     esp_lcd_panel_io_handle_t panel_io,
     esp_lcd_panel_io_event_data_t* edata,
@@ -160,13 +181,13 @@ static void display_fill_color(uint16_t color) {
     uint16_t* line = heap_caps_malloc(LCD_H_RES * sizeof(uint16_t), MALLOC_CAP_DMA);
     if(!line) return;
     for(int i = 0; i < LCD_H_RES; i++) line[i] = color;
-    furi_hal_spi_bus_lock();
+    display_bus_lock();
     for(int y = 0; y < LCD_V_RES; y++) {
         furi_hal_display_prepare_flush();
         esp_lcd_panel_draw_bitmap(panel_handle, 0, y, LCD_H_RES, y + 1, line);
         furi_hal_display_wait_flush();
     }
-    furi_hal_spi_bus_unlock();
+    display_bus_unlock();
     free(line);
 }
 
@@ -195,7 +216,7 @@ static inline uint16_t display_col_color(size_t panel_x, size_t phase) {
 void furi_hal_display_set_bg_gradient(
     const uint32_t* stops_rgb888, uint8_t count, uint8_t mode, bool horizontal) {
     /* Serialize LUT updates with display rendering. */
-    furi_hal_spi_bus_lock();
+    display_bus_lock();
     /* Fewer than two stops is not a gradient -- fall back to the flat color. */
     if(!stops_rgb888 || count < 2) {
         grad_enabled = false;
@@ -203,7 +224,7 @@ void furi_hal_display_set_bg_gradient(
             free(grad_lut);
             grad_lut = NULL;
         }
-        furi_hal_spi_bus_unlock();
+        display_bus_unlock();
         return;
     }
     if(count > FURI_HAL_DISPLAY_GRADIENT_MAX_STOPS) {
@@ -219,7 +240,7 @@ void furi_hal_display_set_bg_gradient(
              * Identical visuals to "gradient disabled" in the settings. */
             ESP_LOGE(TAG, "Failed to allocate gradient LUT (%d bytes)",
                      (int)(GRAD_LUT_SIZE * GRAD_DITHER * sizeof(uint16_t)));
-            furi_hal_spi_bus_unlock();
+            display_bus_unlock();
             return;
         }
     }
@@ -281,7 +302,7 @@ void furi_hal_display_set_bg_gradient(
         }
     }
     grad_enabled = true;
-    furi_hal_spi_bus_unlock();
+    display_bus_unlock();
 }
 
 /* Paint a rectangle with the background: one gradient row/col per pixel when
@@ -474,7 +495,7 @@ void furi_hal_display_commit(const uint8_t* data, uint32_t size) {
      * Byte at [page * 128 + x]: bit n = pixel at (x, page*8 + n)
      * Bit 0 = top pixel in tile, bit 7 = bottom pixel in tile
      */
-    furi_hal_spi_bus_lock();
+    display_bus_lock();
 
     /* Repaint the margin strips with the current fg_color every frame so the
      * entire screen tracks UI Color changes. Without this the init-time fill
@@ -548,7 +569,7 @@ void furi_hal_display_commit(const uint8_t* data, uint32_t size) {
         furi_hal_display_wait_flush();
     }
 
-    furi_hal_spi_bus_unlock();
+    display_bus_unlock();
 }
 
 /* ~90% of 255. The Cardputer-ADV panel's backlight boost driver only emits
@@ -568,7 +589,7 @@ void furi_hal_display_set_backlight(uint8_t brightness) {
 
 void furi_hal_display_sleep(void) {
     if(!panel_handle) return;
-    furi_hal_spi_bus_lock();
+    display_bus_lock();
     /* Set the guard while holding the bus lock: furi_hal_display_commit() holds
      * the same lock for an entire frame, so any in-flight frame has already
      * finished and no new one can start once the lock is released. This keeps
@@ -582,7 +603,7 @@ void furi_hal_display_sleep(void) {
          * on wake and only has to be repainted if a frame was cut short. */
         esp_lcd_panel_io_tx_param(lcd_io_handle, 0x10 /* SLPIN */, NULL, 0);
     }
-    furi_hal_spi_bus_unlock();
+    display_bus_unlock();
     /* ST7789 requires 5 ms after SLPIN before the next command. */
     furi_delay_ms(5);
 }
@@ -590,24 +611,24 @@ void furi_hal_display_sleep(void) {
 void furi_hal_display_wake(void) {
     if(!panel_handle) return;
 
-    furi_hal_spi_bus_lock();
+    display_bus_lock();
     if(lcd_io_handle) {
         esp_lcd_panel_io_tx_param(lcd_io_handle, 0x11 /* SLPOUT */, NULL, 0);
     }
-    furi_hal_spi_bus_unlock();
+    display_bus_unlock();
     /* ST7789 datasheet: 120 ms after SLPOUT before any further command or
      * pixel data. Sleeping on this is what stops the first stripe after a wake
      * from being dropped, which showed up as a garbled band along the top. */
     furi_delay_ms(120);
 
-    furi_hal_spi_bus_lock();
+    display_bus_lock();
     esp_lcd_panel_disp_on_off(panel_handle, true);
     /* Drop any completion token left over from a flush that the suspend
      * interrupted, so the repaint below waits on its own interrupt instead of
      * matching a stale one. */
     if(lcd_flush_done) xSemaphoreTake(lcd_flush_done, 0);
     panel_suspended = false;
-    furi_hal_spi_bus_unlock();
+    display_bus_unlock();
 
     /* Repaint the entire panel from the retained framebuffer. The GUI only
      * commits when its canvas is dirtied, so without this a stripe torn by the

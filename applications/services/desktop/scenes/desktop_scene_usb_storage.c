@@ -53,7 +53,9 @@ static bool desktop_usb_storage_enter(Desktop* desktop, const char** error_msg) 
     if(s_sd_was_mounted) {
         FS_Error err = storage_sd_unmount(storage);
         if(err != FSE_OK) {
-            FURI_LOG_W(TAG, "storage_sd_unmount returned %d (continuing)", err);
+            FURI_LOG_E(TAG, "storage_sd_unmount failed: %d", err);
+            *error_msg = "SD busy (files open)";
+            return false;
         }
     }
 

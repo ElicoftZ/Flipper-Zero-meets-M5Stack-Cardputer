@@ -380,8 +380,8 @@ static void input_event_callback(const void* value, void* context) {
     furi_assert(context);
 
     NotificationApp* app = context;
-    /* Any input resets the idle-sleep countdown. */
-    if(app->sleep_timer) {
+    /* Any input resets the idle-sleep countdown, if armed. */
+    if(app->sleep_timer && furi_timer_is_running(app->sleep_timer)) {
         furi_timer_restart(app->sleep_timer, furi_ms_to_ticks(NOTIFICATION_SLEEP_IDLE_MS));
     }
     notification_message(app, &sequence_display_backlight_on);
@@ -396,7 +396,9 @@ static void input_event_callback(const void* value, void* context) {
     }
 }
 
-static void notification_message_send(
+static uint32_t notification_dropped_count = 0;
+
+static bool notification_message_send(
     NotificationApp* app,
     NotificationAppMessageType type,
     const NotificationSequence* sequence,
@@ -410,7 +412,21 @@ static void notification_message_send(
         .back_event = back_event,
     };
 
-    furi_check(furi_message_queue_put(app->queue, &message, FuriWaitForever) == FuriStatusOk);
+    if(back_event == NULL) {
+        if(furi_message_queue_put(app->queue, &message, 0) != FuriStatusOk) {
+            notification_dropped_count++;
+            if(notification_dropped_count == 1 || (notification_dropped_count % 32) == 0) {
+                FURI_LOG_W(TAG, "Queue full, dropped=%lu", (unsigned long)notification_dropped_count);
+            }
+            return false;
+        }
+    } else {
+        if(furi_message_queue_put(app->queue, &message, furi_ms_to_ticks(1000)) != FuriStatusOk) {
+            FURI_LOG_W(TAG, "Queue full on blocking send");
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool notification_load_settings(NotificationApp* app) {
@@ -914,7 +930,7 @@ void notification_apply_ui_color(NotificationApp* app) {
 static NotificationApp* notification_app_alloc(void) {
     NotificationApp* app = malloc(sizeof(NotificationApp));
 
-    app->queue = furi_message_queue_alloc(8, sizeof(NotificationAppMessage));
+    app->queue = furi_message_queue_alloc(32, sizeof(NotificationAppMessage));
     app->display_timer = furi_timer_alloc(notification_display_timer, FuriTimerTypeOnce, app);
     app->night_shift_timer = furi_timer_alloc(night_shift_timer_callback, FuriTimerTypePeriodic, app);
     app->night_shift_demo_timer = furi_timer_alloc(night_shift_demo_timer_callback, FuriTimerTypeOnce, app);
@@ -1054,9 +1070,10 @@ void notification_message(NotificationApp* app, const NotificationSequence* sequ
 void notification_message_block(NotificationApp* app, const NotificationSequence* sequence) {
     FuriEventFlag* back_event = furi_event_flag_alloc();
 
-    notification_message_send(app, NotificationLayerMessage, sequence, back_event);
-    furi_event_flag_wait(
-        back_event, NOTIFICATION_EVENT_COMPLETE, FuriFlagWaitAny, FuriWaitForever);
+    if(notification_message_send(app, NotificationLayerMessage, sequence, back_event)) {
+        furi_event_flag_wait(
+            back_event, NOTIFICATION_EVENT_COMPLETE, FuriFlagWaitAny, FuriWaitForever);
+    }
     furi_event_flag_free(back_event);
 }
 
@@ -1069,9 +1086,10 @@ void notification_internal_message_block(
     const NotificationSequence* sequence) {
     FuriEventFlag* back_event = furi_event_flag_alloc();
 
-    notification_message_send(app, InternalLayerMessage, sequence, back_event);
-    furi_event_flag_wait(
-        back_event, NOTIFICATION_EVENT_COMPLETE, FuriFlagWaitAny, FuriWaitForever);
+    if(notification_message_send(app, InternalLayerMessage, sequence, back_event)) {
+        furi_event_flag_wait(
+            back_event, NOTIFICATION_EVENT_COMPLETE, FuriFlagWaitAny, FuriWaitForever);
+    }
     furi_event_flag_free(back_event);
 }
 

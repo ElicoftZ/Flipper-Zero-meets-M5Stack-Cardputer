@@ -474,6 +474,8 @@ bool furi_hal_power_take_g0_wake(void) {
 }
 
 bool furi_hal_power_light_sleep(void) {
+    if(!furi_hal_power_sleep_available()) return false;
+
     /* Inhibit while USB is connected: keep the console / flashing port alive and
      * avoid re-enumerating the USB-Serial-JTAG on every sleep/wake cycle. */
     furi_hal_power_refresh_sample();

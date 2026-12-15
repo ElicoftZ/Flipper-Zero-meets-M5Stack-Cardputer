@@ -542,6 +542,8 @@ FuriHalNfcError furi_hal_nfc_pn532_mf_auth(
     const uint8_t* uid,
     uint8_t uid_len);
 
+FuriHalNfcError furi_hal_nfc_pn532_mf_write(uint8_t block_num, const uint8_t* data);
+
 /**
  * @brief Check if PN532 native Mifare Classic auth is active.
  * @return true if authenticated via pn532_mf_auth

@@ -1,9 +1,10 @@
 #include "subghz_jammer.h"
 #include <furi.h>
 #include <furi_hal.h>
+#include <furi_hal_diag.h>
 #include <furi_hal_region.h>
+#include <cc1101_regs.h>
 #include <gui/elements.h>
-#include <toolbox/level_duration.h>
 #include <subghz/devices/devices.h>
 
 #define TAG "SubGhzJammer"
@@ -43,68 +44,59 @@ struct SubGhzJammer {
     size_t freq_index; // index into the setting frequency list
 
     const SubGhzDevice* device;
-    volatile bool tx_running; // read from the async-TX callback (ISR/timer context)
-    volatile bool async_level; // current OOK line state inside the callback
-    uint32_t async_rng; // xorshift state (no rand() — must stay ISR-safe)
+    volatile bool tx_running;
 
     FuriTimer* graph_timer;
 };
 
-/* Continuous async-TX yield callback.
- *
- * Runs in timer/ISR context, so it must stay lightweight: no logging, no
- * malloc, no locks. It keeps toggling the OOK data line forever (until
- * tx_running clears), which holds the CC1101 in TX the whole time — unlike the
- * old packet worker, which framed ≤60-byte packets and dropped to idle/RX in
- * between (the gaps that were observed on the spectrum).
- *
- * The async-TX middleware merges equal consecutive levels and only emits a
- * sample on a transition, so a constant level would loop forever — we must
- * alternate. Highs dominate (long carrier-on, short off) for a near-continuous,
- * high-duty jam; durations are slightly randomized to spread the energy. */
-static LevelDuration jammer_async_tx_yield(void* context) {
-    SubGhzJammer* instance = context;
-    if(!instance->tx_running) return level_duration_reset();
+/* CC1101 hardware PN9 wideband 2-FSK noise TX preset (zero GDO0/RMT dependency, +12 dBm). */
+static const uint8_t subghz_jammer_pn9_regs[] = {
+    CC1101_IOCFG0,   0x2E, /* Hi-Z */
+    CC1101_FIFOTHR,  0x47,
+    CC1101_PKTCTRL0, 0x22, /* PN9 random TX, infinite length, no whitening */
+    CC1101_FSCTRL1,  0x06,
+    CC1101_MDMCFG4,  0x1D, /* ~250 kBaud, wide BW */
+    CC1101_MDMCFG3,  0x3B,
+    CC1101_MDMCFG2,  0x00, /* 2-FSK, no preamble/sync */
+    CC1101_MDMCFG1,  0x00,
+    CC1101_MDMCFG0,  0x00,
+    CC1101_DEVIATN,  0x77, /* max FSK deviation */
+    CC1101_MCSM0,    0x18, /* autocalibrate IDLE->TX */
+    CC1101_FOCCFG,   0x18,
+    CC1101_FREND0,   0x10, /* PATABLE[0] for 2-FSK */
+    CC1101_FREND1,   0xB6,
+    0,               0,
+    /* PATABLE[8]: +12 dBm */
+    0xC0, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
 
-    uint32_t x = instance->async_rng;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    instance->async_rng = x;
-
-    instance->async_level = !instance->async_level;
-    uint32_t duration = instance->async_level ? (400 + (x % 600)) : (20 + (x % 60));
-    return level_duration_make(instance->async_level, duration);
-}
-
-/* Bring the radio up on the given frequency and start continuous noise TX. */
-static void jammer_jam_start(SubGhzJammer* instance, uint32_t frequency) {
-    if(!instance->device) return;
+/* Bring the radio up on the given frequency and start hardware PN9 noise TX. */
+static bool jammer_jam_start(SubGhzJammer* instance, uint32_t frequency) {
+    if(!instance->device) return false;
 
     subghz_devices_reset(instance->device);
     subghz_devices_idle(instance->device);
-    subghz_devices_load_preset(instance->device, FuriHalSubGhzPresetOok650Async, NULL);
+    subghz_devices_load_preset(
+        instance->device, FuriHalSubGhzPresetCustom, (uint8_t*)subghz_jammer_pn9_regs);
     subghz_devices_set_frequency(instance->device, frequency);
 
-    instance->async_level = false;
-    instance->async_rng = (frequency ^ furi_get_tick()) | 1u; // xorshift seed, never 0
-    instance->tx_running = true;
-
-    if(!subghz_devices_start_async_tx(instance->device, jammer_async_tx_yield, instance)) {
+    bool ok = subghz_devices_set_tx(instance->device);
+    fw_diag_log("SG jam f=%lu ok=%d", (unsigned long)frequency, (int)ok);
+    if(!ok) {
         instance->tx_running = false;
         subghz_devices_idle(instance->device);
-        FURI_LOG_E(TAG, "start_async_tx failed");
-    } else {
-        FURI_LOG_I(TAG, "Jamming on %lu Hz", frequency);
+        FURI_LOG_E(TAG, "set_tx failed");
+        return false;
     }
+
+    instance->tx_running = true;
+    FURI_LOG_I(TAG, "Jamming (PN9) on %lu Hz", frequency);
+    return true;
 }
 
 static void jammer_jam_stop(SubGhzJammer* instance) {
     if(!instance->device) return;
-    if(instance->tx_running) {
-        instance->tx_running = false; // callback yields reset on next call
-        subghz_devices_stop_async_tx(instance->device);
-    }
+    instance->tx_running = false;
     subghz_devices_idle(instance->device);
 }
 
@@ -122,7 +114,10 @@ static void jammer_toggle(SubGhzJammer* instance) {
         true);
 
     if(now_running) {
-        jammer_jam_start(instance, frequency);
+        if(!jammer_jam_start(instance, frequency)) {
+            with_view_model(
+                instance->view, SubGhzJammerModel * model, { model->is_running = false; }, true);
+        }
     } else {
         jammer_jam_stop(instance);
     }
@@ -147,7 +142,10 @@ static void jammer_step_frequency(SubGhzJammer* instance, bool up) {
 
     if(instance->tx_running) {
         jammer_jam_stop(instance);
-        jammer_jam_start(instance, frequency);
+        if(!jammer_jam_start(instance, frequency)) {
+            with_view_model(
+                instance->view, SubGhzJammerModel * model, { model->is_running = false; }, true);
+        }
     }
 }
 
@@ -254,8 +252,6 @@ SubGhzJammer* subghz_jammer_alloc(void) {
     instance->freq_index = 0;
     instance->device = NULL;
     instance->tx_running = false;
-    instance->async_level = false;
-    instance->async_rng = 1u;
     instance->graph_timer =
         furi_timer_alloc(jammer_graph_timer_callback, FuriTimerTypePeriodic, instance);
 

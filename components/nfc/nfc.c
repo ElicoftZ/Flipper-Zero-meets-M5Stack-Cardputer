@@ -52,6 +52,7 @@ struct Nfc {
      * transaction timeout, so the worker checks this flag between handler
      * invocations instead of relying on the state field alone. */
     volatile bool stop_requested;
+    volatile bool start_pending;
 
     uint32_t fdt_listen_fc;
     uint32_t mask_rx_time_fc;
@@ -219,6 +220,7 @@ bool nfc_worker_poller_ready_handler(Nfc* instance) {
 
     NfcEvent event = {.type = NfcEventTypePollerReady};
     command = instance->callback(event, instance->context);
+    instance->start_pending = false;
     if(command == NfcCommandReset) {
         instance->poller_state = NfcPollerStateReset;
     } else if(command == NfcCommandStop) {
@@ -245,6 +247,7 @@ bool nfc_worker_poller_stop_handler(Nfc* instance) {
     // Wait after field is off some time to reset tag power
     furi_delay_ms(10);
     instance->poller_state = NfcPollerStateStart;
+    instance->start_pending = false;
 
     return true;
 }
@@ -268,7 +271,7 @@ static int32_t nfc_worker_poller(void* context) {
 
     bool exit = false;
     while(!exit) {
-        if(instance->stop_requested) {
+        if(instance->stop_requested && !instance->start_pending) {
             instance->poller_state = NfcPollerStateStop;
         }
         exit = nfc_worker_poller_state_handlers[instance->poller_state](instance);
@@ -292,6 +295,7 @@ Nfc* nfc_alloc(void) {
     if(!instance) return NULL; /* out of RAM */
     instance->hal_acquired = false;
     instance->stop_requested = false;
+    instance->start_pending = false;
     instance->state = NfcStateIdle;
     instance->comm_state = NfcCommStateIdle;
     instance->config_state = NfcConfigurationStateIdle;
@@ -389,6 +393,7 @@ void nfc_start(Nfc* instance, NfcEventCallback callback, void* context) {
     instance->callback = callback;
     instance->context = context;
     instance->stop_requested = false;
+    instance->start_pending = (instance->mode == NfcModePoller);
     if(!instance->worker_thread) {
         instance->worker_thread = furi_thread_alloc_ex(
             "NfcWorker", 8 * 1024, nfc_worker_poller, instance);

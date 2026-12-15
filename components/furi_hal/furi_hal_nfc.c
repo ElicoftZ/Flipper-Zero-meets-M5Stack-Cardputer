@@ -1212,6 +1212,21 @@ const char* furi_hal_nfc_get_backend_name(void) {
 }
 
 FuriHalNfcError furi_hal_nfc_acquire(void) {
+    if(nfc_hal_ready) {
+        uint8_t probe_addr = 0;
+        if(nfc_backend == NfcBackendPn532I2c) {
+            probe_addr = PN532_I2C_ADDR;
+        } else if(nfc_backend == NfcBackendWs1850sI2c) {
+            probe_addr = WS1850_I2C_ADDR;
+        } else if(nfc_backend == NfcBackendSt25r3916I2c) {
+            probe_addr = ST25R_I2C_ADDR;
+        }
+        if(probe_addr && !nfc_i2c_probe_addr(probe_addr)) {
+            FURI_LOG_W(TAG, "NFC I2C 0x%02X lost, re-probing", probe_addr);
+            nfc_hal_ready = false;
+            nfc_backend = NfcBackendNone;
+        }
+    }
     if(!nfc_hal_ready) {
         nfc_probe_and_init();
         if(!nfc_hal_ready) return FuriHalNfcErrorCommunication;
@@ -2869,6 +2884,35 @@ bool furi_hal_nfc_uses_native_mf_auth(void) {
     return nfc_backend == NfcBackendPn532I2c;
 }
 
+FuriHalNfcError furi_hal_nfc_pn532_mf_write(uint8_t block_num, const uint8_t* data) {
+    if(!nfc_hal_ready || pn532_target_number == 0 || !data) {
+        return FuriHalNfcErrorCommunication;
+    }
+
+    uint8_t cmd[4 + 16];
+    cmd[0] = PN532_CMD_INDATAEXCHANGE;
+    cmd[1] = pn532_target_number;
+    cmd[2] = 0xA0; /* MIFARE Classic WRITE */
+    cmd[3] = block_num;
+    memcpy(&cmd[4], data, 16);
+
+    uint8_t resp[4];
+    size_t resp_len = sizeof(resp);
+    FuriHalNfcError err = pn532_send_command(cmd, sizeof(cmd), resp, &resp_len, 1000);
+    if(err == FuriHalNfcErrorNone && resp_len >= 1 && resp[0] == PN532_STATUS_OK) {
+        pn532_cache_time_us = esp_timer_get_time();
+        return FuriHalNfcErrorNone;
+    }
+
+    FURI_LOG_D(
+        TAG,
+        "MF write FAILED: block=%d err=%d status=%02X",
+        block_num,
+        (int)err,
+        resp_len > 0 ? resp[0] : 0xFF);
+    return FuriHalNfcErrorCommunication;
+}
+
 #else /* !BOARD_HAS_NFC */
 
 /* ── No NFC hardware: all functions return errors or no-ops ────────────── */
@@ -2947,5 +2991,8 @@ FuriHalNfcError furi_hal_nfc_pn532_mf_auth(uint8_t b, const uint8_t* k, uint8_t 
 bool furi_hal_nfc_pn532_mf_is_authed(void) { return false; }
 void furi_hal_nfc_pn532_mf_deauth(void) {}
 bool furi_hal_nfc_uses_native_mf_auth(void) { return false; }
+FuriHalNfcError furi_hal_nfc_pn532_mf_write(uint8_t b, const uint8_t* d) {
+    UNUSED(b); UNUSED(d); return FuriHalNfcErrorCommunication;
+}
 
 #endif /* BOARD_HAS_NFC */

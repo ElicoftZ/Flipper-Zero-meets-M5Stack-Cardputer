@@ -118,6 +118,8 @@ void pipe_install_as_stdio(PipeSide* pipe) {
     furi_check(pipe);
     furi_thread_set_stdout_callback(pipe_stdout_cb, pipe);
     furi_thread_set_stdin_callback(pipe_stdin_cb, pipe);
+    setvbuf(stdin, NULL, _IONBF, 0);
+    setvbuf(stdout, NULL, _IONBF, 0);
 }
 
 void pipe_set_state_check_period(PipeSide* pipe, FuriWait check_period) {

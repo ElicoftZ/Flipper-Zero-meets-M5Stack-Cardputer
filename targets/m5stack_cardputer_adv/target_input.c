@@ -508,6 +508,30 @@ void target_input_init(void) {
              TCA_KEY_DARROW, TCA_KEY_LARROW, TCA_KEY_RARROW);
 }
 
+static uint8_t kb_io_fail_streak;
+
+static void kb_io_recover(void) {
+    static uint32_t last_recover_tick = 0;
+    uint32_t now = furi_get_tick();
+    if(last_recover_tick != 0 && (now - last_recover_tick) < furi_ms_to_ticks(2000)) {
+        return;
+    }
+    last_recover_tick = now;
+    if(kb_i2c_installed) {
+        tca8418_hw_init();
+        uint8_t ec = 0;
+        if(tca_read(TCA8418_REG_KEY_LCK_EC, &ec) == ESP_OK) {
+            return;
+        }
+        i2c_driver_delete(KB_I2C_PORT);
+        kb_i2c_installed = false;
+    }
+    kb_i2c_install();
+    if(kb_i2c_installed) {
+        tca8418_hw_init();
+    }
+}
+
 static void target_input_poll_g0(FuriPubSub* pubsub, uint32_t* sequence_counter) {
     static bool g0_sample;
     static bool g0_pressed = true; /* Release a button held through boot before arming it. */
@@ -555,7 +579,14 @@ void target_input_poll(FuriPubSub* pubsub, uint32_t* sequence_counter) {
 
     /* --- Drain the TCA8418 FIFO ---------------------------------------- */
     uint8_t event_count = 0;
-    if (tca_read(TCA8418_REG_KEY_LCK_EC, &event_count) != ESP_OK) goto long_press_check;
+    if (tca_read(TCA8418_REG_KEY_LCK_EC, &event_count) != ESP_OK) {
+        if(++kb_io_fail_streak >= 5) {
+            kb_io_fail_streak = 0;
+            kb_io_recover();
+        }
+        goto long_press_check;
+    }
+    kb_io_fail_streak = 0;
     event_count &= 0x0F;  /* Low nibble = event count (0-10) */
 
     for (uint8_t i = 0; i < event_count; i++) {

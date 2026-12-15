@@ -106,11 +106,9 @@ static int32_t mj_attack_worker(void* context) {
     }
     nrf24_hw_release();
 
-    /* Stream script line-by-line. */
+    /* Stream script line-by-line (SPI3 lock is acquired only per RF burst). */
     while(!ctx->stop && !mj_script_done(ctx->script)) {
-        nrf24_hw_acquire();
         bool more = mj_script_step(ctx->script, target, &ctx->stop);
-        nrf24_hw_release();
 
         with_view_model(
             app->mj_attack_view,

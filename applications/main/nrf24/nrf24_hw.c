@@ -49,6 +49,7 @@
 #define NRF_STATUS_MAX_RT   0x10
 
 #define NRF_FIFO_RX_EMPTY   0x01
+#define NRF_FIFO_TX_EMPTY   0x10
 #define NRF_FIFO_TX_FULL    0x20
 
 /* RF_SETUP for constant-carrier jammer:
@@ -67,7 +68,6 @@ void nrf24_hw_init(void) {
 
 void nrf24_hw_deinit(void) {
     furi_hal_gpio_write(&nrf24_ce, false);
-    furi_hal_gpio_init_simple(&nrf24_ce, GpioModeAnalog);
 }
 
 void nrf24_hw_acquire(void) {
@@ -106,7 +106,32 @@ void nrf24_hw_ce(bool high) {
     furi_hal_gpio_write(&nrf24_ce, high);
 }
 
+static void nrf24_hw_reset_state(void) {
+    static const uint8_t default_p0[5] = {0xE7, 0xE7, 0xE7, 0xE7, 0xE7};
+    static const uint8_t default_p1[5] = {0xC2, 0xC2, 0xC2, 0xC2, 0xC2};
+
+    furi_hal_gpio_write(&nrf24_ce, false);
+    nrf24_hw_write_reg(NRF_REG_CONFIG, 0x00);
+    esp_rom_delay_us(5000);
+    nrf24_hw_cmd(NRF_CMD_FLUSH_TX);
+    nrf24_hw_cmd(NRF_CMD_FLUSH_RX);
+    nrf24_hw_write_reg(NRF_REG_STATUS, NRF_STATUS_RX_DR | NRF_STATUS_TX_DS | NRF_STATUS_MAX_RT);
+    nrf24_hw_write_reg(NRF_REG_RF_SETUP, NRF_RF_SETUP_2M_MAX);
+    nrf24_hw_write_reg(NRF_REG_EN_AA, 0x00);
+    nrf24_hw_write_reg(NRF_REG_EN_RXADDR, 0x00);
+    nrf24_hw_write_reg(NRF_REG_SETUP_AW, 0x03);
+    nrf24_hw_write_reg(NRF_REG_SETUP_RETR, 0x00);
+    nrf24_hw_write_reg(NRF_REG_DYNPD, 0x00);
+    nrf24_hw_write_reg(NRF_REG_FEATURE, 0x00);
+    for(uint8_t i = 0; i < 6; i++) {
+        nrf24_hw_write_reg(NRF_REG_RX_PW_P0 + i, 0x00);
+    }
+    nrf24_hw_write_buf(NRF_REG_RX_ADDR_P0, default_p0, 5);
+    nrf24_hw_write_buf(NRF_REG_RX_ADDR_P1, default_p1, 5);
+}
+
 bool nrf24_hw_probe(void) {
+    nrf24_hw_reset_state();
     nrf24_hw_write_reg(NRF_REG_CONFIG, NRF_CONFIG_PWR_UP);
     esp_rom_delay_us(5000);
     nrf24_hw_write_reg(NRF_REG_RF_CH, 0x55);
@@ -126,12 +151,14 @@ void nrf24_hw_set_channel(uint8_t channel) {
 
 uint8_t nrf24_hw_listen_rpd(uint8_t channel) {
     furi_hal_gpio_write(&nrf24_ce, false);
+    nrf24_hw_write_reg(NRF_REG_RF_SETUP, NRF_RF_SETUP_2M_MAX);
     nrf24_hw_write_reg(NRF_REG_CONFIG, NRF_CONFIG_PWR_UP | NRF_CONFIG_PRIM_RX);
     nrf24_hw_write_reg(NRF_REG_RF_CH, channel);
     furi_hal_gpio_write(&nrf24_ce, true);
-    esp_rom_delay_us(140);
+    esp_rom_delay_us(220);
+    uint8_t rpd = nrf24_hw_read_reg(NRF_REG_RPD) & 0x01;
     furi_hal_gpio_write(&nrf24_ce, false);
-    return nrf24_hw_read_reg(NRF_REG_RPD) & 0x01;
+    return rpd;
 }
 
 /* Build an RF_SETUP byte for the given data rate (0=1M, 1=2M, 2=250k), PA level
@@ -148,8 +175,7 @@ static uint8_t nrf24_rf_setup_byte(uint8_t data_rate, uint8_t pa_level, bool con
 }
 
 void nrf24_hw_jammer_start_ex(uint8_t channel, uint8_t pa_level) {
-    /* Standby / CE low */
-    furi_hal_gpio_write(&nrf24_ce, false);
+    nrf24_hw_reset_state();
 
     /* Power up. Tpd2stby (~1.5 ms) must elapse before the oscillator/PLL is
      * stable on a cold start; wait 5 ms like the RF24 library to be safe. */
@@ -203,10 +229,12 @@ void nrf24_hw_jammer_set_channel(uint8_t channel) {
 void nrf24_hw_jammer_stop(void) {
     /* Datasheet: with CONT_WAVE + REUSE_TX_PL the chip ignores CE low — only
      * PWR_UP=0 turns TX off. Power down first, then clear the CW bits. */
+    furi_hal_gpio_write(&nrf24_ce, false);
     nrf24_hw_write_reg(NRF_REG_CONFIG, 0x00);
     nrf24_hw_write_reg(NRF_REG_RF_SETUP, NRF_RF_SETUP_2M_MAX);
-    furi_hal_gpio_write(&nrf24_ce, false);
     nrf24_hw_cmd(NRF_CMD_FLUSH_TX);
+    nrf24_hw_cmd(NRF_CMD_FLUSH_RX);
+    nrf24_hw_write_reg(NRF_REG_STATUS, NRF_STATUS_RX_DR | NRF_STATUS_TX_DS | NRF_STATUS_MAX_RT);
 }
 
 /* ===== Data-flooding jammer ===== */
@@ -275,7 +303,7 @@ static void nrf24_flood_write_payload_phase(uint8_t phase) {
 }
 
 void nrf24_hw_flood_start_ex(uint8_t channel, uint8_t data_rate, uint8_t pa_level) {
-    furi_hal_gpio_write(&nrf24_ce, false);
+    nrf24_hw_reset_state();
 
     /* TX mode (PRIM_RX=0), CRC off. Wait Tpd2stby on this cold start. */
     nrf24_hw_write_reg(NRF_REG_CONFIG, NRF_CONFIG_PWR_UP);
@@ -355,8 +383,11 @@ void nrf24_hw_flood_burst(uint8_t channel, uint8_t burst_count, bool turbo) {
         }
     }
 
-    /* Let the FIFO tail radiate before dropping CE. */
-    esp_rom_delay_us(180);
+    /* Let the FIFO tail radiate before dropping CE (bounded 4 ms poll). */
+    for(uint8_t i = 0; i < 80; i++) {
+        if(nrf24_hw_read_reg(NRF_REG_FIFO_STATUS) & NRF_FIFO_TX_EMPTY) break;
+        esp_rom_delay_us(50);
+    }
     furi_hal_gpio_write(&nrf24_ce, false);
 }
 
@@ -376,7 +407,10 @@ void nrf24_hw_flood_pump(void) {
 void nrf24_hw_flood_stop(void) {
     furi_hal_gpio_write(&nrf24_ce, false);
     nrf24_hw_write_reg(NRF_REG_CONFIG, 0x00);
+    nrf24_hw_write_reg(NRF_REG_RF_SETUP, NRF_RF_SETUP_2M_MAX);
     nrf24_hw_cmd(NRF_CMD_FLUSH_TX);
+    nrf24_hw_cmd(NRF_CMD_FLUSH_RX);
+    nrf24_hw_write_reg(NRF_REG_STATUS, NRF_STATUS_RX_DR | NRF_STATUS_TX_DS | NRF_STATUS_MAX_RT);
 }
 
 /* ===== Promiscuous RX ===== */
@@ -394,10 +428,11 @@ static const uint8_t mj_noise_addr[6][2] = {
 };
 
 void nrf24_hw_rx_start_promiscuous(uint8_t channel) {
-    furi_hal_gpio_write(&nrf24_ce, false);
+    nrf24_hw_reset_state();
 
     /* CRC off, PWR_UP, RX */
     nrf24_hw_write_reg(NRF_REG_CONFIG, NRF_CONFIG_PWR_UP | NRF_CONFIG_PRIM_RX);
+    esp_rom_delay_us(5000);
     nrf24_hw_write_reg(NRF_REG_EN_AA, 0x00);
     nrf24_hw_write_reg(NRF_REG_EN_RXADDR, 0x3F); /* enable all 6 pipes */
     /* SETUP_AW=0 is illegal per datasheet -> 2-byte addresses (promisc trick). */
@@ -449,8 +484,7 @@ uint8_t nrf24_hw_rx_read_payload(uint8_t* buf, uint8_t maxlen) {
 }
 
 void nrf24_hw_rx_stop(void) {
-    furi_hal_gpio_write(&nrf24_ce, false);
-    /* Stay PWR_UP; caller decides full power-down. */
+    nrf24_hw_reset_state();
 }
 
 /* ===== Targeted TX ===== */
@@ -464,10 +498,11 @@ void nrf24_hw_tx_setup(
     if(addr_len > 5) addr_len = 5;
     if(payload_len > 32) payload_len = 32;
 
-    furi_hal_gpio_write(&nrf24_ce, false);
+    nrf24_hw_reset_state();
 
     /* CRC off, PWR_UP, TX (PRIM_RX=0) */
     nrf24_hw_write_reg(NRF_REG_CONFIG, NRF_CONFIG_PWR_UP);
+    esp_rom_delay_us(5000);
     nrf24_hw_write_reg(NRF_REG_EN_AA, 0x00);
     nrf24_hw_write_reg(NRF_REG_EN_RXADDR, 0x01);
     /* SETUP_AW: 1=3byte, 2=4byte, 3=5byte */
@@ -524,7 +559,11 @@ bool nrf24_hw_tx_send(const uint8_t* data, uint8_t len) {
 
 void nrf24_hw_tx_stop(void) {
     furi_hal_gpio_write(&nrf24_ce, false);
+    nrf24_hw_write_reg(NRF_REG_CONFIG, 0x00);
+    nrf24_hw_write_reg(NRF_REG_RF_SETUP, NRF_RF_SETUP_2M_MAX);
     nrf24_hw_cmd(NRF_CMD_FLUSH_TX);
+    nrf24_hw_cmd(NRF_CMD_FLUSH_RX);
+    nrf24_hw_write_reg(NRF_REG_STATUS, NRF_STATUS_RX_DR | NRF_STATUS_TX_DS | NRF_STATUS_MAX_RT);
 }
 
 void nrf24_hw_flush_rx(void) {

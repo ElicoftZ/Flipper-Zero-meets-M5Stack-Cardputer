@@ -14,11 +14,14 @@
 static bool s_netif_initialized = false;
 
 typedef struct {
-    wifi_ap_record_t** out_records;
-    uint16_t* out_count;
+    wifi_ap_record_t* records;
+    uint16_t count;
     uint16_t max_count;
     bool result;
     SemaphoreHandle_t done;
+    portMUX_TYPE mux;
+    bool caller_gone;
+    bool task_done;
 } ScanReq;
 
 static bool wifi_init_once(void) {
@@ -45,8 +48,8 @@ static bool wifi_init_once(void) {
  * context that FuriThread wrappers do not provide. */
 static void wifi_scan_task(void* arg) {
     ScanReq* req = arg;
-    *req->out_records = NULL;
-    *req->out_count = 0;
+    req->records = NULL;
+    req->count = 0;
     req->result = false;
 
     if(!wifi_init_once()) goto done;
@@ -92,10 +95,10 @@ static void wifi_scan_task(void* arg) {
     if(count > req->max_count) count = req->max_count;
 
     if(count > 0) {
-        *req->out_records = malloc(count * sizeof(wifi_ap_record_t));
-        if(*req->out_records) {
-            esp_wifi_scan_get_ap_records(&count, *req->out_records);
-            *req->out_count = count;
+        req->records = malloc(count * sizeof(wifi_ap_record_t));
+        if(req->records) {
+            esp_wifi_scan_get_ap_records(&count, req->records);
+            req->count = count;
         } else {
             count = 0;
         }
@@ -106,7 +109,18 @@ static void wifi_scan_task(void* arg) {
     req->result = true;
 
 done:
-    xSemaphoreGive(req->done);
+    taskENTER_CRITICAL(&req->mux);
+    req->task_done = true;
+    bool gone = req->caller_gone;
+    taskEXIT_CRITICAL(&req->mux);
+
+    if(gone) {
+        free(req->records);
+        vSemaphoreDelete(req->done);
+        free(req);
+    } else {
+        xSemaphoreGive(req->done);
+    }
     vTaskDelete(NULL);
 }
 
@@ -114,27 +128,49 @@ bool nrf24_wifi_scan(wifi_ap_record_t** out_records, uint16_t* out_count, uint16
     *out_records = NULL;
     *out_count = 0;
 
-    SemaphoreHandle_t done = xSemaphoreCreateBinary();
-    if(!done) return false;
+    ScanReq* req = calloc(1, sizeof(ScanReq));
+    if(!req) return false;
 
-    ScanReq req = {
-        .out_records = out_records,
-        .out_count = out_count,
-        .max_count = max_count,
-        .result = false,
-        .done = done,
-    };
+    SemaphoreHandle_t done = xSemaphoreCreateBinary();
+    if(!done) {
+        free(req);
+        return false;
+    }
+
+    req->max_count = max_count;
+    req->done = done;
+    portMUX_INITIALIZE(&req->mux);
 
     BaseType_t ok = xTaskCreatePinnedToCore(
-        wifi_scan_task, "Nrf24WifiScan", 6 * 1024, &req, 5, NULL, 0);
+        wifi_scan_task, "Nrf24WifiScan", 6 * 1024, req, 5, NULL, 0);
     if(ok != pdPASS) {
         vSemaphoreDelete(done);
+        free(req);
         return false;
     }
 
     /* Scan typically takes ~3 s; cap at 8 s to be safe */
-    xSemaphoreTake(done, pdMS_TO_TICKS(8000));
-    vSemaphoreDelete(done);
+    if(xSemaphoreTake(done, pdMS_TO_TICKS(8000)) == pdTRUE) {
+        *out_records = req->records;
+        *out_count = req->count;
+        bool res = req->result;
+        vSemaphoreDelete(done);
+        free(req);
+        return res;
+    }
 
-    return req.result;
+    taskENTER_CRITICAL(&req->mux);
+    bool finished = req->task_done;
+    if(!finished) {
+        req->caller_gone = true;
+    }
+    taskEXIT_CRITICAL(&req->mux);
+
+    if(finished) {
+        xSemaphoreTake(done, portMAX_DELAY);
+        free(req->records);
+        vSemaphoreDelete(done);
+        free(req);
+    }
+    return false;
 }

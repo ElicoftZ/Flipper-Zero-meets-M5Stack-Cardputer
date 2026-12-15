@@ -129,7 +129,7 @@ static FuriHalSubGhzContext furi_hal_subghz = {
 #define FURI_HAL_SUBGHZ_RMT_RESOLUTION_HZ     (1000000u)
 #define FURI_HAL_SUBGHZ_RMT_MEM_BLOCK_SYMBOLS (64u)
 #define FURI_HAL_SUBGHZ_RMT_TX_QUEUE_DEPTH    (1u)
-#define FURI_HAL_SUBGHZ_RMT_MAX_DURATION_TICKS (UINT16_MAX)
+#define FURI_HAL_SUBGHZ_RMT_MAX_DURATION_TICKS (32767u)
 
 static volatile uint32_t furi_hal_subghz_rx_irq_count = 0;
 static bool subghz_u219_cap = false;
@@ -592,7 +592,12 @@ static bool furi_hal_subghz_probe_auto(FuriHalSubGhzProbe* probe, bool log_resul
     }
 
 #if defined(BOARD_SUBGHZ_SPI_HOST)
-    /* 2. M5Stack Cap CC1101 & NFC (SKU: U219): CSN=GPIO5, GDO0=GPIO15, RF_SW0=GPIO13 */
+    /* 2. M5Stack Cap CC1101 & NFC (SKU: U219): CSN=GPIO5, GDO0=GPIO15, RF_SW0=GPIO13, PWR_EN=GPIO3 */
+    static const GpioPin u219_pwr_en = {.port = NULL, .pin = 3};
+    furi_hal_gpio_init_simple(&u219_pwr_en, GpioModeOutputPushPull);
+    furi_hal_gpio_write(&u219_pwr_en, true);
+    furi_delay_ms(10);
+
     furi_hal_spi_bus_handle_deinit(&furi_hal_spi_bus_handle_subghz);
     gpio_ext_pa4.pin = 5;
     gpio_cc1101_g0.pin = 15;
@@ -614,6 +619,9 @@ static bool furi_hal_subghz_probe_auto(FuriHalSubGhzProbe* probe, bool log_resul
 #endif
 
     /* 3. Nothing answered: restore the configured pins before returning. */
+#if defined(BOARD_SUBGHZ_SPI_HOST)
+    furi_hal_gpio_init_simple(&u219_pwr_en, GpioModeAnalog);
+#endif
     furi_hal_spi_bus_handle_deinit(&furi_hal_spi_bus_handle_subghz);
     gpio_ext_pa4.pin = subghz_legacy_csn;
     gpio_cc1101_g0.pin = subghz_legacy_gdo0;
@@ -864,12 +872,19 @@ void furi_hal_subghz_rx(void) {
 }
 
 bool furi_hal_subghz_tx(void) {
-    if(furi_hal_subghz.regulation != FuriHalSubGhzRegulationTxRx) return false;
+    if(furi_hal_subghz.regulation != FuriHalSubGhzRegulationTxRx) {
+        fw_diag_log("SG tx blocked reg=%d f=%lu", (int)furi_hal_subghz.regulation, (unsigned long)furi_hal_subghz.frequency);
+        return false;
+    }
     if(furi_hal_subghz_lora_backend()) return false;
 
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
     cc1101_switch_to_tx(&furi_hal_spi_bus_handle_subghz);
     bool ok = cc1101_wait_status_state(&furi_hal_spi_bus_handle_subghz, CC1101StateTX, 10000);
+    if(!ok) {
+        CC1101Status st = cc1101_get_status(&furi_hal_spi_bus_handle_subghz);
+        fw_diag_log("SG tx fail st=%02X", st.raw);
+    }
     furi_hal_spi_release(&furi_hal_spi_bus_handle_subghz);
     return ok;
 }
@@ -948,6 +963,7 @@ uint32_t furi_hal_subghz_set_frequency(uint32_t value) {
     }
 
     furi_hal_spi_acquire(&furi_hal_spi_bus_handle_subghz);
+    cc1101_switch_to_idle(&furi_hal_spi_bus_handle_subghz);
     uint32_t real_frequency = cc1101_set_frequency(&furi_hal_spi_bus_handle_subghz, value);
     cc1101_calibrate(&furi_hal_spi_bus_handle_subghz);
     cc1101_wait_status_state(&furi_hal_spi_bus_handle_subghz, CC1101StateIDLE, 10000);
