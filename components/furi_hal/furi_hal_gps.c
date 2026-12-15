@@ -351,7 +351,7 @@ bool furi_hal_gps_is_present(void) {
 }
 
 bool furi_hal_gps_get_fix(FuriHalGpsFix* fix) {
-    UNUSED(fix);
+    (void)fix;
     return false;
 }
 

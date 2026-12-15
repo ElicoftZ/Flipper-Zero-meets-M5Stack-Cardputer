@@ -37,7 +37,7 @@ endif()
 idf_component_register(
     SRCS "app_main.c" "${ESP32_FAM_REGISTRY_C}"
     INCLUDE_DIRS "."
-    REQUIRES furi furi_hal input notification gui locale storage loader desktop btshim app_update momentum
+    REQUIRES furi furi_hal input notification gui locale storage loader desktop btshim app_update momentum esp_wifi esp_netif esp_event lwip
     LDFRAGMENTS "main.lf"
     EMBED_FILES "${ESP32_DIR}/sdcard/dolphin/firstboot.bin"
 )

@@ -1,4 +1,5 @@
 #include "wlan_hal.h"
+#include <momentum/settings.h>
 
 #include <esp_timer.h>
 
@@ -179,7 +180,16 @@ static void wlan_ntp_kick(void) {
     }
 
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
-    esp_sntp_setservername(0, "pool.ntp.org");
+    uint8_t sntp_idx = 0;
+    if(momentum_settings.ntp_server[0] != '\0' && sntp_idx < SNTP_MAX_SERVERS) {
+        esp_sntp_setservername(sntp_idx++, momentum_settings.ntp_server);
+    }
+    if(sntp_idx < SNTP_MAX_SERVERS) {
+        esp_sntp_setservername(sntp_idx++, "pool.ntp.org");
+    }
+    if(sntp_idx < SNTP_MAX_SERVERS) {
+        esp_sntp_setservername(sntp_idx++, "ntp.aliyun.com");
+    }
     esp_sntp_set_time_sync_notification_cb(wlan_ntp_sync_cb);
     esp_sntp_init();
     s_ntp_started = true;
@@ -223,6 +233,7 @@ static void wlan_worker_fn(void* arg) {
 
         switch(cmd.type) {
         case WCMD_INIT_START: {
+            furi_hal_rtc_boot_sync_abort();
             const int64_t t_netif0 = esp_timer_get_time();
             if(!s_netif_inited) {
                 esp_netif_init();

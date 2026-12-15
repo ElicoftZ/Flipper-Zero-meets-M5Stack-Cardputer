@@ -11,7 +11,7 @@
 #define MOMENTUM_SETTINGS_NVS_NAMESPACE "momentum"
 #define MOMENTUM_SETTINGS_NVS_KEY       "settings"
 #define MOMENTUM_SETTINGS_NVS_MAGIC     (0xA5)
-#define MOMENTUM_SETTINGS_NVS_VERSION   (1)
+#define MOMENTUM_SETTINGS_NVS_VERSION   (2)
 
 /* Zero-initialised here and given its table defaults by
  * momentum_settings_set_defaults() at the top of app_main, before any service
@@ -39,14 +39,26 @@ static bool momentum_settings_nvs_load(MomentumSettings* settings) {
     if(nvs_open(MOMENTUM_SETTINGS_NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) return false;
 
     MomentumSettingsNvs stored;
-    size_t size = sizeof(stored);
+    size_t size = 0;
     bool loaded = false;
 
-    if(nvs_get_blob(nvs, MOMENTUM_SETTINGS_NVS_KEY, &stored, &size) == ESP_OK &&
-       size == sizeof(stored) && stored.magic == MOMENTUM_SETTINGS_NVS_MAGIC &&
-       stored.version == MOMENTUM_SETTINGS_NVS_VERSION) {
-        *settings = stored.settings;
-        loaded = true;
+    if(nvs_get_blob(nvs, MOMENTUM_SETTINGS_NVS_KEY, NULL, &size) == ESP_OK) {
+        const size_t v1_payload_len = offsetof(MomentumSettings, timezone);
+        const size_t v1_min_blob = offsetof(MomentumSettingsNvs, settings) + v1_payload_len;
+
+        if(size == sizeof(stored) &&
+           nvs_get_blob(nvs, MOMENTUM_SETTINGS_NVS_KEY, &stored, &size) == ESP_OK &&
+           stored.magic == MOMENTUM_SETTINGS_NVS_MAGIC &&
+           stored.version == MOMENTUM_SETTINGS_NVS_VERSION) {
+            *settings = stored.settings;
+            loaded = true;
+        } else if(
+            size >= v1_min_blob && size <= sizeof(stored) &&
+            nvs_get_blob(nvs, MOMENTUM_SETTINGS_NVS_KEY, &stored, &size) == ESP_OK &&
+            stored.magic == MOMENTUM_SETTINGS_NVS_MAGIC && stored.version == 1) {
+            memcpy(settings, &stored.settings, v1_payload_len);
+            loaded = true;
+        }
     }
 
     nvs_close(nvs);

@@ -115,6 +115,15 @@ void furi_hal_rtc_set_locale_dateformat(FuriHalRtcLocaleDateFormat format);
 FuriHalRtcLocaleUnits furi_hal_rtc_get_locale_units(void);
 void furi_hal_rtc_set_locale_units(FuriHalRtcLocaleUnits format);
 
+bool furi_hal_rtc_apply_timezone_str(const char* tz_raw);
+void furi_hal_rtc_apply_uiflow_timezone(void);
+bool furi_hal_rtc_get_uiflow_wifi(char* ssid, size_t ssid_len, char* pswd, size_t pswd_len);
+bool furi_hal_rtc_get_uiflow_ntp(char* server, size_t server_len);
+
+void furi_hal_rtc_boot_sync_set_active(bool active);
+bool furi_hal_rtc_boot_sync_is_cancelled(void);
+void furi_hal_rtc_boot_sync_abort(void);
+
 #ifdef __cplusplus
 }
 #endif

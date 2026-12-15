@@ -53,6 +53,9 @@ const MomentumSettingsEntry momentum_settings_entries[] = {
     ENTRY_ENUM(browser_path_mode, BrowserPathModeCount, BrowserPathOff),
     ENTRY_BOOL(dark_mode, false),
     ENTRY_BOOL(file_naming_prefix_after, false),
+    ENTRY_STR(timezone),
+    ENTRY_STR(ntp_server),
+    ENTRY_BOOL(wifi_auto_sync, false),
 };
 
 const size_t momentum_settings_entry_count =
@@ -148,6 +151,8 @@ void momentum_settings_sanitize(MomentumSettings* settings) {
     if(!momentum_settings_asset_pack_is_safe(settings->asset_pack)) {
         settings->asset_pack[0] = '\0';
     }
+    settings->timezone[MOMENTUM_TIMEZONE_LEN - 1] = '\0';
+    settings->ntp_server[MOMENTUM_NTP_SERVER_LEN - 1] = '\0';
 
     for(size_t i = 0; i < momentum_settings_entry_count; ++i) {
         const MomentumSettingsEntry* entry = &momentum_settings_entries[i];

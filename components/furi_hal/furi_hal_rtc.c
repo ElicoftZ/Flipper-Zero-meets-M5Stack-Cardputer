@@ -1,6 +1,7 @@
 #include "furi_hal_rtc.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -185,8 +186,88 @@ static time_t furi_hal_rtc_build_time(void) {
     return mktime(&built);
 }
 
+static bool furi_hal_rtc_nvs_read_str_or_blob(
+    nvs_handle_t nvs,
+    const char* key,
+    char* out,
+    size_t out_len) {
+    if(!out || out_len == 0) return false;
+    out[0] = '\0';
+    size_t len = out_len;
+    if(nvs_get_str(nvs, key, out, &len) == ESP_OK) {
+        out[out_len - 1] = '\0';
+        return out[0] != '\0';
+    }
+    len = out_len - 1;
+    if(nvs_get_blob(nvs, key, out, &len) == ESP_OK && len > 0) {
+        out[len] = '\0';
+        while(len > 0 && (out[len - 1] == '\0' || out[len - 1] == '\r' ||
+                          out[len - 1] == '\n' || out[len - 1] == ' ')) {
+            out[--len] = '\0';
+        }
+        return out[0] != '\0';
+    }
+    return false;
+}
+
+bool furi_hal_rtc_apply_timezone_str(const char* tz_raw) {
+    if(!tz_raw || tz_raw[0] == '\0') return false;
+
+    const char* p = tz_raw;
+    if((p[0] == 'G' || p[0] == 'g') && (p[1] == 'M' || p[1] == 'm') &&
+       (p[2] == 'T' || p[2] == 't')) {
+        p += 3;
+    } else if(
+        (p[0] == 'U' || p[0] == 'u') && (p[1] == 'T' || p[1] == 't') &&
+        (p[2] == 'C' || p[2] == 'c')) {
+        p += 3;
+    }
+
+    if(*p == '+' || *p == '-') {
+        char sign = (*p == '+') ? '-' : '+';
+        p++;
+        int hrs = 0;
+        int mins = 0;
+        if(sscanf(p, "%d:%d", &hrs, &mins) >= 1 && hrs >= 0 && hrs <= 14 && mins >= 0 &&
+           mins < 60) {
+            char posix_tz[24];
+            if(mins > 0) {
+                snprintf(posix_tz, sizeof(posix_tz), "UTC%c%d:%02d", sign, hrs, mins);
+            } else {
+                snprintf(posix_tz, sizeof(posix_tz), "UTC%c%d", sign, hrs);
+            }
+            setenv("TZ", posix_tz, 1);
+            tzset();
+            return true;
+        }
+        return false;
+    }
+
+    setenv("TZ", tz_raw, 1);
+    tzset();
+    return true;
+}
+
+void furi_hal_rtc_apply_uiflow_timezone(void) {
+    bool applied = false;
+    nvs_handle_t nvs;
+    if(nvs_open("uiflow", NVS_READONLY, &nvs) == ESP_OK) {
+        char tz_raw[32];
+        bool ok = furi_hal_rtc_nvs_read_str_or_blob(nvs, "tz", tz_raw, sizeof(tz_raw));
+        nvs_close(nvs);
+        if(ok) {
+            applied = furi_hal_rtc_apply_timezone_str(tz_raw);
+        }
+    }
+    if(!applied) {
+        setenv("TZ", "UTC0", 1);
+        tzset();
+    }
+}
+
 void furi_hal_rtc_init(void) {
     const time_t built = furi_hal_rtc_build_time();
+    furi_hal_rtc_apply_uiflow_timezone();
     int64_t offset = built > 0 ? (int64_t)built - (int64_t)time(NULL) : 0;
     uint32_t restored = 0;
 
@@ -373,4 +454,44 @@ FuriHalRtcLocaleUnits furi_hal_rtc_get_locale_units(void) {
 
 void furi_hal_rtc_set_locale_units(FuriHalRtcLocaleUnits format) {
     furi_hal_rtc.locale_units = format;
+}
+
+bool furi_hal_rtc_get_uiflow_wifi(char* ssid, size_t ssid_len, char* pswd, size_t pswd_len) {
+    nvs_handle_t nvs;
+    if(nvs_open("uiflow", NVS_READONLY, &nvs) != ESP_OK) return false;
+    bool ok = furi_hal_rtc_nvs_read_str_or_blob(nvs, "ssid0", ssid, ssid_len);
+    if(ok && pswd && pswd_len > 0) {
+        furi_hal_rtc_nvs_read_str_or_blob(nvs, "pswd0", pswd, pswd_len);
+    }
+    nvs_close(nvs);
+    return ok;
+}
+
+bool furi_hal_rtc_get_uiflow_ntp(char* server, size_t server_len) {
+    nvs_handle_t nvs;
+    if(nvs_open("uiflow", NVS_READONLY, &nvs) != ESP_OK) return false;
+    bool ok = furi_hal_rtc_nvs_read_str_or_blob(nvs, "ntp", server, server_len) ||
+              furi_hal_rtc_nvs_read_str_or_blob(nvs, "ntp_server", server, server_len) ||
+              furi_hal_rtc_nvs_read_str_or_blob(nvs, "server", server, server_len);
+    nvs_close(nvs);
+    return ok;
+}
+
+static volatile bool s_boot_sync_active = false;
+static volatile bool s_boot_sync_cancelled = false;
+
+void furi_hal_rtc_boot_sync_set_active(bool active) {
+    if(active) s_boot_sync_cancelled = false;
+    s_boot_sync_active = active;
+}
+
+bool furi_hal_rtc_boot_sync_is_cancelled(void) {
+    return s_boot_sync_cancelled;
+}
+
+void furi_hal_rtc_boot_sync_abort(void) {
+    s_boot_sync_cancelled = true;
+    for(int i = 0; i < 150 && s_boot_sync_active; i++) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
 }

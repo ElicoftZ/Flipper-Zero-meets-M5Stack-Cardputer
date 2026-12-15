@@ -24,7 +24,7 @@ void nfc_magic_scene_start_on_enter(void* context) {
         instance);
     submenu_add_item(
         submenu,
-        "Write CUID (Std)",
+        "Write Gen2 (CUID)",
         SubmenuIndexWriteCuidStd,
         nfc_magic_scene_start_submenu_callback,
         instance);

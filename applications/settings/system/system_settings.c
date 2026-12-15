@@ -2,6 +2,8 @@
 #include <loader/loader.h>
 #include <lib/toolbox/value_index.h>
 #include <locale/locale.h>
+#include <momentum/settings.h>
+#include <string.h>
 
 const char* const log_level_text[] = {
     "Default",
@@ -177,6 +179,46 @@ static void filename_scheme_changed(VariableItem* item) {
     }
 }
 
+const char* const timezone_text[] = {
+    "Auto",   "GMT-12", "GMT-11", "GMT-10", "GMT-9",  "GMT-8",  "GMT-7",
+    "GMT-6",  "GMT-5",  "GMT-4",  "GMT-3",  "GMT-2",  "GMT-1",  "GMT+0",
+    "GMT+1",  "GMT+2",  "GMT+3",  "GMT+4",  "GMT+5",  "GMT+6",  "GMT+7",
+    "GMT+8",  "GMT+9",  "GMT+10", "GMT+11", "GMT+12", "GMT+13", "GMT+14",
+};
+
+static uint8_t timezone_find_index(const char* tz) {
+    if(!tz || tz[0] == '\0') return 0;
+    for(size_t i = 1; i < COUNT_OF(timezone_text); i++) {
+        if(strcasecmp(tz, timezone_text[i]) == 0) return (uint8_t)i;
+        if(strncasecmp(tz, "UTC", 3) == 0 && strcasecmp(tz + 3, timezone_text[i] + 3) == 0) {
+            return (uint8_t)i;
+        }
+    }
+    return 0;
+}
+
+static void timezone_changed(VariableItem* item) {
+    uint8_t index = variable_item_get_current_value_index(item);
+    variable_item_set_current_value_text(item, timezone_text[index]);
+    if(index == 0) {
+        momentum_settings.timezone[0] = '\0';
+        momentum_settings_save();
+        furi_hal_rtc_apply_uiflow_timezone();
+    } else {
+        strncpy(momentum_settings.timezone, timezone_text[index], MOMENTUM_TIMEZONE_LEN - 1);
+        momentum_settings.timezone[MOMENTUM_TIMEZONE_LEN - 1] = '\0';
+        momentum_settings_save();
+        furi_hal_rtc_apply_timezone_str(momentum_settings.timezone);
+    }
+}
+
+static void wifi_auto_sync_changed(VariableItem* item) {
+    uint8_t index = variable_item_get_current_value_index(item);
+    variable_item_set_current_value_text(item, debug_text[index]);
+    momentum_settings.wifi_auto_sync = (index != 0);
+    momentum_settings_save();
+}
+
 static uint32_t system_settings_exit(void* context) {
     UNUSED(context);
     return VIEW_NONE;
@@ -269,6 +311,22 @@ SystemSettings* system_settings_alloc(void) {
     value_index = furi_hal_rtc_is_flag_set(FuriHalRtcFlagDetailedFilename) ? 1 : 0;
     variable_item_set_current_value_index(item, value_index);
     variable_item_set_current_value_text(item, filename_scheme[value_index]);
+
+    item = variable_item_list_add(
+        app->var_item_list, "Timezone", COUNT_OF(timezone_text), timezone_changed, app);
+    value_index = timezone_find_index(momentum_settings.timezone);
+    variable_item_set_current_value_index(item, value_index);
+    if(momentum_settings.timezone[0] != '\0' && value_index == 0) {
+        variable_item_set_current_value_text(item, momentum_settings.timezone);
+    } else {
+        variable_item_set_current_value_text(item, timezone_text[value_index]);
+    }
+
+    item = variable_item_list_add(
+        app->var_item_list, "WiFi Auto Sync", COUNT_OF(debug_text), wifi_auto_sync_changed, app);
+    value_index = momentum_settings.wifi_auto_sync ? 1 : 0;
+    variable_item_set_current_value_index(item, value_index);
+    variable_item_set_current_value_text(item, debug_text[value_index]);
 
     view_set_previous_callback(
         variable_item_list_get_view(app->var_item_list), system_settings_exit);

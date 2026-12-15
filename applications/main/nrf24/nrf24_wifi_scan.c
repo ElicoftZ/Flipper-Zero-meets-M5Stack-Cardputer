@@ -1,5 +1,6 @@
 #include "nrf24_wifi_scan.h"
 
+#include <furi_hal_rtc.h>
 #include <esp_event.h>
 #include <esp_log.h>
 #include <esp_netif.h>
@@ -52,6 +53,7 @@ static void wifi_scan_task(void* arg) {
     req->count = 0;
     req->result = false;
 
+    furi_hal_rtc_boot_sync_abort();
     if(!wifi_init_once()) goto done;
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();

@@ -257,6 +257,7 @@ static bool wd_wifi_hw_up(WardrivingApp* app) {
     }
 
     if(!app->netif_inited) {
+        furi_hal_rtc_boot_sync_abort();
         /* Remember ownership so teardown hands the loop/netif back instead of
          * leaking them for the rest of the boot (mirrors wlan_hal). */
         esp_err_t loop_err = esp_event_loop_create_default();
