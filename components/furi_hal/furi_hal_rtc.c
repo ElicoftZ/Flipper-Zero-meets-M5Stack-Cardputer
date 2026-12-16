@@ -210,6 +210,12 @@ static bool furi_hal_rtc_nvs_read_str_or_blob(
     return false;
 }
 
+static bool s_dst_enabled = false;
+
+void furi_hal_rtc_set_dst(bool enabled) {
+    s_dst_enabled = enabled;
+}
+
 bool furi_hal_rtc_apply_timezone_str(const char* tz_raw) {
     if(!tz_raw || tz_raw[0] == '\0') return false;
 
@@ -224,17 +230,22 @@ bool furi_hal_rtc_apply_timezone_str(const char* tz_raw) {
     }
 
     if(*p == '+' || *p == '-') {
-        char sign = (*p == '+') ? '-' : '+';
+        int dir = (*p == '+') ? 1 : -1;
         p++;
         int hrs = 0;
         int mins = 0;
         if(sscanf(p, "%d:%d", &hrs, &mins) >= 1 && hrs >= 0 && hrs <= 14 && mins >= 0 &&
            mins < 60) {
+            int total_mins = dir * (hrs * 60 + mins) + (s_dst_enabled ? 60 : 0);
+            char posix_sign = (total_mins >= 0) ? '-' : '+';
+            int abs_mins = (total_mins >= 0) ? total_mins : -total_mins;
+            int out_h = abs_mins / 60;
+            int out_m = abs_mins % 60;
             char posix_tz[24];
-            if(mins > 0) {
-                snprintf(posix_tz, sizeof(posix_tz), "UTC%c%d:%02d", sign, hrs, mins);
+            if(out_m > 0) {
+                snprintf(posix_tz, sizeof(posix_tz), "UTC%c%d:%02d", posix_sign, out_h, out_m);
             } else {
-                snprintf(posix_tz, sizeof(posix_tz), "UTC%c%d", sign, hrs);
+                snprintf(posix_tz, sizeof(posix_tz), "UTC%c%d", posix_sign, out_h);
             }
             setenv("TZ", posix_tz, 1);
             tzset();
@@ -260,14 +271,43 @@ void furi_hal_rtc_apply_uiflow_timezone(void) {
         }
     }
     if(!applied) {
-        setenv("TZ", "UTC0", 1);
+        setenv("TZ", s_dst_enabled ? "UTC-1" : "UTC0", 1);
         tzset();
     }
+}
+
+static void furi_hal_rtc_load_locale_fmt(void) {
+    nvs_handle_t nvs;
+    if(nvs_open(FURI_HAL_RTC_NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) return;
+    uint16_t val = 0;
+    if(nvs_get_u16(nvs, "locale_fmt", &val) == ESP_OK) {
+        uint8_t tf = (uint8_t)(val & 0xFF);
+        uint8_t df = (uint8_t)((val >> 8) & 0xFF);
+        if(tf <= FuriHalRtcLocaleTimeFormat12h) {
+            furi_hal_rtc.locale_timeformat = (FuriHalRtcLocaleTimeFormat)tf;
+        }
+        if(df <= FuriHalRtcLocaleDateFormatYMD) {
+            furi_hal_rtc.locale_dateformat = (FuriHalRtcLocaleDateFormat)df;
+        }
+    }
+    nvs_close(nvs);
+}
+
+static void furi_hal_rtc_save_locale_fmt(void) {
+    nvs_handle_t nvs;
+    if(nvs_open(FURI_HAL_RTC_NVS_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) return;
+    uint16_t val = ((uint16_t)furi_hal_rtc.locale_timeformat & 0xFFu) |
+                   (((uint16_t)furi_hal_rtc.locale_dateformat & 0xFFu) << 8);
+    if(nvs_set_u16(nvs, "locale_fmt", val) == ESP_OK) {
+        nvs_commit(nvs);
+    }
+    nvs_close(nvs);
 }
 
 void furi_hal_rtc_init(void) {
     const time_t built = furi_hal_rtc_build_time();
     furi_hal_rtc_apply_uiflow_timezone();
+    furi_hal_rtc_load_locale_fmt();
     int64_t offset = built > 0 ? (int64_t)built - (int64_t)time(NULL) : 0;
     uint32_t restored = 0;
 
@@ -437,7 +477,10 @@ FuriHalRtcLocaleTimeFormat furi_hal_rtc_get_locale_timeformat(void) {
 }
 
 void furi_hal_rtc_set_locale_timeformat(FuriHalRtcLocaleTimeFormat format) {
-    furi_hal_rtc.locale_timeformat = format;
+    if(furi_hal_rtc.locale_timeformat != format) {
+        furi_hal_rtc.locale_timeformat = format;
+        furi_hal_rtc_save_locale_fmt();
+    }
 }
 
 FuriHalRtcLocaleDateFormat furi_hal_rtc_get_locale_dateformat(void) {
@@ -445,7 +488,10 @@ FuriHalRtcLocaleDateFormat furi_hal_rtc_get_locale_dateformat(void) {
 }
 
 void furi_hal_rtc_set_locale_dateformat(FuriHalRtcLocaleDateFormat format) {
-    furi_hal_rtc.locale_dateformat = format;
+    if(furi_hal_rtc.locale_dateformat != format) {
+        furi_hal_rtc.locale_dateformat = format;
+        furi_hal_rtc_save_locale_fmt();
+    }
 }
 
 FuriHalRtcLocaleUnits furi_hal_rtc_get_locale_units(void) {

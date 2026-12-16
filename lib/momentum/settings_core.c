@@ -56,6 +56,7 @@ const MomentumSettingsEntry momentum_settings_entries[] = {
     ENTRY_STR(timezone),
     ENTRY_STR(ntp_server),
     ENTRY_BOOL(wifi_auto_sync, false),
+    ENTRY_BOOL(dst, false),
 };
 
 const size_t momentum_settings_entry_count =

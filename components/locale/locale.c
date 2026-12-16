@@ -710,6 +710,7 @@ static const LocaleStringPair locale_text_table[] = {
     {"Attack", "攻击"},
     {"Authenticated sectors:", "已认证扇区:"},
     {"Auto", "自动"},
+    {"DST", "夏令时"},
     {"Timezone", "时区"},
     {"Base", "基础"},
     {"Base SSID:", "基础SSID:"},

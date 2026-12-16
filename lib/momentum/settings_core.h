@@ -78,6 +78,7 @@ typedef struct {
     char timezone[MOMENTUM_TIMEZONE_LEN];
     char ntp_server[MOMENTUM_NTP_SERVER_LEN];
     bool wifi_auto_sync;
+    bool dst;
 } MomentumSettings;
 
 /* Every persisted setting is described once, in momentum_settings_entries.
@@ -110,7 +111,7 @@ typedef struct {
 /* Tripwire: adding a field to MomentumSettings without adding its table row
  * would leave it unsaved and invisible to change detection. Bump this only
  * together with the corresponding momentum_settings_entries row. */
-#define MOMENTUM_SETTINGS_ENTRY_COUNT 32
+#define MOMENTUM_SETTINGS_ENTRY_COUNT 33
 
 extern const MomentumSettingsEntry momentum_settings_entries[];
 extern const size_t momentum_settings_entry_count;

@@ -456,8 +456,11 @@ void app_main(void) {
         if(FLIPPER_SERVICES[i].appid &&
            strcmp(FLIPPER_SERVICES[i].appid, RECORD_STORAGE) == 0) {
             momentum_settings_load();
+            furi_hal_rtc_set_dst(momentum_settings.dst);
             if(momentum_settings.timezone[0] != '\0') {
                 furi_hal_rtc_apply_timezone_str(momentum_settings.timezone);
+            } else if(momentum_settings.dst) {
+                furi_hal_rtc_apply_uiflow_timezone();
             }
         }
 

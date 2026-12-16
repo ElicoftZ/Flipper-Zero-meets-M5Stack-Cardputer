@@ -572,15 +572,10 @@ void furi_hal_display_commit(const uint8_t* data, uint32_t size) {
     display_bus_unlock();
 }
 
-/* ~90% of 255. The Cardputer-ADV panel's backlight boost driver only emits
- * visible light above ~80-85% duty — below that the screen reads as black
- * (confirmed on HW: Night Shift -10%/~230 is readable, -20%/~204 is black). The
- * idle/dim floor must sit just above that threshold or idle looks off. Because
- * this panel can't dim readably, this clamp intentionally applies to ALL backlight
- * writes (idle + Night Shift + manual brightness) to keep a readable minimum.
- * Deep sleep still cuts the backlight fully — its pin is gpio_hold'd LOW there,
- * bypassing this path. */
-#define FURI_HAL_DISPLAY_BACKLIGHT_MIN 227 /* ~89% (86/88% still dipped dark on HW) */
+/* Minimum readable backlight level for idle/lockscreen dim (256 Hz PWM with
+ * offset 16 in furi_hal_light.c maps value 20 -> duty ~34/255, giving a dim
+ * Flipper-Zero-style standby glow without turning off. For Cardputer. */
+#define FURI_HAL_DISPLAY_BACKLIGHT_MIN 8
 
 void furi_hal_display_set_backlight(uint8_t brightness) {
     if(brightness < FURI_HAL_DISPLAY_BACKLIGHT_MIN) brightness = FURI_HAL_DISPLAY_BACKLIGHT_MIN;

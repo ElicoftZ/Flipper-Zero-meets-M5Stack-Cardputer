@@ -46,18 +46,17 @@ static bool momentum_settings_nvs_load(MomentumSettings* settings) {
         const size_t v1_payload_len = offsetof(MomentumSettings, timezone);
         const size_t v1_min_blob = offsetof(MomentumSettingsNvs, settings) + v1_payload_len;
 
-        if(size == sizeof(stored) &&
+        if(size >= v1_min_blob && size <= sizeof(stored) &&
            nvs_get_blob(nvs, MOMENTUM_SETTINGS_NVS_KEY, &stored, &size) == ESP_OK &&
-           stored.magic == MOMENTUM_SETTINGS_NVS_MAGIC &&
-           stored.version == MOMENTUM_SETTINGS_NVS_VERSION) {
-            *settings = stored.settings;
-            loaded = true;
-        } else if(
-            size >= v1_min_blob && size <= sizeof(stored) &&
-            nvs_get_blob(nvs, MOMENTUM_SETTINGS_NVS_KEY, &stored, &size) == ESP_OK &&
-            stored.magic == MOMENTUM_SETTINGS_NVS_MAGIC && stored.version == 1) {
-            memcpy(settings, &stored.settings, v1_payload_len);
-            loaded = true;
+           stored.magic == MOMENTUM_SETTINGS_NVS_MAGIC) {
+            if(stored.version == MOMENTUM_SETTINGS_NVS_VERSION) {
+                size_t payload = size - offsetof(MomentumSettingsNvs, settings);
+                memcpy(settings, &stored.settings, payload);
+                loaded = true;
+            } else if(stored.version == 1) {
+                memcpy(settings, &stored.settings, v1_payload_len);
+                loaded = true;
+            }
         }
     }
 

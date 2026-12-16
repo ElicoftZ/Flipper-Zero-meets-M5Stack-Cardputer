@@ -282,6 +282,18 @@ static const char* const momentum_time_format_text[] = {
     "12H",
 };
 
+static const uint32_t momentum_date_format_values[] = {
+    LocaleDateFormatDMY,
+    LocaleDateFormatMDY,
+    LocaleDateFormatYMD,
+};
+
+static const char* const momentum_date_format_text[] = {
+    "D/M/Y",
+    "M/D/Y",
+    "Y/M/D",
+};
+
 /* Auto uses a certificate-verified IP lookup only while WiFi is connected.
  * Every currently inhabited civil UTC offset is also available manually, so
  * the clock remains usable offline and if the public service is unavailable. */
@@ -519,6 +531,65 @@ static void momentum_settings_list_enter(void* context, uint32_t index) {
     }
 }
 
+static const char* const momentum_timezone_text[] = {
+    "Auto",   "GMT-12", "GMT-11", "GMT-10", "GMT-9",  "GMT-8",  "GMT-7",
+    "GMT-6",  "GMT-5",  "GMT-4",  "GMT-3",  "GMT-2",  "GMT-1",  "GMT+0",
+    "GMT+1",  "GMT+2",  "GMT+3",  "GMT+4",  "GMT+5",  "GMT+6",  "GMT+7",
+    "GMT+8",  "GMT+9",  "GMT+10", "GMT+11", "GMT+12", "GMT+13", "GMT+14",
+};
+
+static uint8_t momentum_timezone_find_index(const char* tz) {
+    if(!tz || tz[0] == '\0') return 0;
+    for(size_t i = 1; i < COUNT_OF(momentum_timezone_text); i++) {
+        if(strcasecmp(tz, momentum_timezone_text[i]) == 0) return (uint8_t)i;
+        if(strncasecmp(tz, "UTC", 3) == 0 &&
+           strcasecmp(tz + 3, momentum_timezone_text[i] + 3) == 0) {
+            return (uint8_t)i;
+        }
+    }
+    return 0;
+}
+
+static void momentum_settings_timezone_changed(VariableItem* item) {
+    MomentumSettingsApp* app = variable_item_get_context(item);
+    uint8_t index = variable_item_get_current_value_index(item);
+    variable_item_set_current_value_text(item, momentum_timezone_text[index]);
+    if(index == 0) {
+        app->settings.timezone[0] = '\0';
+        furi_hal_rtc_apply_uiflow_timezone();
+    } else {
+        strncpy(
+            app->settings.timezone,
+            momentum_timezone_text[index],
+            MOMENTUM_TIMEZONE_LEN - 1);
+        app->settings.timezone[MOMENTUM_TIMEZONE_LEN - 1] = '\0';
+        furi_hal_rtc_apply_timezone_str(app->settings.timezone);
+    }
+    app->dirty = true;
+}
+
+static void momentum_settings_dst_changed(VariableItem* item) {
+    MomentumSettingsApp* app = variable_item_get_context(item);
+    uint8_t index = variable_item_get_current_value_index(item);
+    variable_item_set_current_value_text(item, momentum_unlock_anim_text[index]);
+    app->settings.dst = (index != 0);
+    furi_hal_rtc_set_dst(app->settings.dst);
+    if(app->settings.timezone[0] != '\0') {
+        furi_hal_rtc_apply_timezone_str(app->settings.timezone);
+    } else {
+        furi_hal_rtc_apply_uiflow_timezone();
+    }
+    app->dirty = true;
+}
+
+static void momentum_settings_wifi_auto_sync_changed(VariableItem* item) {
+    MomentumSettingsApp* app = variable_item_get_context(item);
+    uint8_t index = variable_item_get_current_value_index(item);
+    variable_item_set_current_value_text(item, momentum_unlock_anim_text[index]);
+    app->settings.wifi_auto_sync = (index != 0);
+    app->dirty = true;
+}
+
 static void momentum_settings_anim_speed_changed(VariableItem* item) {
     MomentumSettingsApp* app = variable_item_get_context(item);
     uint8_t index = variable_item_get_current_value_index(item);
@@ -744,6 +815,12 @@ static void momentum_settings_time_format_changed(VariableItem* item) {
     uint8_t index = variable_item_get_current_value_index(item);
     variable_item_set_current_value_text(item, momentum_time_format_text[index]);
     locale_set_time_format((LocaleTimeFormat)momentum_time_format_values[index]);
+}
+
+static void momentum_settings_date_format_changed(VariableItem* item) {
+    uint8_t index = variable_item_get_current_value_index(item);
+    variable_item_set_current_value_text(item, momentum_date_format_text[index]);
+    locale_set_date_format((LocaleDateFormat)momentum_date_format_values[index]);
 }
 
 static void momentum_settings_midnight_changed(VariableItem* item) {
@@ -1525,6 +1602,19 @@ static void momentum_settings_show_page(
 
         item = variable_item_list_add(
             app->variable_item_list,
+            "Date Format",
+            COUNT_OF(momentum_date_format_values),
+            momentum_settings_date_format_changed,
+            app);
+        value_index = (uint8_t)value_index_uint32(
+            locale_get_date_format(),
+            momentum_date_format_values,
+            COUNT_OF(momentum_date_format_values));
+        variable_item_set_current_value_index(item, value_index);
+        variable_item_set_current_value_text(item, momentum_date_format_text[value_index]);
+
+        item = variable_item_list_add(
+            app->variable_item_list,
             "Midnight Format",
             COUNT_OF(momentum_unlock_anim_values),
             momentum_settings_midnight_changed,
@@ -1588,6 +1678,40 @@ static void momentum_settings_show_page(
         variable_item_list_add(app->variable_item_list, "Dolphin", 1, NULL, app);
 
         variable_item_list_add(app->variable_item_list, "Show Momentum Intro", 1, NULL, app);
+
+        item = variable_item_list_add(
+            app->variable_item_list,
+            "Timezone",
+            COUNT_OF(momentum_timezone_text),
+            momentum_settings_timezone_changed,
+            app);
+        value_index = momentum_timezone_find_index(app->settings.timezone);
+        variable_item_set_current_value_index(item, value_index);
+        if(app->settings.timezone[0] != '\0' && value_index == 0) {
+            variable_item_set_current_value_text(item, app->settings.timezone);
+        } else {
+            variable_item_set_current_value_text(item, momentum_timezone_text[value_index]);
+        }
+
+        item = variable_item_list_add(
+            app->variable_item_list,
+            "DST",
+            COUNT_OF(momentum_unlock_anim_values),
+            momentum_settings_dst_changed,
+            app);
+        value_index = app->settings.dst ? 1U : 0U;
+        variable_item_set_current_value_index(item, value_index);
+        variable_item_set_current_value_text(item, momentum_unlock_anim_text[value_index]);
+
+        item = variable_item_list_add(
+            app->variable_item_list,
+            "WiFi Auto Sync",
+            COUNT_OF(momentum_unlock_anim_values),
+            momentum_settings_wifi_auto_sync_changed,
+            app);
+        value_index = app->settings.wifi_auto_sync ? 1U : 0U;
+        variable_item_set_current_value_index(item, value_index);
+        variable_item_set_current_value_text(item, momentum_unlock_anim_text[value_index]);
     } else if(page == MomentumSettingsPageScreen) {
         variable_item_list_set_header(app->variable_item_list, "Screen");
 

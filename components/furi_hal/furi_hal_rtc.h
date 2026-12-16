@@ -115,6 +115,7 @@ void furi_hal_rtc_set_locale_dateformat(FuriHalRtcLocaleDateFormat format);
 FuriHalRtcLocaleUnits furi_hal_rtc_get_locale_units(void);
 void furi_hal_rtc_set_locale_units(FuriHalRtcLocaleUnits format);
 
+void furi_hal_rtc_set_dst(bool enabled);
 bool furi_hal_rtc_apply_timezone_str(const char* tz_raw);
 void furi_hal_rtc_apply_uiflow_timezone(void);
 bool furi_hal_rtc_get_uiflow_wifi(char* ssid, size_t ssid_len, char* pswd, size_t pswd_len);
