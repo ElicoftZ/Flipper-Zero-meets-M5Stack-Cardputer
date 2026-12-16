@@ -338,7 +338,7 @@ static void wlan_worker_fn(void* arg) {
             }
             if(s_netif_inited) {
                 if(s_netif_ours && s_netif_sta) {
-                    esp_netif_destroy(s_netif_sta);
+                    esp_netif_destroy_default_wifi(s_netif_sta);
                     s_netif_ours = false;
                 }
                 s_netif_sta = NULL;

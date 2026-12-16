@@ -140,6 +140,8 @@ typedef struct {
 bool wlan_hal_evil_portal_start(const WlanHalEvilPortalConfig* cfg);
 void wlan_hal_evil_portal_stop(void);
 bool wlan_hal_evil_portal_is_running(void);
+/** Short failure-stage name (e.g. "wifi init", "AP timeout"); non-NULL after a failed start. */
+const char* wlan_hal_evil_portal_last_error(void);
 bool wlan_hal_evil_portal_verify_creds(const char* ssid, const char* pwd);
 void wlan_hal_evil_portal_pause(void);
 void wlan_hal_evil_portal_resume(void);

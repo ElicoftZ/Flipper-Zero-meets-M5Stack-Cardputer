@@ -411,7 +411,12 @@ static void boot_time_sync_task(void* arg) {
 
 cleanup_netif:
     if(netif_ours && netif_sta) {
-        esp_netif_destroy(netif_sta);
+        // Must be the default-wifi destructor: plain esp_netif_destroy() leaves
+        // the STA slot (s_wifi_netifs[STA]) and wifi_default_handlers_set stale
+        // in esp_wifi_default.c, so a later esp_netif_create_default_wifi_ap()
+        // skips registering its AP_START handler on a newly created event loop
+        // and the SoftAP netif never comes up (DHCPS stays in INIT).
+        esp_netif_destroy_default_wifi(netif_sta);
     }
     if(event_loop_ours) {
         esp_event_loop_delete_default();

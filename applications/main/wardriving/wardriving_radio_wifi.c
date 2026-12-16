@@ -236,7 +236,10 @@ static void wd_wifi_hw_down(WardrivingApp* app) {
     app->wifi_up = false;
     if(app->netif_inited) {
         if(app->netif_ours && app->netif_sta) {
-            esp_netif_destroy(app->netif_sta);
+            // Match the create_default_wifi_sta() allocator: plain
+            // esp_netif_destroy() leaves esp_wifi_default.c's STA slot and
+            // handler flag stale, breaking later default AP netif creation.
+            esp_netif_destroy_default_wifi(app->netif_sta);
             app->netif_ours = false;
         }
         app->netif_sta = NULL;
