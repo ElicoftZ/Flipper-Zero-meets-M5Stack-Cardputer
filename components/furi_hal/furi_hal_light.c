@@ -88,6 +88,16 @@ static void furi_hal_light_ws2812_init(void) {
 #endif
 
 void furi_hal_light_init(void) {
+#ifdef FLIPPER_QEMU
+    /* LEDC and the RMT-driven WS2812 strip are not modelled by QEMU. The LEDC
+     * timer/channel config would write an unmapped peripheral block, and the
+     * strip's RMT channel would wait on a transmit-done interrupt that never
+     * fires. Nothing here is observable in the emulator, so the whole init is
+     * skipped and led_strip stays NULL — which every RGB entry point below
+     * already treats as "no strip". */
+    ESP_LOGW(TAG, "QEMU: backlight LEDC and WS2812 RMT init skipped");
+    return;
+#else
     /* Release any deep-sleep GPIO hold on the backlight pin. The power-off path
      * latches this pin LOW with gpio_hold so the backlight stays off in deep
      * sleep; the latch survives the deep-sleep wake reset, so we must clear it
@@ -121,9 +131,19 @@ void furi_hal_light_init(void) {
 #ifdef BOARD_PIN_WS2812_DATA
     furi_hal_light_ws2812_init();
 #endif
+#endif /* FLIPPER_QEMU */
 }
 
 void furi_hal_light_set(Light light, uint8_t value) {
+#ifdef FLIPPER_QEMU
+    /* LEDC was never configured (see furi_hal_light_init): a duty write on an
+     * unconfigured channel is an error path into an unmapped register block, and
+     * the notification service calls this on every settings change and every
+     * idle transition. Backlight and LED state are invisible under QEMU. */
+    (void)light;
+    (void)value;
+    return;
+#else
     if(light & LightBacklight) {
         ledc_set_duty(
             BACKLIGHT_LEDC_SPEED,
@@ -138,6 +158,31 @@ void furi_hal_light_set(Light light, uint8_t value) {
     if(light & LightBlue)  { led_b = value; rgb_changed = true; }
     if(rgb_changed) furi_hal_light_ws2812_push();
 #endif
+#endif /* FLIPPER_QEMU */
+}
+
+void furi_hal_light_backlight_hold(bool hold) {
+#ifdef FLIPPER_QEMU
+    /* LEDC is not configured under QEMU and there is no pad to latch. */
+    (void)hold;
+#else
+    const gpio_num_t pin = (gpio_num_t)gpio_lcd_bl.pin;
+    if(hold) {
+        /* Pin the duty at 0 first: the hold latches the pad at its current
+         * level, and the pad must be at the backlight-OFF level when the LEDC
+         * clock stops. GPIO_HOLD keeps the IO_MUX output level through light
+         * sleep without detaching the LEDC, so releasing it is enough to let
+         * the PWM drive the pin again. */
+        ledc_set_duty(
+            BACKLIGHT_LEDC_SPEED,
+            BACKLIGHT_LEDC_CHANNEL,
+            furi_hal_light_backlight_duty_from_value(0));
+        ledc_update_duty(BACKLIGHT_LEDC_SPEED, BACKLIGHT_LEDC_CHANNEL);
+        gpio_hold_en(pin);
+    } else {
+        gpio_hold_dis(pin);
+    }
+#endif /* FLIPPER_QEMU */
 }
 
 void furi_hal_light_blink_start(Light light, uint8_t brightness, uint16_t on_time, uint16_t period) {

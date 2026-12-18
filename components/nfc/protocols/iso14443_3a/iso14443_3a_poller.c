@@ -18,6 +18,13 @@ static Iso14443_3aPoller* iso14443_3a_poller_alloc(Nfc* nfc) {
 
     Iso14443_3aPoller* instance = malloc(sizeof(Iso14443_3aPoller));
     instance->nfc = nfc;
+    /* activate() sends HALT first whenever the state is not Idle, so a dirty
+     * malloc would put a stray frame on the antenna before the REQA. The setter
+     * below (nfc_config) only configures the radio and never touches state. */
+    instance->state = Iso14443_3aPollerStateIdle;
+    /* A fresh poller has not halted anything: the field was just turned on, so
+     * the PICC is in IDLE and answers REQA. */
+    instance->halted = false;
     instance->tx_buffer = bit_buffer_alloc(ISO14443_3A_POLLER_MAX_BUFFER_SIZE);
     instance->rx_buffer = bit_buffer_alloc(ISO14443_3A_POLLER_MAX_BUFFER_SIZE);
 
@@ -113,6 +120,12 @@ static bool iso14443_3a_poller_detect(NfcGenericEvent event, void* context) {
     if(nfc_event->type == NfcEventTypePollerReady) {
         Iso14443_3aError error = iso14443_3a_poller_activate(instance, NULL);
         protocol_detected = (error == Iso14443_3aErrorNone);
+        /* Name the step that did not answer: the Read screen and the diag ring
+         * have no other way to tell a dead field from a card that will not
+         * anticollide. */
+        if(!protocol_detected) {
+            FURI_LOG_W(TAG, "Activation failed at step %d", (int)error);
+        }
     }
 
     return protocol_detected;

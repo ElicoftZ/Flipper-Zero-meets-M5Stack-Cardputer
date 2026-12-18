@@ -199,13 +199,6 @@ static void furi_event_loop_process_pending_callbacks(FuriEventLoop* instance) {
     }
 }
 
-static void furi_event_loop_restore_flags(FuriEventLoop* instance, uint32_t flags) {
-    if(flags) {
-        xTaskNotifyIndexed(
-            (TaskHandle_t)instance->thread_id, FURI_EVENT_LOOP_FLAG_NOTIFY_INDEX, flags, eSetBits);
-    }
-}
-
 void furi_event_loop_run(FuriEventLoop* instance) {
     furi_check(instance);
     furi_check(instance->thread_id == furi_thread_get_current_id());
@@ -230,26 +223,41 @@ void furi_event_loop_run(FuriEventLoop* instance) {
             FURI_EVENT_LOOP_FLAG_NOTIFY_INDEX, 0, FuriEventLoopFlagAll, &flags, ticks_to_sleep);
 
         if(ret == pdTRUE) {
+            /* xTaskNotifyWaitIndexed() clears the bits it returns on exit, so
+             * every bit in this wakeup must be serviced here. The previous
+             * if/else chain handled exactly one bit and re-notified the rest
+             * from two of the branches; the pending and thread-flag branches
+             * re-notified nothing, so a pending callback that arrived in the
+             * same wakeup as a queue notification silently dropped the queue
+             * event. That item then sat in the waiting list until some
+             * unrelated notification woke the loop again: a view port update
+             * that never ran, which reads as a frozen UI rather than a slow
+             * one. Servicing all bits also drops the re-notify dance. */
             if(flags & FuriEventLoopFlagStop) {
                 instance->state = FuriEventLoopStateStopped;
                 break;
+            }
 
-            } else if(flags & FuriEventLoopFlagEvent) {
+            if(flags & FuriEventLoopFlagEvent) {
                 furi_event_loop_process_waiting_list(instance);
-                furi_event_loop_restore_flags(instance, flags & ~FuriEventLoopFlagEvent);
+            }
 
-            } else if(flags & FuriEventLoopFlagTimer) {
+            if(flags & FuriEventLoopFlagTimer) {
                 furi_event_loop_process_timer_queue(instance);
-                furi_event_loop_restore_flags(instance, flags & ~FuriEventLoopFlagTimer);
+            }
 
-            } else if(flags & FuriEventLoopFlagPending) {
+            if(flags & FuriEventLoopFlagPending) {
                 furi_event_loop_process_pending_callbacks(instance);
+            }
 
-            } else if(flags & FuriEventLoopFlagThreadFlag) {
+            if(flags & FuriEventLoopFlagThreadFlag) {
                 if(instance->are_thread_flags_subscribed)
                     instance->thread_flags_callback(instance->thread_flags_callback_context);
+            }
 
-            } else {
+            if(flags & ~(uint32_t)FuriEventLoopFlagAll) {
+                /* A bit we do not own was set on our notification index:
+                 * nothing may silently ignore it. */
                 furi_crash();
             }
 

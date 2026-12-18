@@ -37,6 +37,11 @@ static void wlan_app_tick_event_callback(void* context) {
 static WlanApp* wlan_app_alloc(void) {
     WlanApp* app = malloc(sizeof(WlanApp));
 
+    /* The jammer is inspected on every free path (stop/deinit); zero it before
+     * anything can fail so it never acts on uninitialised source flags. */
+    memset(&app->jammer, 0, sizeof(app->jammer));
+    app->jammer.source = WJ_SRC_S3;
+
     app->gui = furi_record_open(RECORD_GUI);
     app->scene_manager = scene_manager_alloc(&wlan_app_scene_handlers, app);
     app->view_dispatcher = view_dispatcher_alloc();
@@ -113,6 +118,11 @@ static WlanApp* wlan_app_alloc(void) {
     app->view_sd_update = wlan_sd_update_view_alloc();
     view_set_context(app->view_sd_update, app->view_dispatcher);
     view_dispatcher_add_view(app->view_dispatcher, WlanAppViewSdUpdate, app->view_sd_update);
+
+    app->view_wardrive = wlan_wardrive_view_alloc();
+    view_set_context(app->view_wardrive, app->view_dispatcher);
+    view_dispatcher_add_view(app->view_dispatcher, WlanAppViewWardrive, app->view_wardrive);
+    app->wardrive = NULL;
 
 
     app->ap_records = malloc(sizeof(WlanApRecord) * WLAN_APP_MAX_APS);
@@ -203,6 +213,16 @@ static void wlan_app_free(WlanApp* app) {
         wlan_sd_update_free(app->sd_update);
         app->sd_update = NULL;
     }
+    /* Only non-NULL if the app is closed while the wardrive scene is still
+     * alive; the scene's on_exit normally frees it. */
+    if(app->wardrive) {
+        wlan_wardrive_free(app->wardrive);
+        app->wardrive = NULL;
+    }
+    /* Stop the jammer before the radio goes away, then release the Grove bus
+     * only if this app was the one that installed it. */
+    wlan_jammer_stop(&app->jammer);
+    wj_c5_deinit();
     wlan_hal_stop();
 
     view_dispatcher_remove_view(app->view_dispatcher, WlanAppViewSubmenu);
@@ -222,6 +242,7 @@ static void wlan_app_free(WlanApp* app) {
     view_dispatcher_remove_view(app->view_dispatcher, WlanAppViewEvilPortalCaptured);
     view_dispatcher_remove_view(app->view_dispatcher, WlanAppViewLiveCreds);
     view_dispatcher_remove_view(app->view_dispatcher, WlanAppViewSdUpdate);
+    view_dispatcher_remove_view(app->view_dispatcher, WlanAppViewWardrive);
 
     submenu_free(app->submenu);
     widget_free(app->widget);
@@ -240,6 +261,7 @@ static void wlan_app_free(WlanApp* app) {
     wlan_evil_portal_captured_view_free(app->evil_portal_captured_view_obj);
     wlan_live_creds_view_free(app->live_creds_view_obj);
     wlan_sd_update_view_free(app->view_sd_update);
+    wlan_wardrive_view_free(app->view_wardrive);
 
     scene_manager_free(app->scene_manager);
     view_dispatcher_free(app->view_dispatcher);
@@ -291,6 +313,9 @@ void wlan_app_portal_views_free(WlanApp* app) {
     view_dispatcher_remove_view(app->view_dispatcher, WlanAppViewSdUpdate);
     wlan_sd_update_view_free(app->view_sd_update);
     app->view_sd_update = NULL;
+    view_dispatcher_remove_view(app->view_dispatcher, WlanAppViewWardrive);
+    wlan_wardrive_view_free(app->view_wardrive);
+    app->view_wardrive = NULL;
 }
 
 void wlan_app_portal_views_restore(WlanApp* app) {
@@ -324,6 +349,9 @@ void wlan_app_portal_views_restore(WlanApp* app) {
     app->view_sd_update = wlan_sd_update_view_alloc();
     view_set_context(app->view_sd_update, app->view_dispatcher);
     view_dispatcher_add_view(app->view_dispatcher, WlanAppViewSdUpdate, app->view_sd_update);
+    app->view_wardrive = wlan_wardrive_view_alloc();
+    view_set_context(app->view_wardrive, app->view_dispatcher);
+    view_dispatcher_add_view(app->view_dispatcher, WlanAppViewWardrive, app->view_wardrive);
 }
 
 /* Last-resort reset, used ONLY when Bluetooth can no longer be restarted in this

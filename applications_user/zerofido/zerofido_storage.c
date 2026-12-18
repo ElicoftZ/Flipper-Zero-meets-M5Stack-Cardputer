@@ -323,6 +323,17 @@ static bool zf_storage_publish_atomic_temp(Storage *storage, const char *path,
     return false;
 }
 
+/* Confirms a closed file holds exactly the bytes that were written to it. */
+static bool zf_storage_file_size_matches(Storage *storage, const char *path, size_t expected_size) {
+    FileInfo info;
+
+    memset(&info, 0, sizeof(info));
+    if (!storage || !path || storage_common_stat(storage, path, &info) != FSE_OK) {
+        return false;
+    }
+    return info.size == (uint64_t)expected_size;
+}
+
 bool zf_storage_write_file_atomic(Storage *storage, const char *path, const char *temp_path,
                                   const uint8_t *data, size_t size) {
     bool ok = false;
@@ -344,7 +355,13 @@ bool zf_storage_write_file_atomic(Storage *storage, const char *path, const char
     if (storage_file_open(file, temp_path, FSAM_WRITE, FSOM_CREATE_ALWAYS)) {
         size_t written = storage_file_write(file, data, size);
         storage_file_close(file);
-        if (written == size) {
+        /*
+         * storage_file_close() always reports success and swallows the fclose
+         * error, so a full card would otherwise publish a truncated temp file as
+         * the credential (a half credential). Compare the size the filesystem
+         * reports after the flush before renaming it into place.
+         */
+        if (written == size && zf_storage_file_size_matches(storage, temp_path, size)) {
             ok = zf_storage_publish_atomic_temp(storage, path, temp_path);
         }
     }

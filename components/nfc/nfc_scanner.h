@@ -11,6 +11,10 @@
  *
  * If no supported cards are in the vicinity, the scanning process will continue
  * until stopped explicitly.
+ *
+ * A front-end that stops answering (unplugged Grove unit) is reported separately
+ * through NfcScannerEventTypeNoReader, so the scan never spins in silence when
+ * no amount of scanning can find a card.
  */
 #pragma once
 
@@ -31,6 +35,11 @@ typedef struct NfcScanner NfcScanner;
  */
 typedef enum {
     NfcScannerEventTypeDetected, /**< One or more protocols have been detected. */
+    /** No front-end answered the HAL: a sweep cannot detect anything until the
+     * unit is attached again. The scanner keeps retrying. */
+    NfcScannerEventTypeNoReader,
+    /** The front-end answers again; the scan continues from a fresh sweep. */
+    NfcScannerEventTypeReaderRestored,
 } NfcScannerEventType;
 
 /**

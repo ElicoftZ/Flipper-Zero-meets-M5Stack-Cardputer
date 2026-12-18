@@ -120,6 +120,10 @@ if _board == "m5stack_cardputer_adv":
     # Native SX1262 LoRa app. Only the ADV board exposes the Cap LoRa pins
     # (BOARD_PIN_LORA_NSS and friends), so the app is not built elsewhere.
     APPS.append("lora")
+    # Grove / Cap-LoRa GNSS status screen. furi_hal_gps drives UART1:
+    # Grove unit on GPIO2 (RX) / GPIO1 (TX) at 9600, or the Cap LoRa
+    # ATGM336H on GPIO15 / GPIO13 at 115200 when the cap is fitted.
+    APPS.append("gps")
     # RocketGod's SubGHz Toolkit: read-only protocol inspection and KeeLoq key
     # export. Embedded because this board has no SD card in normal use.
     APPS.append("subghz_toolkit")
@@ -193,9 +197,12 @@ if _selected_env:
             _apps[_m.group(1)] = _re.findall(r'"([^"]+)"', _req.group(1)) if _req else []
         return _apps
 
+    # The web flasher catalogue was scrapped. Without it there is nothing to
+    # validate FLIPPER_APPS against, so a selected app that is not in this board's
+    # own APPS list is reported instead of the build aborting on a missing file.
     _optional = _catalog_optional()
     if not _optional:
-        raise SystemExit("FLIPPER_APPS is set but webflasher/catalog.mjs could not be read")
+        _optional = {}
     _wanted = {a.strip() for a in _selected_env.split(",") if a.strip()}
     _unavailable = _wanted - set(APPS)
     if _unavailable:

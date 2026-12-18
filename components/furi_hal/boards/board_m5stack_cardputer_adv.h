@@ -162,6 +162,22 @@
 #define BOARD_PIN_GPS_RX        15
 #define BOARD_PIN_GPS_TX        13
 #define BOARD_PIN_GPS_BAUD      115200
+
+/* M5Stack GPS Unit on the Grove port (ATGM336H / AT6668).
+ * The Grove connector is I2C_NUM_1 on GPIO2 (SDA) / GPIO1 (SCL); a UART GNSS
+ * unit drives the SDA line with its own TX, so the ESP32 receives on GPIO2 and
+ * transmits on GPIO1. 9600 is the ATGM336H/AT6668 factory default and nothing
+ * in NMEA needs more. Attached, it owns GPIO1/GPIO2: IR RX (GPIO1) and the
+ * Grove I2C bus (NFC cap) are unavailable until furi_hal_gps_deinit() parks
+ * the pins, and the Cap LoRa GNSS (G15/G13) cannot be used at the same time.
+ * furi_hal_gps_init() picks the Cap LoRa when the SX1262 probe found it and
+ * the Grove port otherwise; both share BOARD_PIN_GPS_UART. */
+#define BOARD_HAS_GPS_GROVE      1
+#define BOARD_PIN_GPS_GROVE_RX   2  /* = BOARD_PIN_QWIIC_SDA, module TX */
+#define BOARD_PIN_GPS_GROVE_TX   1  /* = BOARD_PIN_QWIIC_SCL, module RX */
+#define BOARD_PIN_GPS_GROVE_BAUD 9600
+#define BOARD_PIN_GPS_UART       1
+
 #define BOARD_PIN_LORA_SCK      40
 #define BOARD_PIN_LORA_MISO     39
 #define BOARD_PIN_LORA_MOSI     14

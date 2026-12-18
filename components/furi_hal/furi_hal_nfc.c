@@ -29,6 +29,9 @@
 #include <esp_timer.h>
 #include <furi_hal_spi.h>
 #include <furi_hal_resources.h>
+/* fw_diag_log() was being called without this header, so every diag record in
+ * this file relied on an implicit declaration. */
+#include <furi_hal_diag.h>
 #include <furi_hal_m5unit.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,6 +78,8 @@
 #define PN532_CMD_INLISTPASSIVETARGET   0x4A
 #define PN532_CMD_INDATAEXCHANGE        0x40
 #define PN532_CMD_INCOMMUNICATETHRU     0x42
+#define PN532_CMD_INDESELECT            0x44
+#define PN532_CMD_INSELECT              0x54
 #define PN532_CMD_INJUMPFORDEP          0x56
 #define PN532_CMD_TGINITASTARGET        0x8C
 #define PN532_CMD_TGGETDATA             0x86
@@ -100,6 +105,8 @@
 #define PN532_STATUS_PARITY_ERROR       0x03
 #define PN532_STATUS_COLLISION          0x04
 #define PN532_STATUS_MIFARE_AUTH        0x14
+/* InSelect on a target the chip already considers selected (AN133910). */
+#define PN532_STATUS_WRONG_CONTEXT      0x27
 
 /* ──────────────────────────── All valid event bits ───────────────────────── */
 
@@ -149,6 +156,10 @@ static uint8_t pn532_target_sak;
 static uint8_t pn532_target_uid[10];
 static uint8_t pn532_target_uid_len;
 static uint8_t pn532_target_number; /* 0 = no target listed */
+/* Set while the PICC is known to be in HALT: a refused MIFARE auth and an
+ * HLTA both put it there, and a PICC in HALT answers only WUPA (ISO/IEC
+ * 14443-3 6.4). Cleared by a successful poll or a successful InSelect. */
+static bool pn532_target_halted;
 
 /* ISO-DEP state: PN532 manages ISO-DEP internally for ISO14443-4 tags.
  * We cache the ATS and handle I-block framing translation. */
@@ -159,6 +170,18 @@ static bool pn532_iso_dep_mode;   /* RATS completed, Flipper stack in ISO-DEP mo
 static uint8_t pn532_block_number; /* I-block sequence toggle (0/1) */
 static int64_t pn532_cache_time_us; /* esp_timer_get_time() at last activation */
 #define PN532_CACHE_TTL_US (1000000) /* 1 second; longer = stale, force fresh poll */
+
+/* Forget the listed target and everything derived from it. Every path that
+ * invalidates the cache must drop the HALT flag too, otherwise a later
+ * activation would try to wake a target the chip no longer has. */
+static void pn532_drop_target(void) {
+    pn532_target_number = 0;
+    pn532_target_halted = false;
+    pn532_iso_dep_active = false;
+    pn532_iso_dep_mode = false;
+    pn532_cached_ats_len = 0;
+    pn532_target_uid_len = 0;
+}
 
 /* Software timers */
 static esp_timer_handle_t fwt_timer = NULL;
@@ -450,41 +473,143 @@ static FuriHalNfcError pn532_status_to_error(uint8_t status) {
 #define ST25R_SPI_CS_PIN        6
 #define ST25R_SPI_IRQ_PIN       4
 
+/* Front-end identity, DS12484 Table 117 (IC identity register 3Fh):
+ * ic_type<4:0> in bits 7:3, ic_rev<2:0> in bits 2:0. ST's st25r3916_com.h
+ * names the two encodings this family uses:
+ *   ic_type_st25r3916  = 5 << 3 (0x28)   -- reset value 0x2A = type 5, rev 2
+ *   ic_type_st25r3916B = 6 << 3 (0x30),  rev >= 1
+ * M5Stack's driver checks VALID_IDENTIFY_TYPE = 0x05, which is the same test
+ * as ST's ic_type_mask (0x1F << 3). So 0x2A is exactly what this part must
+ * answer, and (id >> 3) == 0x05 was already the right check.
+ *
+ * The datasheet also states that reading a register that does not exist
+ * returns all zeroes rather than NACKing, so an id of 0x00 or 0xFF is a
+ * second device on the bus, not an ST25R3916. */
+#define ST25R_IC_TYPE_3916      0x05
+#define ST25R_IC_TYPE_3916B     0x06
+
+/* Register addresses, DS12484 section 5 "Register map" (Space A).
+ * Verified against ST's rfal st25r3916_reg.h and against M5Stack's own
+ * M5Unit-NFC driver, which is the vendor code for this exact Grove unit. */
+#define ST25R_REG_IO_CONF1      0x00
 #define ST25R_REG_IO_CONF2      0x01
 #define ST25R_REG_OP_CTRL       0x02
 #define ST25R_REG_MODE          0x03
 #define ST25R_REG_BIT_RATE      0x04
+#define ST25R_REG_ISO14443A_NFC 0x05
+#define ST25R_REG_NFCIP1_PT_DEF 0x08
+#define ST25R_REG_AUX           0x0A
+#define ST25R_REG_RX_CONF1      0x0B
+#define ST25R_REG_RX_CONF2      0x0C
+#define ST25R_REG_RX_CONF3      0x0D
+#define ST25R_REG_RX_CONF4      0x0E
+#define ST25R_REG_NRT1          0x10 /* no-response timer, high byte */
+#define ST25R_REG_NRT2          0x11 /* no-response timer, low byte  */
+#define ST25R_REG_TMR_EMV_CTRL  0x12
 #define ST25R_REG_MASK_MAIN_INT 0x16
 #define ST25R_REG_MASK_TMR_INT  0x17
 #define ST25R_REG_MASK_ERR_INT  0x18
-#define ST25R_REG_RX_CONF1 0x0B
-#define ST25R_REG_RX_CONF2 0x0C
 #define ST25R_REG_MAIN_INT      0x1A
 #define ST25R_REG_TMR_INT       0x1B
 #define ST25R_REG_ERR_INT       0x1C
+#define ST25R_REG_TARGET_INT    0x1D
 #define ST25R_REG_FIFO_STAT1    0x1E
 #define ST25R_REG_FIFO_STAT2    0x1F
 #define ST25R_REG_NUM_TX1       0x22
 #define ST25R_REG_NUM_TX2       0x23
-#define ST25R_REG_NRT1          0x10
-#define ST25R_REG_NRT2          0x11
-#define ST25R_REG_TMR_EMV_CTRL  0x12
+#define ST25R_REG_ANTENNA_TUNING1 0x26
+#define ST25R_REG_ANTENNA_TUNING2 0x27
+#define ST25R_REG_TX_DRIVER     0x28
+#define ST25R_REG_PASSIVE_TARGET_MOD 0x29
+#define ST25R_REG_EXT_FIELD_ACT 0x2A
+#define ST25R_REG_EXT_FIELD_DEACT 0x2B
+#define ST25R_REG_RSSI          0x2D
+#define ST25R_REG_AUX_DISPLAY   0x31
+#define ST25R_REG_AMP_CONF      0x33
+#define ST25R_REG_AMP_RESULT    0x36
+#define ST25R_REG_PHASE_CONF    0x37
+#define ST25R_REG_PHASE_RESULT  0x3A
 #define ST25R_REG_IC_IDENTITY   0x3F
 
-#define ST25R_CMD_SET_DEFAULT   0xC1
-#define ST25R_CMD_CLEAR_FIFO    0xC2
-#define ST25R_CMD_TX_NO_CRC     0xC5
-#define ST25R_CMD_TX_REQA       0xC6
-#define ST25R_CMD_TX_WUPA       0xC7
+/* Space-B registers: reached through the 0xFB access command, one access per
+ * command (DS12484 section 5.2, "Register space B"). */
+#define ST25R_REG_EMD_SUPPRESSION 0x05
+#define ST25R_REG_CORR_CONF1    0x0C
+#define ST25R_REG_CORR_CONF2    0x0D
+#define ST25R_REG_FIELD_ON_GT   0x15 /* field-on guard time, 2018/fc steps */
+#define ST25R_REG_REGULATOR_DISPLAY 0x2C
+#define ST25R_REG_OVERSHOOT1    0x30
+#define ST25R_REG_OVERSHOOT2    0x31
+#define ST25R_REG_UNDERSHOOT1   0x32
+#define ST25R_REG_UNDERSHOOT2   0x33
+#define ST25R_REG_RESISTIVE_AM_MOD 0x2A
 
+/* Direct commands, DS12484 table 12 ("Direct commands"). Each of these was
+ * checked against the table: 0xC1 set default, 0xC2 stop all activities,
+ * 0xC5 transmit without CRC, 0xC6/0xC7 REQA/WUPA, 0xD3 measure amplitude,
+ * 0xD5 reset RX gain, 0xD6 adjust regulators,
+ * 0xD9 measure phase, 0xDA clear RSSI, 0xDB clear FIFO, 0xFB space-B access,
+ * 0xFC test access. 0xD8 (calibrate driver timing) is deliberately unused:
+ * it measures the RFO/RFI loop delay and needs a carrier to exist, so on an
+ * undriven coil it writes TX_DRIVER_TIMING from a measurement of nothing.
+ * ST's rfal and the vendor driver both run with the reset timing value. */
+#define ST25R_CMD_SET_DEFAULT      0xC1
+#define ST25R_CMD_STOP_ALL         0xC2
+#define ST25R_CMD_TX_NO_CRC        0xC5
+#define ST25R_CMD_TX_REQA          0xC6
+#define ST25R_CMD_TX_WUPA          0xC7
+#define ST25R_CMD_INITIAL_FIELD_ON 0xC8 /* NFC-A initial RF collision avoidance */
+#define ST25R_CMD_MEASURE_AMPLITUDE 0xD3
+#define ST25R_CMD_RESET_RXGAIN     0xD5
+#define ST25R_CMD_ADJUST_REG       0xD6
+#define ST25R_CMD_MEASURE_PHASE    0xD9
+#define ST25R_CMD_CLEAR_RSSI       0xDA
+#define ST25R_CMD_CLEAR_FIFO       0xDB
+#define ST25R_CMD_SPACE_B_ACCESS   0xFB
+#define ST25R_CMD_TEST_ACCESS      0xFC
+
+/* Interrupt status bit maps, DS12484 section 6:
+ *  - main  (0x1A) bit 7 osc, 6 wl, 5 rxs, 4 rxe, 3 txe, 2 col
+ *  - timer (0x1B) bit 7 dct, 6 nre, 5 gpe, 4 eon, 3 eof, 2 cac, 1 cat, 0 nfct
+ *  - error (0x1C) bit 7 crc, 6 par, 5 err2, 4 err1, 3 wt, 2 wam, 1 wph,
+ *    0 wcap. The lower nibble is wake-up, i.e. a measurement, not a failure. */
 #define ST25R_INT_RXS           0x20
 #define ST25R_INT_RXE           0x10
 #define ST25R_INT_TXE           0x08
 #define ST25R_INT_COL           0x04
+#define ST25R_TMR_DCT           0x80
 #define ST25R_TMR_NRE           0x40
+#define ST25R_TMR_CAC           0x04 /* collision during RF collision avoidance */
+#define ST25R_TMR_CAT           0x02 /* guard time elapsed, field switched on   */
 #define ST25R_ERR_CRC           0x80
 #define ST25R_ERR_PAR           0x40
-#define ST25R_ERR_FRM           0x20
+#define ST25R_ERR_FRM           0x20 /* err2: unexpected frame / EOF   */
+#define ST25R_ERR_ERR1          0x10
+#define ST25R_PT_APON           0x20 /* 0x1D bit 5: CA done, field on          */
+
+/* Register bits used below. */
+#define ST25R_OP_EN             0x80 /* oscillator + regulator ready    */
+#define ST25R_OP_RX_EN          0x40
+#define ST25R_OP_TX_EN          0x08
+#define ST25R_OP_FD_CA          0x01 /* en_fd = manual collision avoid. */
+#define ST25R_OP_FD_AUTO        0x03 /* en_fd = automatic field det.   */
+/* MODE (0x03): targ = 0 (initiator), om[3:0] = 1 (ISO14443A),
+ * nfc_ar[1:0] = 1 (automatic reception restart). Without nfc_ar the
+ * receiver stays off after TXE and every answer arrives at a deaf chip. */
+#define ST25R_MODE_NFC_A_INITIATOR 0x09
+#define ST25R_IO2_SUP3V         0x80 /* supply in the 3.3 V range       */
+#define ST25R_IO2_IO_DRV_LVL    0x04 /* 3.3 V host I/O drive level      */
+#define ST25R_IO2_AAT_EN        0x20 /* AAT D/A on (vendor init)        */
+/* TX_DRIVER (0x28): am_mod = 13 (22 %), d_res = 0 (1.0x RFO resistance).
+ * The reset value d_res = 3 is 4.1x the driver resistance, sized for 5 V
+ * supplies; on this 3.3 V unit it is the difference between a field and a
+ * weak one. Same value as M5Stack's driver for this unit. */
+#define ST25R_CFG_TX_DRIVER     0xD0
+#define ST25R_AUX_NO_CRC_RX     0x80 /* do not expect a CRC on receive  */
+#define ST25R_ISO_A_ANTCL       0x01 /* frame is an anticollision frame */
+#define ST25R_AUX_DISP_OSC_OK   0x10
+#define ST25R_AUX_DISP_TX_ON    0x20
+#define ST25R_AUX_DISP_RX_ON    0x08
 
 static const GpioPin st25r_spi_cs = {.port = NULL, .pin = ST25R_SPI_CS_PIN};
 static FuriHalSpiBusHandle st25r_spi_handle = {
@@ -499,108 +624,842 @@ static FuriHalSpiBusHandle st25r_spi_handle = {
     .mode = 1,
 };
 
-static bool st25r_read_reg(uint8_t reg, uint8_t* val) {
-    uint8_t cmd = 0x40 | (reg & 0x3F);
+/* ── Bus primitives ────────────────────────────────────────────────────────
+ * One access, one bus frame. The ST25R3916 treats the bytes after the slave
+ * address as a command stream, so a frame boundary is a protocol boundary:
+ * DS12484 4.3.4 states it outright for the 0xFB prefix — "Access to register
+ * space-B remains active until an I2C Stop Condition is received" — and the
+ * 0xFC test-access frame is documented the same way (4.4.17, "chained command
+ * sequence"). Sending a prefix in its own transaction loses it, and the next
+ * address resolves in Space A. That is how a Space-B write to CORR_CONF1
+ * lands on RX_CONF2, and how the overheat-protection frame FCh/04h/10h lands
+ * on the bit-rate register instead of test register 04h.
+ *
+ * The buffers are static because the SPI path needs a full frame in one
+ * contiguous transaction; every caller runs under the NFC HAL mutex, so there
+ * is no concurrent user. */
+#define ST25R_MAX_FRAME 260
+
+static uint8_t st25r_frame_tx[ST25R_MAX_FRAME];
+static uint8_t st25r_frame_rx[ST25R_MAX_FRAME];
+
+/* One-shot per boot: the bring-up (Set Default, oscillator, regulator trim,
+ * analog configuration) only has to run once, and its result decides whether
+ * the probe reports a usable front-end. Cleared again when the bring-up
+ * fails, so the 500 ms probe can retry a chip that was not ready yet. */
+static bool st25r_brought_up = false;
+
+/** Send one frame: register address + data, or a direct command. */
+static bool st25r_write_bytes(const uint8_t* buf, size_t len) {
+    if(buf == NULL || len == 0 || len > ST25R_MAX_FRAME) return false;
     if(nfc_backend == NfcBackendSt25r3916Spi) {
-        uint8_t tx[2] = {cmd, 0x00};
-        uint8_t rx[2] = {0, 0};
         furi_hal_spi_acquire(&st25r_spi_handle);
-        bool ok = furi_hal_spi_bus_trx(&st25r_spi_handle, tx, rx, 2, 50);
+        bool ok = furi_hal_spi_bus_tx(&st25r_spi_handle, buf, len, 50);
         furi_hal_spi_release(&st25r_spi_handle);
-        if(ok && val) *val = rx[1];
+        return ok;
+    }
+    return i2c_master_write_to_device(
+               BOARD_NFC_I2C_PORT, ST25R_I2C_ADDR, buf, len, pdMS_TO_TICKS(50)) == ESP_OK;
+}
+
+/** Send a command/address frame and read the answer in the same transaction.
+ *
+ * I2C: write phase, repeated START, read phase, STOP — exactly Figure 26 of
+ * DS12484. SPI: command bytes then clocks, with CS held low throughout. */
+static bool st25r_write_read(const uint8_t* cmd, size_t cmd_len, uint8_t* out, size_t len) {
+    if(cmd == NULL || cmd_len == 0 || out == NULL || len == 0) return false;
+    if(cmd_len + len > ST25R_MAX_FRAME) return false;
+    if(nfc_backend == NfcBackendSt25r3916Spi) {
+        memset(st25r_frame_tx, 0, cmd_len + len);
+        memcpy(st25r_frame_tx, cmd, cmd_len);
+        furi_hal_spi_acquire(&st25r_spi_handle);
+        bool ok = furi_hal_spi_bus_trx(
+            &st25r_spi_handle, st25r_frame_tx, st25r_frame_rx, cmd_len + len, 50);
+        furi_hal_spi_release(&st25r_spi_handle);
+        if(ok) memcpy(out, &st25r_frame_rx[cmd_len], len);
         return ok;
     }
     return i2c_master_write_read_device(
-               BOARD_NFC_I2C_PORT, ST25R_I2C_ADDR, &cmd, 1, val, 1, pdMS_TO_TICKS(50)) == ESP_OK;
+               BOARD_NFC_I2C_PORT,
+               ST25R_I2C_ADDR,
+               cmd,
+               cmd_len,
+               out,
+               len,
+               pdMS_TO_TICKS(50)) == ESP_OK;
+}
+
+static bool st25r_read_reg(uint8_t reg, uint8_t* val) {
+    uint8_t cmd = 0x40 | (reg & 0x3F);
+    return st25r_write_read(&cmd, 1, val, 1);
 }
 
 static bool st25r_write_reg(uint8_t reg, uint8_t val) {
-    uint8_t buf[2] = {reg & 0x3F, val};
-    if(nfc_backend == NfcBackendSt25r3916Spi) {
-        furi_hal_spi_acquire(&st25r_spi_handle);
-        bool ok = furi_hal_spi_bus_tx(&st25r_spi_handle, buf, 2, 50);
-        furi_hal_spi_release(&st25r_spi_handle);
-        return ok;
-    }
-    return i2c_master_write_to_device(
-               BOARD_NFC_I2C_PORT, ST25R_I2C_ADDR, buf, 2, pdMS_TO_TICKS(50)) == ESP_OK;
+    uint8_t buf[2] = {(uint8_t)(reg & 0x3F), val};
+    return st25r_write_bytes(buf, sizeof(buf));
 }
 
 static bool st25r_cmd(uint8_t cmd) {
-    if(nfc_backend == NfcBackendSt25r3916Spi) {
-        furi_hal_spi_acquire(&st25r_spi_handle);
-        bool ok = furi_hal_spi_bus_tx(&st25r_spi_handle, &cmd, 1, 50);
-        furi_hal_spi_release(&st25r_spi_handle);
-        return ok;
-    }
-    return i2c_master_write_to_device(
-               BOARD_NFC_I2C_PORT, ST25R_I2C_ADDR, &cmd, 1, pdMS_TO_TICKS(50)) == ESP_OK;
+    return st25r_write_bytes(&cmd, 1);
 }
 
-static bool st25r_write_fifo(const uint8_t* data, size_t len) {
-    if(len == 0 || len > 256) return false;
-    uint8_t buf[len + 1];
-    buf[0] = 0x80;
-    memcpy(&buf[1], data, len);
-    if(nfc_backend == NfcBackendSt25r3916Spi) {
-        furi_hal_spi_acquire(&st25r_spi_handle);
-        bool ok = furi_hal_spi_bus_tx(&st25r_spi_handle, buf, len + 1, 50);
-        furi_hal_spi_release(&st25r_spi_handle);
-        return ok;
+/** Write a Space-B register (correlator, EMD, over/undershoot, AAT).
+ *
+ * The 0xFB prefix goes in the same frame as the address and the data:
+ * {FBh, reg, value}. It is valid only until the next STOP, so a separate
+ * prefix transaction would be discarded and the write would land on the
+ * Space-A register with the same address (DS12484 4.3.4, Figure 26). */
+static bool st25r_write_reg_sb(uint8_t reg, uint8_t val) {
+    uint8_t buf[3] = {ST25R_CMD_SPACE_B_ACCESS, (uint8_t)(reg & 0x3F), val};
+    return st25r_write_bytes(buf, sizeof(buf));
+}
+
+static bool st25r_read_reg_sb(uint8_t reg, uint8_t* val) {
+    uint8_t cmd[2] = {ST25R_CMD_SPACE_B_ACCESS, (uint8_t)(0x40 | (reg & 0x3F))};
+    return st25r_write_read(cmd, sizeof(cmd), val, 1);
+}
+
+/** Write one test register: {FCh, address, value} in one frame.
+ *
+ * DS12484 4.1 gives the overheat-protection trim as exactly that three-byte
+ * frame. 0xFC only selects the test bank for the access that follows it in
+ * the same chained sequence (4.4.17), so splitting it off is a silent no-op
+ * on the trim and leaves the protection armed at its default threshold. */
+static bool st25r_write_reg_test(uint8_t reg, uint8_t val) {
+    uint8_t buf[3] = {ST25R_CMD_TEST_ACCESS, reg, val};
+    return st25r_write_bytes(buf, sizeof(buf));
+}
+
+/** Read consecutive Space-A registers in one transaction.
+ *
+ * The interrupt status registers clear as they are read, so latching main
+ * (0x1A) and timer (0x1B) in a single access is the only way to get a
+ * consistent pair. */
+static bool st25r_read_regs(uint8_t reg, uint8_t* buf, size_t len) {
+    if(len == 0) return true;
+    if(len > 8) return false;
+    uint8_t cmd = 0x40 | (reg & 0x3F);
+    return st25r_write_read(&cmd, 1, buf, len);
+}
+
+/** Latch the three interrupt status registers.
+ *
+ * DS12484 section 6: "the error interrupt register is cleared when the main
+ * interrupt register is read". Reading it afterwards therefore always
+ * returns 0x00 — which is why earlier diagnostics could not tell a CRC
+ * failure (a real answer, mangled) from silence (nothing came back at all).
+ * Error first, then main+timer together. Returns false on a bus error so the
+ * caller can fail closed instead of reading zeroes as "no interrupt". */
+static bool st25r_int_read(uint8_t* err, uint8_t* main_i, uint8_t* tmr) {
+    uint8_t e = 0;
+    uint8_t pair[2] = {0, 0};
+    bool err_ok = st25r_read_reg(ST25R_REG_ERR_INT, &e);
+    bool pair_ok = st25r_read_regs(ST25R_REG_MAIN_INT, pair, sizeof(pair));
+    if(err) *err = e;
+    if(main_i) *main_i = pair[0];
+    if(tmr) *tmr = pair[1];
+    return err_ok && pair_ok;
+}
+
+/** Clear every interrupt page the way ST's clearInterrupts() does.
+ *
+ * One auto-incrementing read from 0x1A walks main, timer, error and the
+ * passive-target page. The order matters: the error page is cleared *by*
+ * reading main, so a read of 0x1C on its own can return a stale byte. */
+static bool st25r_int_clear(void) {
+    uint8_t page[4] = {0, 0, 0, 0};
+    return st25r_read_regs(ST25R_REG_MAIN_INT, page, sizeof(page));
+}
+
+/** The chip's own statement about what it is doing.
+ *
+ * MODE, OP_CONTROL and AUX_DISPLAY together. Every stage record below carries
+ * this triple, because a register can read back exactly what was written while
+ * the block it configures is not running — OP_CONTROL keeps reporting tx_en
+ * after the protection block has removed the driver, and en never clears. */
+static bool st25r_snapshot(uint8_t* mode, uint8_t* op, uint8_t* aux) {
+    uint8_t m = 0, o = 0, a = 0;
+    bool ok = st25r_read_reg(ST25R_REG_MODE, &m);
+    ok = st25r_read_reg(ST25R_REG_OP_CTRL, &o) && ok;
+    ok = st25r_read_reg(ST25R_REG_AUX_DISPLAY, &a) && ok;
+    if(mode) *mode = m;
+    if(op) *op = o;
+    if(aux) *aux = a;
+    return ok;
+}
+
+typedef enum {
+    St25rFrontEndNone = 0,
+    St25rFrontEnd3916, /* ic_type 5: ST25R3916 / ST25R3917 */
+    St25rFrontEnd3916B, /* ic_type 6, rev >= 1 */
+} St25rFrontEnd;
+
+static St25rFrontEnd st25r_front_end = St25rFrontEndNone;
+
+/** Same family test as st25r_identify(), for callers that already hold the
+ * identity byte (the I2C probe reads it before it commits to a backend). */
+static bool st25r_id_is_family(uint8_t id) {
+    const uint8_t type = (uint8_t)((id >> 3) & 0x1F);
+    return type == ST25R_IC_TYPE_3916 ||
+           (type == ST25R_IC_TYPE_3916B && (id & 0x07) >= 1);
+}
+
+/** Read IC_ID (0x3F) and decide whether the part that answered is one this
+ * driver can configure.
+ *
+ * A part whose ic_type is neither 5 (ST25R3916/3917) nor 6 with rev >= 1
+ * (ST25R3916B) is not driven at all. Writing an ST25R3916 init sequence into
+ * an unknown device that happens to answer at 0x50 is how a bus partner ends
+ * up half-configured: the writes ACK, nothing radiates, and every symptom
+ * afterwards belongs to a chip that was never an ST25R3916. */
+static St25rFrontEnd st25r_identify(uint8_t* id_out, uint8_t* rev_out) {
+    uint8_t id = 0;
+    if(id_out) *id_out = 0;
+    if(rev_out) *rev_out = 0;
+    if(!st25r_read_reg(ST25R_REG_IC_IDENTITY, &id)) return St25rFrontEndNone;
+    if(id_out) *id_out = id;
+    if(rev_out) *rev_out = (uint8_t)(id & 0x07);
+
+    const uint8_t type = (uint8_t)((id >> 3) & 0x1F);
+    if(type == ST25R_IC_TYPE_3916) return St25rFrontEnd3916;
+    if(type == ST25R_IC_TYPE_3916B && (id & 0x07) >= 1) return St25rFrontEnd3916B;
+    return St25rFrontEndNone;
+}
+
+/** Wait for I_dct — "direct command terminated" (0x1B bit 7). */
+static bool st25r_wait_dct(uint32_t timeout_ms) {
+    uint32_t start = furi_get_tick();
+    while((furi_get_tick() - start) <= timeout_ms) {
+        uint8_t tmr = 0;
+        if(st25r_read_reg(ST25R_REG_TMR_INT, &tmr) && (tmr & ST25R_TMR_DCT)) {
+            return true;
+        }
+        furi_delay_ms(1);
     }
-    return i2c_master_write_to_device(
-               BOARD_NFC_I2C_PORT, ST25R_I2C_ADDR, buf, len + 1, pdMS_TO_TICKS(50)) == ESP_OK;
+    return false;
+}
+
+/** Clear the passive-target interrupt page (0x1D) on its own.
+ *
+ * st25r_int_clear() reads the whole status run 0x1A..0x1D in one transaction,
+ * which includes this page; this helper exists for the places that only hold a
+ * target page bit and must not touch the FIFO or the timers. CMD_CLEAR_FIFO
+ * clears main/timer/error but not this page, so a latched PPON2/wake-up bit
+ * there keeps the IRQ line asserted for the whole session. */
+static void st25r_int_clear_target(void) {
+    uint8_t target = 0;
+    st25r_read_reg(ST25R_REG_TARGET_INT, &target);
+}
+
+static void st25r_field_off(void);
+
+static bool st25r_write_fifo(const uint8_t* data, size_t len) {
+    if(data == NULL || len == 0 || len > 256) return false;
+    if(len + 1 > ST25R_MAX_FRAME) return false;
+    st25r_frame_tx[0] = 0x80;
+    memcpy(&st25r_frame_tx[1], data, len);
+    return st25r_write_bytes(st25r_frame_tx, len + 1);
 }
 
 static bool st25r_read_fifo(uint8_t* data, size_t len) {
-    if(len == 0) return true;
+    if(data == NULL || len == 0 || len > 256) return false;
     uint8_t cmd = 0x9F;
-    if(nfc_backend == NfcBackendSt25r3916Spi) {
-        uint8_t tx[len + 1];
-        uint8_t rx[len + 1];
-        memset(tx, 0, sizeof(tx));
-        tx[0] = cmd;
-        furi_hal_spi_acquire(&st25r_spi_handle);
-        bool ok = furi_hal_spi_bus_trx(&st25r_spi_handle, tx, rx, len + 1, 50);
-        furi_hal_spi_release(&st25r_spi_handle);
-        if(ok) memcpy(data, &rx[1], len);
-        return ok;
+    return st25r_write_read(&cmd, 1, data, len);
+}
+
+/** Wait for one latched bit of the aux display register, bounded.
+ *
+ * AUX_DISPLAY is the only place the chip says what it is actually doing:
+ * bit 4 osc_ok is the oscillator stable, bit 5 tx_on is the driver really
+ * driving the coil, bit 3 rx_on is the receiver enabled. All three are the
+ * chip's own status, not a copy of what was written, which is what makes them
+ * worth waiting on: OP_CTRL keeps reporting tx_en after the protection block
+ * has removed the driver. */
+static bool st25r_wait_aux_bit(uint8_t bit, uint32_t timeout_ms) {
+    uint32_t start = furi_get_tick();
+    do {
+        uint8_t disp = 0;
+        if(st25r_read_reg(ST25R_REG_AUX_DISPLAY, &disp) && (disp & bit)) return true;
+        furi_delay_ms(1);
+    } while((furi_get_tick() - start) < timeout_ms);
+    return false;
+}
+
+static bool st25r_osc_ok(uint32_t timeout_ms) {
+    return st25r_wait_aux_bit(ST25R_AUX_DISP_OSC_OK, timeout_ms);
+}
+
+static bool st25r_tx_on(uint32_t timeout_ms) {
+    return st25r_wait_aux_bit(ST25R_AUX_DISP_TX_ON, timeout_ms);
+}
+
+/** Ramp the RF field exactly as the vendor driver and ST's rfal do.
+ *
+ * The sequence is short and every step has a document behind it, because the
+ * failure mode of getting it wrong is silent: the chip answers I2C perfectly,
+ * OP_CONTROL reads back, and no carrier is on the coil.
+ *
+ *  1. oscillator. If en is off (cold start, or the HAL's low-power stop cut
+ *     the block) set it, wait for osc_ok in AUX_DISPLAY, then run ADJUST_REG
+ *     and wait for I_dct. The chip drops ADJUST_REG while the oscillator is
+ *     still settling.
+ *  2. protocol. MODE = 0x09 (initiator, ISO14443A, nfc_ar = automatic
+ *     reception restart), BIT_RATE = 0x00 (106 kbit/s both ways), ISO14443A
+ *     settings = 0x00. M5Stack's configure_nfc_a() writes the same three.
+ *  3. field on, per rfalFieldOnAndStartGT() (rfal_rfst25r3916.cpp):
+ *       FIELD_ON_GT (space B 15h) = 0x00
+ *       OP_CONTROL en_fd = manual collision avoidance (01b)
+ *       CMD_NFC_INITIAL_FIELD_ON (C8h)
+ *     then en_fd back to automatic with tx_en|rx_en set, i.e. rfal's TxRxOn().
+ *     The vendor does the same three writes (nfc_initial_field_on()).
+ *  4. verification. The field is proven by OP_CONTROL bit 3 (tx_en), which is
+ *     exactly what rfal reads: "gRFAL.field = st25r3916IsTxEnabled()". The en
+ *     bit never clears, so checking it proves nothing at all. If tx_en is
+ *     clear the chip refused the field - CA found a collision, or the external
+ *     field detector saw a carrier - and the outcome is in I_cac / I_cat
+ *     (timer page 1Bh) and I_apon (passive target page 1Dh).
+ *
+ * No bus access happens while C8h runs. DS12484 4.3.4 states that on I2C no
+ * bus access may be made while an interrupt-terminated command runs, and the
+ * vendor simply delays 5 ms after the command before touching the bus again,
+ * which is what happens here. Polling AUX_DISPLAY during the command is what
+ * the previous version did, and it can abort the very command it is watching.
+ *
+ * Bounded end to end: ~35 ms worst case, then an error the caller reports.
+ * ca_confirm (optional) reports whether the collision-avoidance path produced
+ * a field, so the caller's diag can name the path that ran. */
+static FuriHalNfcError st25r_ramp_field(bool* ca_confirm) {
+    if(ca_confirm) *ca_confirm = false;
+
+    uint8_t op = 0;
+    bool en = st25r_read_reg(ST25R_REG_OP_CTRL, &op) && (op & ST25R_OP_EN) != 0;
+
+    if(!en) {
+        st25r_cmd(ST25R_CMD_STOP_ALL);
+        furi_delay_ms(1); /* the bus is not ours while a command runs */
+        if(!st25r_write_reg(ST25R_REG_OP_CTRL, ST25R_OP_EN | ST25R_OP_FD_AUTO)) {
+            return FuriHalNfcErrorCommunication;
+        }
+        if(!st25r_osc_ok(20)) {
+            fw_diag_log("ST osc not ready");
+            return FuriHalNfcErrorCommunication;
+        }
+        st25r_cmd(ST25R_CMD_ADJUST_REG);
+        /* ADJUST_REG takes up to 5 ms (ST's own timeout for it is 6 ms) and
+         * the bus is not ours while it runs, so wait the documented time out
+         * before asking whether it finished. */
+        furi_delay_ms(6);
+        if(!st25r_wait_dct(4)) {
+            fw_diag_log("ST adjust reg no dct");
+            return FuriHalNfcErrorCommunication;
+        }
+    } else if(!st25r_osc_ok(5)) {
+        fw_diag_log("ST osc lost");
+        return FuriHalNfcErrorCommunication;
     }
-    return i2c_master_write_read_device(
-               BOARD_NFC_I2C_PORT, ST25R_I2C_ADDR, &cmd, 1, data, len, pdMS_TO_TICKS(50)) == ESP_OK;
-}
 
-static void st25r_init(void) {
-    st25r_cmd(ST25R_CMD_SET_DEFAULT);
-    furi_delay_ms(5);
-    st25r_write_reg(ST25R_REG_IO_CONF2, 0x80); /* 3.3V supply */
-    st25r_write_reg(ST25R_REG_OP_CTRL, 0x80);  /* Osc + regulator on */
-    furi_delay_ms(5);
-    st25r_write_reg(ST25R_REG_MODE, 0x08);     /* ISO14443A 106kbps initiator */
-    st25r_write_reg(ST25R_REG_BIT_RATE, 0x00);
- /* NFC-A 106 kbps receiver: 1st stage zero 600 kHz, AGC 6:3 with
- * dynamic squelch, full gain on both channels. */
- st25r_write_reg(ST25R_REG_RX_CONF1, 0x08);
- st25r_write_reg(ST25R_REG_RX_CONF2, 0x2D);
-    st25r_write_reg(ST25R_REG_MASK_MAIN_INT, 0x00);
-    st25r_write_reg(ST25R_REG_MASK_TMR_INT, 0x00);
-    st25r_write_reg(ST25R_REG_MASK_ERR_INT, 0x00);
-}
+    if(!st25r_write_reg(ST25R_REG_MODE, ST25R_MODE_NFC_A_INITIATOR) ||
+       !st25r_write_reg(ST25R_REG_BIT_RATE, 0x00) ||
+       !st25r_write_reg(ST25R_REG_ISO14443A_NFC, 0x00)) {
+        fw_diag_log("ST ramp mode nak");
+        return FuriHalNfcErrorCommunication;
+    }
 
-static FuriHalNfcError st25r_field_on(void) {
- {
- static uint8_t diag_field = 0;
- if(diag_field < 3) {
- diag_field++;
- fw_diag_log("ST field on %u free=%u", (unsigned)diag_field, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
- }
- }
-    st25r_write_reg(ST25R_REG_OP_CTRL, 0xC8); /* en | rx_en | tx_en */
-    furi_delay_ms(5);
+    /* The FIFO, the collision display and the AGC state belong to the
+     * previous session; the gain in particular is whatever the last carrier
+     * left it at. The vendor resets it here, before the field, and never
+     * again during the session. */
+    st25r_cmd(ST25R_CMD_CLEAR_FIFO);
+    furi_delay_ms(1);
+    st25r_cmd(ST25R_CMD_RESET_RXGAIN);
+    furi_delay_ms(1);
+    if(!st25r_int_clear()) return FuriHalNfcErrorCommunication;
+
+    /* Guard time 0. rfal's comment on this write: "Set TARFG: 0
+     * (75us+0ms=75us), GT is fulfilled using a SW timer" - the chip still adds
+     * its own 75 us. */
+    if(!st25r_write_reg_sb(ST25R_REG_FIELD_ON_GT, 0x00)) {
+        fw_diag_log("ST ramp gt nak");
+        return FuriHalNfcErrorCommunication;
+    }
+    if(!st25r_write_reg(ST25R_REG_OP_CTRL, ST25R_OP_EN | ST25R_OP_FD_CA)) {
+        fw_diag_log("ST ramp op nak");
+        return FuriHalNfcErrorCommunication;
+    }
+    if(!st25r_cmd(ST25R_CMD_INITIAL_FIELD_ON)) {
+        fw_diag_log("ST ramp c8 nak");
+        return FuriHalNfcErrorCommunication;
+    }
+    furi_delay_ms(5); /* the vendor's own wait after CMD_NFC_INITIAL_FIELD_ON */
+
+    if(!st25r_write_reg(
+           ST25R_REG_OP_CTRL,
+           ST25R_OP_EN | ST25R_OP_RX_EN | ST25R_OP_TX_EN | ST25R_OP_FD_AUTO)) {
+        fw_diag_log("ST ramp txrx nak");
+        /* C8 already established the field: leaving it on would keep the coil
+         * radiating for the rest of the sweep after a failed ramp. */
+        st25r_field_off();
+        return FuriHalNfcErrorCommunication;
+    }
+    furi_delay_ms(2); /* driver ramp, field detector settle */
+
+    uint8_t chk = 0;
+    bool field = st25r_read_reg(ST25R_REG_OP_CTRL, &chk) && (chk & ST25R_OP_TX_EN) != 0;
+    if(ca_confirm) *ca_confirm = field;
+
+    if(!field) {
+        /* Read the CA outcome before touching anything else: I_cac means the
+         * chip found another carrier and refused to drive, I_cat means the
+         * guard time elapsed and the field is on, I_apon is the passive-target
+         * page's "CA done". Leaving these unread on a success is deliberate -
+         * the field line in the caller wants to see I_cat there. */
+        uint8_t tmr = 0, pt = 0;
+        st25r_read_reg(ST25R_REG_TMR_INT, &tmr);
+        st25r_read_reg(ST25R_REG_TARGET_INT, &pt);
+
+        /* The CA path refused the field: tx_en is the bit the chip clears
+         * when it detects a collision (I_cac) or an external carrier. The
+         * vendor's plain field enable is the fallback - stop everything, then
+         * tx_en|rx_en - and it is still verified the same way. */
+        st25r_cmd(ST25R_CMD_STOP_ALL);
+        furi_delay_ms(1);
+        bool rewrote = st25r_write_reg(
+            ST25R_REG_OP_CTRL,
+            ST25R_OP_EN | ST25R_OP_RX_EN | ST25R_OP_TX_EN | ST25R_OP_FD_AUTO);
+        furi_delay_ms(2);
+        field = rewrote && st25r_read_reg(ST25R_REG_OP_CTRL, &chk) &&
+                (chk & ST25R_OP_TX_EN) != 0;
+
+        /* Bounded to three lines: this is the record that says whether the
+         * coil is driven at all, and a unit that never runs the guard-time
+         * timer would otherwise fill the ring. */
+        static uint8_t diag_ca = 0;
+        if(diag_ca < 3) {
+            diag_ca++;
+            uint8_t mode = 0, aux = 0;
+            st25r_snapshot(&mode, &chk, &aux);
+            fw_diag_log(
+                "ST field ca=0 tx=%d t=%02X p=%02X op=%02X aux=%02X mode=%02X",
+                (int)field,
+                tmr,
+                pt,
+                chk,
+                aux,
+                mode);
+        }
+        if(!field) return FuriHalNfcErrorCommunication;
+    }
+
     return FuriHalNfcErrorNone;
 }
 
+/* Analog configuration for the M5Stack U216 (ST25R3916 + 13.56 MHz Grove
+ * antenna), taken from M5Stack's own driver for this unit
+ * (M5Unit-NFC src/unit/unit_ST25R3916_nfca.cpp, configure_nfc_a()). The
+ * ST evaluation-board values (rx_conf3/4 = 0x00) leave both receiver gain
+ * stages at zero, which is audibly deaf on this small antenna.
+ * DS12484 6.x: RX_CONF3 rg1_am[2:0]/rg1_pm[2:0], RX_CONF4 rg2_am[3:0]/
+ * rg2_pm[3:0], CORR_CONF1 corr_s[7:0]. */
+#define ST25R_CFG_RX_CONF3   0xD8
+#define ST25R_CFG_RX_CONF4   0x22
+#define ST25R_CFG_CORR_CONF1 0x47
+
+/** Run one measurement direct command and read its result register.
+ *
+ * The command terminates on I_dct, and on I2C the bus must stay quiet until it
+ * does (DS12484 4.3.4). ST's st25r3916ExecuteCommandAndGetResult() waits on
+ * the interrupt line; this HAL has no IRQ pin, so it waits out the datasheet's
+ * 25 us execution time before it polls instead of hammering the bus while the
+ * command is still running. A latched I_dct from an earlier command is cleared
+ * first, or the wait would return before this command even started.
+ * am_d / pm_d = 3 is a longer integration than the reset value, so one noisy
+ * sample cannot pass for a measurement. */
+static bool st25r_measure_result(
+    uint8_t cmd,
+    uint8_t conf_reg,
+    uint8_t result_reg,
+    uint8_t* out) {
+    if(out == NULL) return false;
+    *out = 0;
+    if(!st25r_write_reg(conf_reg, 0x30)) return false;
+    if(!st25r_int_clear()) return false;
+    if(!st25r_cmd(cmd)) return false;
+    furi_delay_ms(1);
+    if(!st25r_wait_dct(20)) return false;
+    return st25r_read_reg(result_reg, out);
+}
+
+/** Measure the RFI amplitude (0xD3) — the carrier that is really on the coil.
+ * A register read cannot answer that: OP_CTRL keeps reporting tx_en after the
+ * driver has shut itself down. */
+static bool st25r_measure_amp(uint8_t* amp) {
+    return st25r_measure_result(
+        ST25R_CMD_MEASURE_AMPLITUDE, ST25R_REG_AMP_CONF, ST25R_REG_AMP_RESULT, amp);
+}
+
+/** Measure the RFO/RFI phase (0xD9). A detuned antenna reads far from the
+ * tuned value even when the amplitude looks healthy. */
+static bool st25r_measure_phase(uint8_t* phase) {
+    return st25r_measure_result(
+        ST25R_CMD_MEASURE_PHASE, ST25R_REG_PHASE_CONF, ST25R_REG_PHASE_RESULT, phase);
+}
+
+/** Prove the space-B access path, and say what CORR_CONF1 really holds.
+ *
+ * Space B is reached by prefixing the I2C transaction with FBh (DS12484 4.3.4:
+ * "byte FBh has to be inserted between the I2C slave address and the register
+ * address"). CORR_CONF1 is space-B 0Ch and its only field is corr_s<7:0>, fully
+ * read/write (ST's st25r3916_com.h), so a write of 0x5A must read back 0x5A.
+ * Anything else means the prefix is not reaching the chip and every space-B
+ * write in this file is landing in space A instead - which would explain a
+ * configuration that reads back plausibly and a coil that never moves.
+ *
+ * A readback of 0x51 proves nothing by itself: 0x51 is what ST's own analog
+ * config uses for NFC-A (rfal_rfst25r3916_analogConfigTbl.h) and 0x47 is
+ * M5Stack's value for this unit. Only the pattern write settles it. */
+static void st25r_space_b_probe(void) {
+    uint8_t before = 0, after = 0;
+    bool before_ok = st25r_read_reg_sb(ST25R_REG_CORR_CONF1, &before);
+    bool wrote = st25r_write_reg_sb(ST25R_REG_CORR_CONF1, 0x5A);
+    bool after_ok = st25r_read_reg_sb(ST25R_REG_CORR_CONF1, &after);
+    st25r_write_reg_sb(ST25R_REG_CORR_CONF1, ST25R_CFG_CORR_CONF1);
+    fw_diag_log(
+        "ST sb corr=%02X/%d w=%d rb=%02X/%d",
+        before,
+        (int)before_ok,
+        (int)wrote,
+        after,
+        (int)after_ok);
+}
+
+/** Tag-free hardware proof: is the antenna actually driven, and is the receive
+ * chain alive?
+ *
+ * op/txd are read back next to the measurement because they separate the three
+ * failure modes: tx_en clear means the chip refused the field (supply,
+ * protection, or a collision), tx_en set with amp near zero means the driver is
+ * configured but not driving the coil, and tx_en set with a healthy amp means
+ * the coil radiates and any miss after that is a receive-path problem. */
+static bool st25r_selftest(void) {
+    bool ca_ok = false;
+    FuriHalNfcError ramp_err = st25r_ramp_field(&ca_ok);
+    uint8_t mode = 0, op = 0, aux = 0, amp = 0, phase = 0;
+
+    st25r_snapshot(&mode, &op, &aux);
+
+    /* Wait for the chip's own tx_on before measuring: with the driver off the
+     * measurement averages the noise on RFI and reports it as an amplitude,
+     * which reads exactly like a working field. */
+    bool tx_on = (ramp_err == FuriHalNfcErrorNone) && st25r_tx_on(5);
+    if(tx_on) {
+        /* A failed measurement leaves *amp / *phase at 0, which is the same
+         * reading a silent coil gives - the line below is read next to tx_on
+         * and tx_en, so the two cannot be confused. */
+        (void)st25r_measure_amp(&amp);
+        (void)st25r_measure_phase(&phase);
+    }
+
+    fw_diag_log(
+        "ST self r=%d ca=%d tx=%d op=%02X aux=%02X mode=%02X amp=%02X ph=%02X",
+        (int)ramp_err,
+        (int)ca_ok,
+        (int)tx_on,
+        op,
+        aux,
+        mode,
+        amp,
+        phase);
+
+    st25r_field_off();
+    return ramp_err == FuriHalNfcErrorNone;
+}
+
+static void st25r_init(void) {
+    /* One-shot per boot. furi_hal_nfc_low_power_mode_stop() calls this on
+     * every scan cycle, and the chip is not power-cycled in between, so the
+     * bring-up only has to run once. Re-running it re-armed the sequencer and
+     * dropped the field between every poll — 61 times in one session in the
+     * diag ring. */
+    if(st25r_brought_up) return;
+
+    /* Identify before configuring anything. The probe reads 0x3F as well, but
+     * this is the gate that decides whether the init below runs at all: a part
+     * whose ic_type is neither 5 (ST25R3916/3917) nor 6 with rev >= 1
+     * (ST25R3916B) is left untouched and reported by name, instead of being
+     * fed an ST25R3916 sequence that ACKs and does nothing. */
+    {
+        uint8_t id = 0, rev = 0;
+        st25r_front_end = st25r_identify(&id, &rev);
+        if(st25r_front_end == St25rFrontEndNone) {
+            fw_diag_log("unknown front end id=%02X", id);
+            st25r_brought_up = false;
+            return;
+        }
+        fw_diag_log(
+            "ST front end %s id=%02X rev=%d",
+            st25r_front_end == St25rFrontEnd3916B ? "3916B" : "3916",
+            id,
+            (int)rev);
+    }
+
+    /* DS12484 4.1 "Power-on sequence". Stop-all first so a warm restart does
+     * not inherit a sequencer that is still running. */
+    st25r_cmd(ST25R_CMD_STOP_ALL);
+    st25r_write_reg(ST25R_REG_OP_CTRL, 0x00);
+    furi_delay_ms(2);
+    st25r_cmd(ST25R_CMD_SET_DEFAULT);
+    furi_delay_ms(2);
+
+    /* Overheat-protection trim: FCh / 04h / 10h, one frame. Without it the
+     * protection trips far below the junction temperature and removes the
+     * driver while OP_CTRL still reports tx_en = 1. */
+    bool prot_ok = st25r_write_reg_test(0x04, 0x10);
+
+    /* IO: differential RFO1/RFI1, 3.3 V supply range, increased I/O drive.
+     * i2c_thd stays 00 — the Grove bus runs at 100 kHz here, below the rate
+     * that needs the spike filter (DS12484 table 19). */
+    st25r_write_reg(ST25R_REG_IO_CONF1, 0x00);
+    st25r_write_reg(ST25R_REG_IO_CONF2, ST25R_IO2_SUP3V | ST25R_IO2_IO_DRV_LVL);
+
+    /* TX driver: am_mod = 13 (22 %), d_res = 0 (1.0x RFO resistance). The
+     * reset value d_res = 3 is 4.1x resistance and is sized for 5 V
+     * supplies (DS12484 tables 76-78). */
+    st25r_write_reg(ST25R_REG_TX_DRIVER, ST25R_CFG_TX_DRIVER);
+
+    /* AAT block, vendor order: MCU_CLK off, D/A on, minimum non-overlap for
+     * the tuning pulse, then normal non-overlap. */
+    {
+        uint8_t io1 = 0, io2 = 0;
+        if(st25r_read_reg(ST25R_REG_IO_CONF1, &io1)) {
+            st25r_write_reg(ST25R_REG_IO_CONF1, (uint8_t)(io1 | 0x07));
+        }
+        st25r_write_reg_sb(ST25R_REG_RESISTIVE_AM_MOD, 0x80);
+        if(st25r_read_reg(ST25R_REG_IO_CONF2, &io2)) {
+            st25r_write_reg(ST25R_REG_IO_CONF2, (uint8_t)(io2 | ST25R_IO2_AAT_EN));
+        }
+        st25r_write_reg_sb(ST25R_REG_RESISTIVE_AM_MOD, 0x00);
+    }
+
+    /* External field detector thresholds, vendor values for this unit. */
+    st25r_write_reg(ST25R_REG_EXT_FIELD_ACT, 0x10 | 0x03);
+    st25r_write_reg(ST25R_REG_EXT_FIELD_DEACT, 0x02);
+
+    /* NFCIP-1 passive target definition: FDT 0x05 in bits 7:4, plus the
+     * passive target modulation and EMD suppression values the vendor uses.
+     * Reader mode does not need them, but they are part of the documented
+     * bring-up and cost three registers. */
+    {
+        uint8_t fdt = 0;
+        if(st25r_read_reg(ST25R_REG_NFCIP1_PT_DEF, &fdt)) {
+            st25r_write_reg(
+                ST25R_REG_NFCIP1_PT_DEF, (uint8_t)((fdt & 0x0F) | (0x05 << 4)));
+        }
+    }
+    st25r_write_reg(ST25R_REG_PASSIVE_TARGET_MOD, 0x5F);
+    st25r_write_reg_sb(ST25R_REG_EMD_SUPPRESSION, 0x40);
+
+    /* Antenna tuning D/A, vendor tuned point for the Grove coil. */
+    st25r_write_reg(ST25R_REG_ANTENNA_TUNING1, 0x82);
+    st25r_write_reg(ST25R_REG_ANTENNA_TUNING2, 0x82);
+
+    /* External field detector automatic; overwritten by st25r_field_on(). */
+    st25r_write_reg(ST25R_REG_OP_CTRL, 0x03);
+    st25r_cmd(ST25R_CMD_CLEAR_FIFO);
+
+    /* Regulators can only be trimmed once the oscillator is stable, and a
+     * field ramped from an untrimmed regulator is weak and drifts with
+     * temperature (DS12484 4.4). Poll osc_ok in the aux display instead of
+     * the interrupt: the mask/unmask dance around it is not needed. Fail
+     * closed here — without a stable oscillator ADJUST_REG and the mode
+     * configuration are dropped, and every frame below reports a timeout.
+     * brought_up stays false so the 500 ms probe retries the bring-up
+     * instead of trusting a chip that never started. */
+    st25r_write_reg(ST25R_REG_OP_CTRL, ST25R_OP_EN | ST25R_OP_FD_AUTO);
+    if(!st25r_osc_ok(20)) {
+        fw_diag_log("ST init osc not ready");
+        return;
+    }
+
+    /* Both commands take time and ignore bus traffic until they finish, so
+     * wait for I_dct instead of guessing: a write issued during the
+     * calibration is dropped, which is how a configuration can read back
+     * correct while the driver was never calibrated. The driver-timing
+     * calibration (0xD8) is not run here: it measures the RFO/RFI loop,
+     * which needs a carrier, and both ST's rfal and the vendor driver use
+     * the reset TX_DRIVER_TIMING value. */
+    st25r_cmd(ST25R_CMD_CLEAR_FIFO);
+    furi_delay_ms(1);
+    st25r_cmd(ST25R_CMD_ADJUST_REG);
+    /* ADJUST_REG takes up to 5 ms (ST's own timeout for it is 6 ms) and the
+     * bus is not ours while it runs, so wait the documented time out before
+     * asking whether it finished. */
+    furi_delay_ms(6);
+    if(!st25r_wait_dct(4)) {
+        fw_diag_log("ST init adjust no dct");
+        return;
+    }
+
+    /* MODE: initiator, ISO14443A, OOK, automatic RX restart. 106 kbit/s
+     * both directions, parity and CRC on (0x05 = 0x00), correlator receiver
+     * with a 4-byte NFCID (AUX = 0x00). Written as one checked group: a
+     * mode that did not land leaves the sequencer in whatever protocol the
+     * previous session used. */
+    if(!st25r_write_reg(ST25R_REG_MODE, ST25R_MODE_NFC_A_INITIATOR) ||
+       !st25r_write_reg(ST25R_REG_BIT_RATE, 0x00) ||
+       !st25r_write_reg(ST25R_REG_ISO14443A_NFC, 0x00) ||
+       !st25r_write_reg(ST25R_REG_AUX, 0x00)) {
+        fw_diag_log("ST init mode write failed");
+        return;
+    }
+
+    /* TX driver waveshaping (overshoot/undershoot protection, Space-B). The
+     * carrier rings badly on a small antenna without it and the first bits
+     * of every card answer are the ones that get mangled. Same values as the
+     * M5Stack driver. */
+    st25r_write_reg_sb(ST25R_REG_OVERSHOOT1, 0x40);
+    st25r_write_reg_sb(ST25R_REG_OVERSHOOT2, 0x03);
+    st25r_write_reg_sb(ST25R_REG_UNDERSHOOT1, 0x40);
+    st25r_write_reg_sb(ST25R_REG_UNDERSHOOT2, 0x03);
+
+    /* NFCA 106 kbit/s receive chain: RX_CONF1 z600k, RX_CONF2 dynamic squelch
+     * + AGC 6:3, then the gain stages above. Both gain registers and the
+     * correlator threshold are part of the receive chain: a zero gain answers
+     * I2C perfectly and never reports a frame. Checked as one group. */
+    if(!st25r_write_reg(ST25R_REG_RX_CONF1, 0x08) ||
+       !st25r_write_reg(ST25R_REG_RX_CONF2, 0x2D) ||
+       !st25r_write_reg(ST25R_REG_RX_CONF3, ST25R_CFG_RX_CONF3) ||
+       !st25r_write_reg(ST25R_REG_RX_CONF4, ST25R_CFG_RX_CONF4) ||
+       !st25r_write_reg_sb(ST25R_REG_CORR_CONF1, ST25R_CFG_CORR_CONF1) ||
+       !st25r_write_reg_sb(ST25R_REG_CORR_CONF2, 0x00)) {
+        fw_diag_log("ST init rx chain write failed");
+        return;
+    }
+
+    /* Unmask every source. A masked source still latches its status bit
+     * (DS12484 6.x, "the interrupt status bit is still set"), so this is not
+     * what made detection fail, but the IRQ line reports nothing with the
+     * reset value of 0xFF and there is no reason to keep a blind spot. */
+    st25r_write_reg(ST25R_REG_MASK_MAIN_INT, 0x00);
+    st25r_write_reg(ST25R_REG_MASK_TMR_INT, 0x00);
+    st25r_write_reg(ST25R_REG_MASK_ERR_INT, 0x00);
+
+    /* Prove the configuration actually landed. A chip that NAKs after Set
+     * default (wrong supply, missing ADJUST_REG) reads back 0x00 or 0xFF and
+     * everything below silently times out. rx3/mask are read back because
+     * they are the two values that decide whether a frame can ever be
+     * declared complete. */
+    st25r_space_b_probe();
+    {
+        uint8_t id = 0, corr = 0, rx3 = 0, mask = 0;
+        bool id_ok = st25r_read_reg(ST25R_REG_IC_IDENTITY, &id);
+        bool corr_ok = st25r_read_reg_sb(ST25R_REG_CORR_CONF1, &corr);
+        bool rx3_ok = st25r_read_reg(ST25R_REG_RX_CONF3, &rx3);
+        bool mask_ok = st25r_read_reg(ST25R_REG_MASK_MAIN_INT, &mask);
+        fw_diag_log(
+            "ST init id=%02X/%d corr=%02X/%d rx3=%02X/%d mk=%02X/%d",
+            id,
+            (int)id_ok,
+            corr,
+            (int)corr_ok,
+            rx3,
+            (int)rx3_ok,
+            mask,
+            (int)mask_ok);
+
+        /* ic_type is bits 7:3 of the identity register; ST25R3916 is 0x05
+         * there (ST's ic_type_st25r3916 = 5 << 3) and 0x2A is the reset value
+         * the datasheet prints for this revision. A mismatch means the address
+         * that answered is not the chip the probe claimed, so nothing
+         * configured above can be trusted. */
+        if(!id_ok || !st25r_id_is_family(id)) {
+            fw_diag_log("ST init identity mismatch");
+            return;
+        }
+    }
+
+    /* Driver-side readbacks: prot says whether the three-byte protection
+     * frame was accepted, txd/io1/io2 say whether the analog configuration
+     * reached the registers the field depends on. */
+    {
+        uint8_t io1 = 0, io2 = 0, txd = 0, op = 0, reg = 0;
+        st25r_read_reg(ST25R_REG_IO_CONF1, &io1);
+        st25r_read_reg(ST25R_REG_IO_CONF2, &io2);
+        st25r_read_reg(ST25R_REG_TX_DRIVER, &txd);
+        st25r_read_reg(ST25R_REG_OP_CTRL, &op);
+        st25r_read_reg_sb(ST25R_REG_REGULATOR_DISPLAY, &reg);
+        fw_diag_log(
+            "ST cfg io1=%02X io2=%02X txd=%02X op=%02X reg=%02X prot=%d",
+            io1,
+            io2,
+            txd,
+            op,
+            reg,
+            (int)prot_ok);
+    }
+
+    /* The selftest is the only tag-free proof that the coil is driven. A chip
+     * that answers every write and never establishes the field cannot poll a
+     * card, so it is not reported as a working front-end: brought_up stays
+     * false, nfc_hal_ready stays false, and the 500 ms probe retries instead
+     * of handing the app a silent reader. */
+    if(!st25r_selftest()) {
+        fw_diag_log("ST init no field");
+        return;
+    }
+    st25r_brought_up = true;
+}
+
+/** Bring-up result, read by the probe. A chip whose configuration did not
+ * land must not be reported as a working front-end: nfc_hal_ready stays
+ * false and the next 500 ms probe retries the bring-up. */
+static bool st25r_is_ready(void) {
+    return st25r_brought_up;
+}
+
+static FuriHalNfcError st25r_field_on(void) {
+    bool ca_ok = false;
+    FuriHalNfcError err = st25r_ramp_field(&ca_ok);
+
+    /* One record per field-on stage, bounded to the first few attempts: the
+     * chip's own view of itself (MODE / OP_CONTROL / AUX_DISPLAY) plus the
+     * collision-avoidance bits (I_cac / I_cat in the timer page, I_apon in the
+     * passive-target page) that say why a refused field was refused. This is
+     * the line that separates "the coil is driven" from "the chip ACKs and
+     * does nothing". */
+    {
+        static uint8_t diag_field = 0;
+        if(diag_field < 4) {
+            diag_field++;
+            uint8_t mode = 0, op = 0, aux = 0, tmr = 0, pt = 0;
+            st25r_snapshot(&mode, &op, &aux);
+            st25r_read_reg(ST25R_REG_TMR_INT, &tmr);
+            st25r_read_reg(ST25R_REG_TARGET_INT, &pt);
+            fw_diag_log(
+                "ST field err=%d ca=%d mode=%02X op=%02X aux=%02X t=%02X p=%02X free=%u",
+                (int)err,
+                (int)ca_ok,
+                mode,
+                op,
+                aux,
+                tmr,
+                pt,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        }
+    }
+
+    return err;
+}
+
 static void st25r_field_off(void) {
+    /* Stop the sequencer first: clearing tx_en of a running transmit leaves
+     * the driver mid-frame (DS12484 table 12, stop all activities). Then
+     * drop en as the HAL's low-power state between scans. The oscillator
+     * takes a few ms to come back, which is why st25r_ramp_field() waits
+     * for osc_ok and re-trims the regulators instead of assuming the block
+     * came up with the write. */
+    st25r_int_clear_target(); /* page 1Dh is not cleared by CMD_CLEAR_FIFO */
+    st25r_cmd(ST25R_CMD_STOP_ALL);
+    furi_delay_ms(1); /* the bus is not ours while a command runs */
     st25r_write_reg(ST25R_REG_OP_CTRL, 0x00);
 }
 
@@ -609,61 +1468,129 @@ static FuriHalNfcError st25r_transceive(
     size_t tx_bits,
     bool is_short_frame,
     uint8_t short_cmd) {
-    uint8_t dummy = 0;
     pn532_rx_bits = 0;
 
-    st25r_cmd(ST25R_CMD_CLEAR_FIFO);
-    st25r_read_reg(ST25R_REG_MAIN_INT, &dummy);
-    st25r_read_reg(ST25R_REG_TMR_INT, &dummy);
-    st25r_read_reg(ST25R_REG_ERR_INT, &dummy);
+    if(!is_short_frame && (tx_data == NULL || tx_bits == 0)) {
+        return FuriHalNfcErrorCommunication;
+    }
 
-    /* NRT: 64/fc (4.72 us) steps; 0x0500 = ~6 ms for short, 0x1800 = ~29 ms */
-    st25r_write_reg(ST25R_REG_TMR_EMV_CTRL, 0x00);
-    st25r_write_reg(ST25R_REG_NRT1, is_short_frame ? 0x05 : 0x18);
-    st25r_write_reg(ST25R_REG_NRT2, 0x00);
+    const size_t n_bytes = tx_bits / 8;
+    const size_t n_bits = tx_bits % 8;
+    const size_t total_bytes = (tx_bits + 7) / 8;
 
-    if(is_short_frame) {
-        st25r_cmd(short_cmd);
-    } else {
-        size_t n_bytes = tx_bits / 8;
-        size_t n_bits = tx_bits % 8;
-        size_t total_bytes = (tx_bits + 7) / 8;
-        st25r_write_reg(ST25R_REG_NUM_TX1, (uint8_t)(n_bytes >> 5));
-        st25r_write_reg(ST25R_REG_NUM_TX2, (uint8_t)(((n_bytes & 0x1F) << 3) | (n_bits & 0x07)));
-        if(total_bytes > 0 && !st25r_write_fifo(tx_data, total_bytes)) {
+    /* ISO/IEC 14443-3: the answer to REQA/WUPA (ATQA) and to the SDD
+     * anticollision frame (SEL + NVB=20, answered with UID CLn + BCC) carries
+     * parity but no CRC. AUX.no_crc_rx has to be set for them, otherwise the
+     * receiver keeps waiting for two CRC bytes that never arrive and the
+     * frame terminates on NRE instead of RXE — every poll times out with a
+     * card on the antenna. The SELECT frame (NVB=70) is different: its SAK
+     * answer does carry a CRC and the ISO14443-3A poller checks it.
+     * DS12484 6.x: AUX bit 7 no_crc_rx, ISO14443A bit 0 antcl. The vendor
+     * writes the same pair in front of every frame (nfca_request_wakeup,
+     * nfca_anti_collision, nfcaTransmit). */
+    bool sdd_anticollision =
+        total_bytes == 2 &&
+        (tx_data[0] == 0x93 || tx_data[0] == 0x95 || tx_data[0] == 0x97) &&
+        (tx_data[1] & 0x0F) == 0x00;
+    bool anticollision = is_short_frame || sdd_anticollision;
+
+    uint8_t aux = 0;
+    if(!st25r_read_reg(ST25R_REG_AUX, &aux)) return FuriHalNfcErrorCommunication;
+    aux = anticollision ? (uint8_t)(aux | ST25R_AUX_NO_CRC_RX)
+                        : (uint8_t)(aux & (uint8_t)~ST25R_AUX_NO_CRC_RX);
+    if(!st25r_write_reg(ST25R_REG_AUX, aux) ||
+       !st25r_write_reg(
+           ST25R_REG_ISO14443A_NFC, anticollision ? ST25R_ISO_A_ANTCL : 0x00)) {
+        return FuriHalNfcErrorCommunication;
+    }
+
+    /* Clear every interrupt page, then the FIFO, in that order: the vendor's
+     * clearInterrupts() + CMD_CLEAR_FIFO run before every frame. A latched
+     * I_txe or I_rxe from the previous exchange would otherwise be read as
+     * this one's. */
+    if(!st25r_int_clear()) return FuriHalNfcErrorCommunication;
+    if(!st25r_cmd(ST25R_CMD_CLEAR_FIFO)) return FuriHalNfcErrorCommunication;
+
+    /* No-response timer: nrt_step = 0 (TIMER_AND_EMV_CONTROL bit 0), so one
+     * step is 64/fc = 4.72 us and the 16-bit value is split over 0x10 (high)
+     * and 0x11 (low). The vendor computes it from the FWT in ms
+     * (calculate_nrt): 6 ms for a short frame is 1271 steps, 29 ms for a
+     * standard frame is 6145. */
+    {
+        const uint32_t fwt_ms = is_short_frame ? 6u : 29u;
+        uint32_t nrt = (fwt_ms * 13560u + 63u) / 64u;
+        if(nrt < 1u) nrt = 1u;
+        if(nrt > 0xFFFFu) nrt = 0xFFFFu;
+        if(!st25r_write_reg(ST25R_REG_TMR_EMV_CTRL, 0x00) ||
+           !st25r_write_reg(ST25R_REG_NRT1, (uint8_t)(nrt >> 8)) ||
+           !st25r_write_reg(ST25R_REG_NRT2, (uint8_t)(nrt & 0xFFu))) {
             return FuriHalNfcErrorCommunication;
         }
-        st25r_cmd(ST25R_CMD_TX_NO_CRC);
+    }
+
+    if(is_short_frame) {
+        /* Only REQA and WUPA are valid short frames; anything else would be
+         * a stray direct command on the bus. The chip builds the 7-bit frame
+         * itself. */
+        uint8_t cmd = (short_cmd == ST25R_CMD_TX_WUPA) ? ST25R_CMD_TX_WUPA
+                                                       : ST25R_CMD_TX_REQA;
+        if(!st25r_cmd(cmd)) return FuriHalNfcErrorCommunication;
+    } else {
+        /* NUM_TX is 13 bits: byte count in 0x22 plus 0x23 bits 7:3, bit count
+         * in 0x23 bits 2:0 (DS12484 6.x). */
+        if(!st25r_write_reg(ST25R_REG_NUM_TX1, (uint8_t)(n_bytes >> 5)) ||
+           !st25r_write_reg(
+               ST25R_REG_NUM_TX2,
+               (uint8_t)(((n_bytes & 0x1F) << 3) | (n_bits & 0x07))) ||
+           !st25r_write_fifo(tx_data, total_bytes)) {
+            return FuriHalNfcErrorCommunication;
+        }
+        /* 0xC5 appends no CRC. The ISO14443-3A poller in this firmware
+         * appends the CRC itself (iso14443_3a_poller_i.c) before calling the
+         * HAL, so the chip has to send the buffer verbatim; 0xC4 would add a
+         * second one. M5Stack's driver uses 0xC4 because its own layer does
+         * not append a CRC. */
+        if(!st25r_cmd(ST25R_CMD_TX_NO_CRC)) return FuriHalNfcErrorCommunication;
     }
 
     uint8_t main_int = 0;
     uint8_t tmr_int = 0;
     uint8_t err_int = 0;
-    const uint32_t timeout_ms = is_short_frame ? 6 : 35;
+    const uint32_t timeout_ms = is_short_frame ? 12 : 40;
     uint32_t start = furi_get_tick();
     uint32_t polls = 0;
     bool got_rxe = false;
     bool got_col = false;
-    bool got_nre = false;
+    bool comm_fail = false;
 
     while((furi_get_tick() - start) < timeout_ms) {
-        uint8_t m = 0, t = 0;
-        st25r_read_reg(ST25R_REG_MAIN_INT, &m);
-        st25r_read_reg(ST25R_REG_TMR_INT, &t);
-        main_int |= m;
-        tmr_int |= t;
-        if(main_int & ST25R_INT_COL) {
-            got_col = true;
+        uint8_t e = 0, m = 0, t = 0;
+        if(!st25r_int_read(&e, &m, &t)) {
+            /* A NAK on the status read does not mean "no interrupt": the
+             * flags are unknown, so this cannot be reported as a card that
+             * did not answer. Fail closed instead of turning a bus error
+             * into a clean timeout. */
+            comm_fail = true;
             break;
         }
+        err_int |= e;
+        main_int |= m;
+        tmr_int |= t;
         if(main_int & ST25R_INT_RXE) {
             got_rxe = true;
             break;
         }
-        if(tmr_int & ST25R_TMR_NRE) {
-            got_nre = true;
+        if(main_int & ST25R_INT_COL) {
+            got_col = true;
             break;
         }
+        if(tmr_int & ST25R_TMR_NRE) {
+            break;
+        }
+        /* Do not break on an error bit: the chip raises I_crc/I_par at the
+         * same instant as I_rxe, and the frame in the FIFO is still usable
+         * (the MIFARE paths turn CRC off on purpose). Only the end of the
+         * no-response timer or the poll timeout ends the wait. */
         if(polls++ < 4) {
             esp_rom_delay_us(250);
         } else {
@@ -671,16 +1598,91 @@ static FuriHalNfcError st25r_transceive(
         }
     }
 
-    st25r_read_reg(ST25R_REG_ERR_INT, &err_int);
-
-    if(got_col) {
-        if(nfc_event_flags) {
-            furi_event_flag_set(nfc_event_flags, FuriHalNfcEventTxEnd | FuriHalNfcEventCollision);
+    /* One tx record per frame, bounded: what was sent, what the front-end
+     * reported, and the chip's own state afterwards. This is the line that
+     * separates "never transmitted" (no I_txe) from "transmitted, nothing came
+     * back" (I_nre). */
+    {
+        static uint8_t diag_tx = 0;
+        if(diag_tx < 6) {
+            diag_tx++;
+            uint8_t mode = 0, op = 0, auxd = 0;
+            st25r_snapshot(&mode, &op, &auxd);
+            fw_diag_log(
+                "ST tx sf=%d n=%u h=%02X m=%02X t=%02X e=%02X mode=%02X op=%02X aux=%02X",
+                is_short_frame ? 1 : 0,
+                (unsigned)total_bytes,
+                is_short_frame ? (unsigned)short_cmd : (unsigned)(tx_data[0]),
+                (unsigned)main_int,
+                (unsigned)tmr_int,
+                (unsigned)err_int,
+                mode,
+                op,
+                auxd);
         }
-        return FuriHalNfcErrorNone;
     }
 
-    if(!got_rxe || got_nre) {
+    if(comm_fail) {
+        fw_diag_log(
+            "ST comm m=%02X t=%02X e=%02X",
+            (unsigned)main_int,
+            (unsigned)tmr_int,
+            (unsigned)err_int);
+        st25r_cmd(ST25R_CMD_CLEAR_FIFO);
+        pn532_rx_bits = 0;
+        if(nfc_event_flags) {
+            furi_event_flag_set(
+                nfc_event_flags, FuriHalNfcEventTxEnd | FuriHalNfcEventTimerFwtExpired);
+        }
+        return FuriHalNfcErrorCommunication;
+    }
+
+    if(!got_rxe && !got_col) {
+        /* Bounded: the first few misses. No I_txe means the frame never left
+         * the FIFO; I_txe with I_nre means it went out and nothing answered;
+         * tx_en clear means the field is gone. */
+        uint8_t mode = 0, op = 0, auxd = 0;
+        st25r_snapshot(&mode, &op, &auxd);
+        {
+            static uint8_t diag_to = 0;
+            if(diag_to < 6) {
+                diag_to++;
+                fw_diag_log(
+                    "ST miss sf=%d m=%02X t=%02X e=%02X mode=%02X op=%02X aux=%02X",
+                    is_short_frame ? 1 : 0,
+                    (unsigned)main_int,
+                    (unsigned)tmr_int,
+                    (unsigned)err_int,
+                    mode,
+                    op,
+                    auxd);
+            }
+        }
+        /* Drop whatever half-frame is sitting in the FIFO so it cannot be
+         * parsed as the next exchange's answer. Re-arm only when the frame
+         * never finished or the field is gone: a frame that never terminated
+         * leaves the sequencer mid-transmit, and tx_en clear means the
+         * protection block or the field detector removed the driver. A plain
+         * miss on a healthy field needs neither - the vendor keeps the field
+         * on across frames and only re-issues the FIFO. */
+        st25r_cmd(ST25R_CMD_CLEAR_FIFO);
+        if((main_int & ST25R_INT_TXE) == 0 || (op & ST25R_OP_TX_EN) == 0) {
+            st25r_cmd(ST25R_CMD_STOP_ALL);
+            furi_delay_ms(1);
+            bool rearmed = st25r_write_reg(
+                ST25R_REG_OP_CTRL,
+                ST25R_OP_EN | ST25R_OP_RX_EN | ST25R_OP_TX_EN | ST25R_OP_FD_AUTO);
+            static uint8_t diag_re = 0;
+            if(diag_re < 3) {
+                diag_re++;
+                fw_diag_log(
+                    "ST rearm ok=%d txe=%d op=%02X",
+                    (int)rearmed,
+                    (int)((main_int & ST25R_INT_TXE) != 0),
+                    op);
+            }
+        }
+        pn532_rx_bits = 0;
         if(nfc_event_flags) {
             furi_event_flag_set(
                 nfc_event_flags, FuriHalNfcEventTxEnd | FuriHalNfcEventTimerFwtExpired);
@@ -702,47 +1704,51 @@ static FuriHalNfcError st25r_transceive(
         pn532_rx_bits = (last_bits > 0) ? ((fifo_bytes - 1) * 8 + last_bits) : (fifo_bytes * 8);
     }
 
-    /* TEMP diag: decoded frame length plus the first bytes, so a truncated
-     * ATQA/SEL is visible without a logic analyser. */
+    /* One rx record per frame, bounded: length, last-byte bits, the first two
+     * bytes as received (a truncated ATQA/SEL is visible without a logic
+     * analyser) and the chip's own state. Kept under the 63-character record
+     * limit on purpose - a longer line is silently truncated by fw_diag_log. */
     {
-        static uint8_t diag_raw = 0;
-        if(diag_raw < 8 && got_rxe) {
-            diag_raw++;
+        static uint8_t diag_rx = 0;
+        if(diag_rx < 10) {
+            diag_rx++;
+            uint8_t mode = 0, op = 0, auxd = 0;
+            st25r_snapshot(&mode, &op, &auxd);
             fw_diag_log(
-                "ST fifo b=%u lb=%u D=%02X%02X%02X%02X%02X",
+                "ST rx b=%u lb=%u m=%02X e=%02X c=%d D=%02X%02X mode=%02X op=%02X aux=%02X",
                 (unsigned)fifo_bytes,
                 (unsigned)last_bits,
-                pn532_rx_buf[0],
-                pn532_rx_buf[1],
-                pn532_rx_buf[2],
-                pn532_rx_buf[3],
-                pn532_rx_buf[4]);
+                (unsigned)main_int,
+                (unsigned)err_int,
+                got_col ? 1 : 0,
+                fifo_bytes > 0 ? pn532_rx_buf[0] : 0,
+                fifo_bytes > 1 ? pn532_rx_buf[1] : 0,
+                mode,
+                op,
+                auxd);
         }
     }
 
-    /* TEMP diag: what the front-end actually handed back per frame. */
-    {
-        static uint8_t diag_trx = 0;
-        if(diag_trx < 10) {
-            diag_trx++;
-            fw_diag_log(
-                "ST trx sf=%d b=%u lb=%u bits=%u ei=%02X rx=%d",
-                is_short_frame ? 1 : 0,
-                (unsigned)fifo_bytes,
-                (unsigned)last_bits,
-                (unsigned)pn532_rx_bits,
-                (unsigned)err_int,
-                got_rxe ? 1 : 0);
-        }
-    }
-    if(err_int & (ST25R_ERR_PAR | ST25R_ERR_FRM)) {
+    if(got_col) {
+        /* A collision still leaves the bits that made it into the FIFO, and
+         * the anticollision layer needs them to resolve the UID. The three
+         * receive bits have to ride with it: the poller state machine only
+         * looks at the frame on RxEnd and drops a bare Collision bit, then
+         * waits out its own 100 ms deadline instead of retrying. */
         if(nfc_event_flags) {
             furi_event_flag_set(
-                nfc_event_flags, FuriHalNfcEventTxEnd | FuriHalNfcEventTimerFwtExpired);
+                nfc_event_flags,
+                FuriHalNfcEventTxEnd | FuriHalNfcEventRxStart | FuriHalNfcEventRxEnd |
+                    FuriHalNfcEventCollision);
         }
-        return FuriHalNfcErrorDataFormat;
+        return FuriHalNfcErrorIncompleteFrame;
     }
 
+    /* A frame that ends on I_crc/I_par/I_err2 is still a frame: the chip
+     * cannot check a CRC it was told to ignore, and the MIFARE paths turn
+     * that check off on purpose. The stack verifies the CRC itself
+     * (iso14443_3a_poller_standard_frame_exchange), so the frame is
+     * delivered and the retry decision stays with the caller. */
     if(nfc_event_flags) {
         furi_event_flag_set(
             nfc_event_flags, FuriHalNfcEventTxEnd | FuriHalNfcEventRxStart | FuriHalNfcEventRxEnd);
@@ -975,15 +1981,20 @@ static FuriHalNfcError nfc_probe_and_init_impl(void) {
             if(i2c_master_write_read_device(
                    BOARD_NFC_I2C_PORT, ST25R_I2C_ADDR, &cmd, 1, &val, 1, pdMS_TO_TICKS(50)) ==
                    ESP_OK &&
-               (val >> 3) == 0x05) {
+               st25r_id_is_family(val)) {
                 nfc_backend = NfcBackendSt25r3916I2c;
                 st25r_init();
-                nfc_hal_ready = true;
-                FURI_LOG_I(TAG, "NFC HAL initialized: ST25R3916 I2C (0x50, id=0x%02X)", val);
-                return FuriHalNfcErrorNone;
+                if(st25r_is_ready()) {
+                    nfc_hal_ready = true;
+                    FURI_LOG_I(TAG, "NFC HAL initialized: ST25R3916 I2C (0x50, id=0x%02X)", val);
+                    return FuriHalNfcErrorNone;
+                }
+                fw_diag_log("NFC 50 not brought up");
+                nfc_backend = NfcBackendNone;
+            } else {
+                FURI_LOG_W(TAG, "0x50 ACKs but not an ST25R3916 family id (id=0x%02X)", val);
+                fw_diag_log("unknown front end id=%02X", val);
             }
-            FURI_LOG_W(TAG, "0x50 ACKs but ST25R identity mismatch (id=0x%02X)", val);
-            fw_diag_log("NFC 50 mismatch id=%02X", val);
         }
 
         /* 2. WS1850S / MFRC522 on Grove I2C (0x28, M5Stack U031-B RFID2) */
@@ -1022,7 +2033,7 @@ static FuriHalNfcError nfc_probe_and_init_impl(void) {
                     pn532_send_command(retry_cmd, sizeof(retry_cmd), NULL, NULL, 1000);
                     nfc_backend = NfcBackendPn532I2c;
                     nfc_hal_ready = true;
-                    pn532_target_number = 0;
+                    pn532_drop_target();
                     FURI_LOG_I(TAG, "NFC HAL initialized: PN532 I2C (0x24)");
                     return FuriHalNfcErrorNone;
                 }
@@ -1051,7 +2062,7 @@ static FuriHalNfcError nfc_probe_and_init_impl(void) {
             fw_diag_log("NFC spi ok=%d id=%02X", (int)spi_ok, spi_rx[1]);
         }
     }
-    if(spi_ok && (spi_rx[1] >> 3) == 0x05) {
+    if(spi_ok && st25r_id_is_family(spi_rx[1])) {
         gpio_config_t st_irq_conf = {
             .pin_bit_mask = (1ULL << ST25R_SPI_IRQ_PIN),
             .mode = GPIO_MODE_INPUT,
@@ -1060,9 +2071,13 @@ static FuriHalNfcError nfc_probe_and_init_impl(void) {
         gpio_config(&st_irq_conf);
         nfc_backend = NfcBackendSt25r3916Spi;
         st25r_init();
-        nfc_hal_ready = true;
-        FURI_LOG_I(TAG, "NFC HAL initialized: ST25R3916 SPI3 (U219 Cap, id=0x%02X)", spi_rx[1]);
-        return FuriHalNfcErrorNone;
+        if(st25r_is_ready()) {
+            nfc_hal_ready = true;
+            FURI_LOG_I(TAG, "NFC HAL initialized: ST25R3916 SPI3 (U219 Cap, id=0x%02X)", spi_rx[1]);
+            return FuriHalNfcErrorNone;
+        }
+        fw_diag_log("NFC spi not brought up");
+        nfc_backend = NfcBackendNone;
     }
     furi_hal_spi_bus_handle_deinit(&st25r_spi_handle);
 
@@ -1237,10 +2252,12 @@ FuriHalNfcError furi_hal_nfc_low_power_mode_start(void) {
         ws1850_field_off();
         return FuriHalNfcErrorNone;
     }
-    /* Turn off RF field */
+    /* Turn off RF field. Field loss is the documented way back to IDLE for
+     * every PICC state (ISO/IEC 14443-3 6.4), so the cached activation
+     * (and the HALT flag that belongs to it) is dead here. */
     uint8_t cmd[] = {PN532_CMD_RFCONFIGURATION, PN532_RFCFG_FIELD, 0x00};
     pn532_send_command(cmd, sizeof(cmd), NULL, NULL, 500);
-    pn532_target_number = 0;
+    pn532_drop_target();
     return FuriHalNfcErrorNone;
 }
 
@@ -1248,7 +2265,10 @@ FuriHalNfcError furi_hal_nfc_low_power_mode_stop(void) {
     if(!nfc_hal_ready) return FuriHalNfcErrorNone;
     if(nfc_backend == NfcBackendSt25r3916I2c || nfc_backend == NfcBackendSt25r3916Spi) {
         st25r_init();
-        return FuriHalNfcErrorNone;
+        /* st25r_init() bails early on an identity mismatch or a failed
+         * self-test and leaves the chip unusable; reporting success here made
+         * "the front end came back" indistinguishable from "it did not". */
+        return st25r_is_ready() ? FuriHalNfcErrorNone : FuriHalNfcErrorCommunication;
     }
     if(nfc_backend == NfcBackendWs1850sI2c) {
         ws1850_init();
@@ -1283,7 +2303,7 @@ FuriHalNfcError furi_hal_nfc_set_mode(FuriHalNfcMode mode, FuriHalNfcTech tech) 
     pn532_iso_dep_mode = false;
     pn532_block_number = 0;
     if(tech_changed) {
-        pn532_target_number = 0;
+        pn532_drop_target();
     }
 
     /* Log unsupported technologies */
@@ -1329,6 +2349,10 @@ FuriHalNfcError furi_hal_nfc_reset_mode(void) {
 /* Defined further down in the ISO14443A poller section; the field detector
  * reuses the exact same InListPassiveTarget path. */
 static FuriHalNfcError pn532_iso14443a_poll_target(uint32_t timeout_ms);
+
+/* Also defined in the ISO14443A poller section: wakes a listed PICC with
+ * WUPA (InSelect) or, when the chip has lost it, cycles the carrier once. */
+static FuriHalNfcError pn532_wake_picc(uint32_t timeout_ms);
 
 /* Field detection state. The RFID/NFC field-presence app polls
  * furi_hal_nfc_field_is_present() every 100 ms; each call must therefore be
@@ -1377,7 +2401,7 @@ FuriHalNfcError furi_hal_nfc_field_detect_stop(void) {
             uint8_t rel_cmd[] = {0x52, 0x00}; /* InRelease */
             pn532_send_command(rel_cmd, sizeof(rel_cmd), NULL, NULL, 200);
         }
-        pn532_target_number = 0;
+        pn532_drop_target();
     }
     furi_hal_nfc_low_power_mode_start();
     return FuriHalNfcErrorNone;
@@ -1396,26 +2420,15 @@ bool furi_hal_nfc_field_is_present(void) {
 
     bool present = false;
     if(nfc_backend == NfcBackendPn532I2c) {
-        /* A card in the field answers InListPassiveTarget with NbTg > 0.
-         *
-         * PN532 leaves a listed target ACTIVE, and an ACTIVE ISO14443-3A card
-         * ignores further REQA. So a second poll only answers after an
-         * InRelease. Releasing between probes costs one extra command but is
-         * what makes back-to-back detector ticks reliable — and it also leaves
-         * the chip in a clean "no target" state for the next NFC app. */
-        if(pn532_target_number > 0) {
-            uint8_t rel_cmd[] = {0x52, 0x00}; /* InRelease */
-            pn532_send_command(rel_cmd, sizeof(rel_cmd), NULL, NULL, 200);
-            pn532_target_number = 0;
-        }
-        present = (pn532_iso14443a_poll_target(NFC_FIELD_DETECT_POLL_TIMEOUT_MS) ==
+        /* A PICC answers REQA only in IDLE: one left ACTIVE by a SELECT, or
+         * in HALT by a refused MIFARE auth, is silent to it. This detector
+         * used to InRelease the target between ticks, which sends HLTA and
+         * guarantees exactly that silence - the detector then reported "no
+         * card" right after its own first hit. The wake path asks a listed
+         * target for WUPA (InSelect) and cycles the carrier only when the
+         * chip has lost the target, so presence keeps tracking the card. */
+        present = (pn532_wake_picc(NFC_FIELD_DETECT_POLL_TIMEOUT_MS) ==
                    FuriHalNfcErrorNone);
-        if(present) {
-            /* Leave the chip unlisted so the next tick can poll again. */
-            uint8_t rel_cmd[] = {0x52, 0x00};
-            pn532_send_command(rel_cmd, sizeof(rel_cmd), NULL, NULL, 200);
-            pn532_target_number = 0;
-        }
         /* Do not leave a half-consumed ATQA in the shared RX buffer. */
         pn532_rx_bits = 0;
     } else if(nfc_backend == NfcBackendWs1850sI2c) {
@@ -1995,12 +3008,37 @@ FuriHalNfcError furi_hal_nfc_poller_tx(const uint8_t* tx_data, size_t tx_bits) {
         return FuriHalNfcErrorNone;
     }
 
-    /* === 3. HALT interception (0x50 0x00) → release target === */
+    /* === 3. HALT interception (0x50 0x00) → deselect target === */
     if(tx_bytes >= 2 && tx_data[0] == 0x50 && tx_data[1] == 0x00) {
         if(pn532_target_number > 0) {
-            uint8_t rel_cmd[] = {0x52, 0x00}; /* InRelease all targets */
-            pn532_send_command(rel_cmd, sizeof(rel_cmd), NULL, NULL, 200);
-            pn532_target_number = 0;
+            /* InDeselect (0x44) sends HLTA and KEEPS the target listed, so
+             * the next activation can wake it with InSelect/WUPA. InRelease
+             * (0x52) forgets it, and a forgotten HALTed PICC cannot be
+             * woken again without dropping the carrier - which the driver
+             * never does mid-attack. That was the "Crack stopped" path: one
+             * refused key, then a target number of 0 for the rest of the
+             * dictionary. */
+            uint8_t desel_cmd[] = {PN532_CMD_INDESELECT, 0x00};
+            uint8_t desel_resp[4];
+            size_t desel_len = sizeof(desel_resp);
+            FuriHalNfcError desel_err = pn532_send_command(
+                desel_cmd, sizeof(desel_cmd), desel_resp, &desel_len, 200);
+            uint8_t desel_status = (desel_len > 0) ? desel_resp[0] : 0xFF;
+            if(desel_err == FuriHalNfcErrorNone &&
+               (desel_status == PN532_STATUS_OK ||
+                desel_status == PN532_STATUS_WRONG_CONTEXT)) {
+                pn532_target_halted = true;
+                pn532_cache_time_us = esp_timer_get_time();
+            } else {
+                /* Fail closed: a chip that refuses the deselect no longer
+                 * holds the target, so release it and let the next
+                 * activation do a real poll. */
+                FURI_LOG_D(TAG, "InDeselect failed (err=%d status=%02X) - releasing",
+                    (int)desel_err, desel_status);
+                uint8_t rel_cmd[] = {0x52, 0x00}; /* InRelease all targets */
+                pn532_send_command(rel_cmd, sizeof(rel_cmd), NULL, NULL, 200);
+                pn532_drop_target();
+            }
             pn532_iso_dep_mode = false;
         }
         if(nfc_event_flags)
@@ -2268,14 +3306,18 @@ FuriHalNfcError furi_hal_nfc_poller_tx(const uint8_t* tx_data, size_t tx_bits) {
              *   0x01 timeout, 0x0A RF active too long, 0x25 invalid device state,
              *   0x26 operation not allowed, 0x29 target released,
              *   0x2A UID mismatch, anything >= 0x40 catastrophic. */
-            if(status == 0x01 || status == 0x0A || status == 0x25 || status == 0x26 ||
-               status == 0x29 || status == 0x2A || status >= 0x40) {
+            if(status == PN532_STATUS_MIFARE_AUTH) {
+                /* A refused MIFARE authentication HALTed the PICC (libnfc,
+                 * status EMFAUTH). The chip keeps the target listed, so the
+                 * next exchange wakes it with WUPA; keeping the cache (and
+                 * marking it HALTed) is what lets the dictionary continue.
+                 * Dropping it here made the next REQA a silent poll. */
+                pn532_target_halted = true;
+                pn532_cache_time_us = esp_timer_get_time();
+            } else if(status == 0x01 || status == 0x0A || status == 0x25 || status == 0x26 ||
+                      status == 0x29 || status == 0x2A || status >= 0x40) {
                 FURI_LOG_D(TAG, "InDataExchange err 0x%02X -> invalidate cache", status);
-                pn532_target_number = 0;
-                pn532_iso_dep_active = false;
-                pn532_iso_dep_mode = false;
-                pn532_cached_ats_len = 0;
-                pn532_target_uid_len = 0;
+                pn532_drop_target();
             }
             if(nfc_event_flags)
                 furi_event_flag_set(nfc_event_flags,
@@ -2285,11 +3327,7 @@ FuriHalNfcError furi_hal_nfc_poller_tx(const uint8_t* tx_data, size_t tx_bits) {
         if(err == FuriHalNfcErrorNone) err = FuriHalNfcErrorCommunicationTimeout;
         /* Communication-level failure (I2C error or no response) — also stale */
         FURI_LOG_D(TAG, "InDataExchange comm fail err=%d -> invalidate cache", (int)err);
-        pn532_target_number = 0;
-        pn532_iso_dep_active = false;
-        pn532_iso_dep_mode = false;
-        pn532_cached_ats_len = 0;
-        pn532_target_uid_len = 0;
+        pn532_drop_target();
         if(nfc_event_flags)
             furi_event_flag_set(nfc_event_flags,
                 FuriHalNfcEventTxEnd | FuriHalNfcEventTimerFwtExpired);
@@ -2401,7 +3439,7 @@ static FuriHalNfcError pn532_iso14443a_poll_target(uint32_t timeout_ms) {
     pn532_rx_bits = 0;
 
     if(err != FuriHalNfcErrorNone || resp_len < 6 || resp[0] == 0) {
-        pn532_target_number = 0;
+        pn532_drop_target();
         return FuriHalNfcErrorCommunicationTimeout;
     }
 
@@ -2431,6 +3469,8 @@ static FuriHalNfcError pn532_iso14443a_poll_target(uint32_t timeout_ms) {
     }
 
     pn532_cache_time_us = esp_timer_get_time();
+    pn532_target_halted = false;
+
     /* TEMP diag: prove whether the front-end ever sees the card at all. */
     {
         static uint8_t diag_tag_hits = 0;
@@ -2451,6 +3491,77 @@ static FuriHalNfcError pn532_iso14443a_poll_target(uint32_t timeout_ms) {
 }
 
 /**
+ * Bring a listed-but-unreachable PICC back to a state where activation works.
+ *
+ * ISO/IEC 14443-3 6.4: only a PICC in IDLE answers REQA (0x26); one in HALT
+ * answers WUPA (0x52) only. A refused MIFARE authentication leaves the PICC in
+ * HALT - this is not theory but libnfc's own note on the chip status
+ * `EMFAUTH`: "When a MIFARE Classic AUTH fails, the tag is automatically in
+ * HALT state" (libnfc chips/pn53x.c). The PN532 has no raw short-frame
+ * command, and InListPassiveTarget always emits REQA, so the frame the stack
+ * asks for by name (WUPA) was silently replaced by a frame a HALTed PICC
+ * ignores - that is the "Crack stopped / no tag" screen, with the tag still on
+ * the coil.
+ *
+ * The documented wake path is InSelect (0x54): AN133910 shows the chip
+ * answering it with "WUP_REQ is sent with InSelect command", and it needs the
+ * target to still be listed - exactly what InDeselect (0x44) preserves and
+ * InRelease (0x52) destroys. When the chip no longer holds the target, the
+ * only way out of HALT is field loss (same clause 6.4), so one bounded
+ * carrier off/on cycle is done before the plain REQA poll.
+ *
+ * Bounded: at most one InSelect, then one field cycle plus one poll. Fails
+ * closed - every failure drops the cache so the caller reports a real timeout
+ * instead of a fabricated ATQA.
+ */
+static FuriHalNfcError pn532_wake_picc(uint32_t timeout_ms) {
+    if(pn532_target_number > 0) {
+        uint8_t cmd[] = {PN532_CMD_INSELECT, pn532_target_number};
+        uint8_t resp[8];
+        size_t resp_len = sizeof(resp);
+        FuriHalNfcError err = pn532_send_command(cmd, sizeof(cmd), resp, &resp_len, timeout_ms);
+        /* 0x00 = WUPA sent and the target is re-selected; 0x27 (wrong
+         * context) = the chip already considers it selected, which is the
+         * state InDataExchange wakes from on its own (AN133910). */
+        uint8_t status = (resp_len > 0) ? resp[0] : 0xFF;
+        if(err == FuriHalNfcErrorNone &&
+           (status == PN532_STATUS_OK || status == PN532_STATUS_WRONG_CONTEXT)) {
+            pn532_target_halted = false;
+            pn532_cache_time_us = esp_timer_get_time();
+            FURI_LOG_I(TAG, "WUPA via InSelect: target %u woken (status=%02X)",
+                pn532_target_number, status);
+            return FuriHalNfcErrorNone;
+        }
+        FURI_LOG_D(TAG, "InSelect failed (err=%d status=%02X) - dropping target",
+            (int)err, status);
+        pn532_drop_target();
+    }
+
+    /* No listed target to wake: field loss is the only documented way back to
+     * IDLE, and it also clears the chip's own target table, so the list has to
+     * be dropped here as well. */
+    uint8_t field_off[] = {PN532_CMD_RFCONFIGURATION, PN532_RFCFG_FIELD, 0x00};
+    if(pn532_send_command(field_off, sizeof(field_off), NULL, NULL, 500) !=
+       FuriHalNfcErrorNone) {
+        pn532_drop_target();
+        return FuriHalNfcErrorCommunication;
+    }
+    /* The PICC has to lose the carrier and power down before it drops HALT;
+     * 10 ms is the same settle the NFC worker uses after its own field-off. */
+    furi_delay_ms(10);
+    uint8_t field_on[] = {PN532_CMD_RFCONFIGURATION, PN532_RFCFG_FIELD, 0x01};
+    if(pn532_send_command(field_on, sizeof(field_on), NULL, NULL, 500) !=
+       FuriHalNfcErrorNone) {
+        pn532_drop_target();
+        return FuriHalNfcErrorCommunication;
+    }
+    pn532_drop_target();
+
+    FURI_LOG_I(TAG, "WUPA with no listed target: field cycled, re-polling");
+    return pn532_iso14443a_poll_target(timeout_ms);
+}
+
+/**
  * Short frame (REQA/WUPA): PN532 handles this via InListPassiveTarget.
  * We cache the full target info (ATQA, SAK, UID) and return ATQA to the caller.
  * Subsequent SDD and SELECT commands use the cached data.
@@ -2467,7 +3578,31 @@ FuriHalNfcError furi_hal_nfc_iso14443a_poller_trx_short_frame(FuriHalNfcaShortFr
         return ws1850_transceive(&cmd, 7);
     }
 
-    UNUSED(frame); /* PN532 always does REQA internally */
+    /* PN532: the frame is no longer dropped. WUPA (AllReq) and a REQA that
+     * lands on a PICC we already know to be in HALT both have to go through
+     * the documented wake path; a plain REQA on a HALTed card is silence by
+     * definition, and that silence is what the app reported as "no tag". */
+    if(frame == FuriHalNfcaShortFrameAllReq || pn532_target_halted) {
+        FuriHalNfcError err = pn532_wake_picc(1000);
+        if(err != FuriHalNfcErrorNone) {
+            pn532_drop_target();
+            if(nfc_event_flags) {
+                furi_event_flag_set(nfc_event_flags,
+                    FuriHalNfcEventTxEnd | FuriHalNfcEventTimerFwtExpired);
+            }
+            return FuriHalNfcErrorCommunicationTimeout;
+        }
+        /* WUPA does not change the ATQA, so the refreshed cache is the
+         * answer the ISO14443-3A poller expects. */
+        pn532_rx_buf[0] = pn532_target_atqa[0];
+        pn532_rx_buf[1] = pn532_target_atqa[1];
+        pn532_rx_bits = 16;
+        if(nfc_event_flags) {
+            furi_event_flag_set(nfc_event_flags,
+                FuriHalNfcEventTxEnd | FuriHalNfcEventRxStart | FuriHalNfcEventRxEnd);
+        }
+        return FuriHalNfcErrorNone;
+    }
 
     /* Time-based cache invalidation: if the cached activation is older than
      * PN532_CACHE_TTL_US, treat it as stale. The cache is valuable for
@@ -2479,11 +3614,7 @@ FuriHalNfcError furi_hal_nfc_iso14443a_poller_trx_short_frame(FuriHalNfcaShortFr
         if(now - pn532_cache_time_us > PN532_CACHE_TTL_US) {
             FURI_LOG_I(TAG, "REQA cache aged out (%lld us) - invalidating",
                 (long long)(now - pn532_cache_time_us));
-            pn532_target_number = 0;
-            pn532_iso_dep_active = false;
-            pn532_iso_dep_mode = false;
-            pn532_cached_ats_len = 0;
-            pn532_target_uid_len = 0;
+            pn532_drop_target();
         }
     }
 
@@ -2524,7 +3655,7 @@ FuriHalNfcError furi_hal_nfc_iso14443a_poller_trx_short_frame(FuriHalNfcaShortFr
                 FuriHalNfcEventTxEnd | FuriHalNfcEventRxStart | FuriHalNfcEventRxEnd);
         }
     } else {
-        pn532_target_number = 0;
+        pn532_drop_target();
         if(nfc_event_flags) {
             furi_event_flag_set(nfc_event_flags,
                 FuriHalNfcEventTxEnd | FuriHalNfcEventTimerFwtExpired);
@@ -2815,6 +3946,16 @@ FuriHalNfcError furi_hal_nfc_pn532_mf_auth(
     uint8_t uid_len) {
     if(!nfc_hal_ready || pn532_target_number == 0) return FuriHalNfcErrorCommunication;
 
+    /* The PICC is known to be in HALT because the previous key was refused.
+     * Wake it with WUPA before the exchange: the chip also does that on its
+     * own for a listed target (AN133910), but relying on it silently made a
+     * clone firmware's missing wake look like a wrong key. Bounded: one
+     * InSelect, or one carrier cycle when the chip lost the target. */
+    if(pn532_target_halted && pn532_wake_picc(1000) != FuriHalNfcErrorNone) {
+        FURI_LOG_D(TAG, "MF auth: could not wake the HALTed PICC");
+        return FuriHalNfcErrorCommunication;
+    }
+
     /* PN532 InDataExchange Mifare auth format:
      * [CMD] [Tg] [AuthCmd] [BlockAddr] [Key 6B] [UID 4B] */
     uint8_t cmd[14];
@@ -2834,6 +3975,9 @@ FuriHalNfcError furi_hal_nfc_pn532_mf_auth(
 
     if(err == FuriHalNfcErrorNone && resp_len >= 1 && resp[0] == PN532_STATUS_OK) {
         pn532_mf_authed = true;
+        /* A successful auth re-selects the PICC: it is out of HALT again. */
+        pn532_target_halted = false;
+        pn532_cache_time_us = esp_timer_get_time();
         FURI_LOG_D(TAG, "MF auth OK: block=%d key_type=%d", block_num, key_type);
         return FuriHalNfcErrorNone;
     }
@@ -2844,16 +3988,24 @@ FuriHalNfcError furi_hal_nfc_pn532_mf_auth(
     FURI_LOG_D(TAG, "MF auth FAILED: block=%d err=%d status=%02X",
         block_num, (int)err, resp_len > 0 ? resp[0] : 0xFF);
     pn532_mf_authed = false;
-    /* A failed MIFARE authentication returns the card to IDLE: it answers
-     * REQA again but not the next InDataExchange. Invalidate the cached
-     * target (same rule as the InDataExchange error path below) so the
-     * poller re-activates for the next key instead of failing on a stale
-     * session. */
-    pn532_target_number = 0;
-    pn532_iso_dep_active = false;
-    pn532_iso_dep_mode = false;
-    pn532_cached_ats_len = 0;
-    pn532_target_uid_len = 0;
+    /* ISO/IEC 14443-3 6.4 and libnfc's own note on the chip status
+     * `EMFAUTH` (chips/pn53x.c): "When a MIFARE Classic AUTH fails, the
+     * tag is automatically in HALT state". The chip still lists the target,
+     * and it wakes a listed HALTed target with WUPA for the next
+     * InDataExchange (AN133910) or InSelect. Dropping the target here was
+     * the bug: the next key then found a target number of 0, every remaining
+     * auth returned immediately, and re-activation polled REQA - a frame a
+     * HALTed PICC ignores - so the UI showed "Crack stopped" with the tag
+     * still on the coil. Keep the target, mark it HALTed, and refresh the
+     * cache so the follow-up REQA/SELECT are answered from it. */
+    if(err == FuriHalNfcErrorNone && resp_len >= 1 &&
+       resp[0] == PN532_STATUS_MIFARE_AUTH) {
+        pn532_target_halted = true;
+        pn532_cache_time_us = esp_timer_get_time();
+    } else {
+        /* Not a refused key (bus error, no target, released): fail closed. */
+        pn532_drop_target();
+    }
     return FuriHalNfcErrorCommunication;
 }
 

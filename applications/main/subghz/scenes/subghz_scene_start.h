@@ -8,6 +8,7 @@ enum SubmenuIndex {
     SubmenuIndexFrequencyAnalyzer,
     SubmenuIndexReadRAW,
     SubmenuIndexJammer,
+    SubmenuIndexLora,
     SubmenuIndexBruteforce,
     SubmenuIndexExtSettings,
     SubmenuIndexRadioSetting,

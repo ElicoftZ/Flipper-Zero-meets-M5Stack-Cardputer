@@ -30,6 +30,15 @@
 static Sx126x sx1262;
 static bool sx1262_ready = false;
 static uint32_t sx1262_frequency = SX1262_DEFAULT_FREQ;
+/* PA output used by every GFSK plan built here; the LoRa app configures its
+ * own power through sx126x_configure_lora() and never reads this. */
+static int8_t sx1262_tx_power_dbm = 14;
+
+void subghz_device_sx1262_int_set_tx_power(int8_t dbm) {
+    if(dbm > 22) dbm = 22;
+    if(dbm < -9) dbm = -9;
+    sx1262_tx_power_dbm = dbm;
+}
 
 /* ------------------------------------------------------------------------- */
 /* CC1101 preset blob -> SX1262 GFSK parameters                               */
@@ -232,7 +241,7 @@ static bool sx1262_int_begin(SubGhzDeviceConf* conf) {
         .sync_word = plan.sync_word,
         .crc = plan.crc,
         .whitening = plan.whitening,
-        .power_dbm = 14,
+        .power_dbm = sx1262_tx_power_dbm,
     };
 
     if(!sx126x_configure_gfsk(&sx1262, &config)) {
@@ -310,7 +319,7 @@ static void sx1262_int_load_preset(FuriHalSubGhzPreset preset, uint8_t* preset_d
         .sync_word = plan.sync_word,
         .crc = plan.crc,
         .whitening = plan.whitening,
-        .power_dbm = 14,
+        .power_dbm = sx1262_tx_power_dbm,
     };
 
     if(!sx126x_configure_gfsk(&sx1262, &config)) {
@@ -422,6 +431,102 @@ static void sx1262_int_write_packet(const uint8_t* data, uint8_t size) {
     if(!sx126x_transmit(&sx1262, data, size)) {
         ESP_LOGW(TAG, "packet TX failed");
     }
+}
+
+/* ------------------------------------------------------------------------- */
+/* LoRa                                                                      */
+/* ------------------------------------------------------------------------- */
+
+/* The Sub-GHz preset path builds GFSK plans; this drives the same radio as the
+ * LoRa modem it is. Nothing here touches the GFSK helpers above, and the next
+ * load_preset() call simply reprograms the modem, so the OOK/FSK app keeps
+ * working after the LoRa scene closes. */
+
+bool subghz_device_sx1262_lora_configure(const SubGhzSx1262LoraConfig* config) {
+    if(!sx1262_ready || !config) return false;
+
+    int8_t power = config->power_dbm;
+    if(power > 22) power = 22;
+    if(power < -9) power = -9;
+
+    const Sx126xLoraConfig lora = {
+        .frequency = config->frequency,
+        .spreading_factor = config->spreading_factor,
+        .bandwidth = config->bandwidth,
+        .coding_rate = config->coding_rate,
+        .preamble_length = config->preamble_length ? config->preamble_length :
+                                                     SUBGHZ_SX1262_LORA_PREAMBLE_DEFAULT,
+        .sync_word = config->sync_word,
+        .crc = config->crc,
+        .invert_iq = false,
+        .power_dbm = power,
+    };
+
+    /* Keep the GFSK PA variable in step so a later load_preset() does not undo
+     * the power this scene asked for. */
+    sx1262_tx_power_dbm = power;
+    if(!sx126x_configure_lora(&sx1262, &lora)) {
+        ESP_LOGW(TAG, "LoRa setup failed (err %d)", sx126x_get_last_error(&sx1262));
+        return false;
+    }
+
+    sx1262_frequency = config->frequency;
+    return true;
+}
+
+bool subghz_device_sx1262_lora_transmit(const uint8_t* data, uint8_t size) {
+    if(!sx1262_ready || !data || size == 0) return false;
+    return sx126x_transmit(&sx1262, data, size);
+}
+
+bool subghz_device_sx1262_lora_receive(void) {
+    if(!sx1262_ready) return false;
+    return sx126x_start_receive(&sx1262);
+}
+
+bool subghz_device_sx1262_lora_packet_ready(void) {
+    if(!sx1262_ready) return false;
+    return sx126x_packet_ready(&sx1262);
+}
+
+bool subghz_device_sx1262_lora_packet_crc_ok(void) {
+    if(!sx1262_ready) return false;
+    return sx126x_packet_crc_ok(&sx1262);
+}
+
+bool subghz_device_sx1262_lora_read_packet(
+    uint8_t* data,
+    uint8_t* size,
+    float* rssi,
+    float* snr) {
+    if(!sx1262_ready || !data || !size) {
+        if(size) *size = 0;
+        return false;
+    }
+
+    /* Packet status is latched when the packet completes; read_packet() clears
+     * the IRQ latch and re-arms receive, so sample it first. */
+    const float packet_rssi = sx126x_get_packet_rssi(&sx1262);
+    const float packet_snr = sx126x_get_snr(&sx1262);
+
+    if(!sx126x_read_packet(&sx1262, data, size)) {
+        *size = 0;
+        return false;
+    }
+
+    if(rssi) *rssi = packet_rssi;
+    if(snr) *snr = packet_snr;
+    return true;
+}
+
+bool subghz_device_sx1262_lora_channel_active(void) {
+    if(!sx1262_ready) return false;
+    return sx126x_channel_active(&sx1262);
+}
+
+void subghz_device_sx1262_lora_idle(void) {
+    if(!sx1262_ready) return;
+    sx126x_set_standby(&sx1262, false);
 }
 
 const SubGhzDeviceInterconnect subghz_device_sx1262_int_interconnect = {

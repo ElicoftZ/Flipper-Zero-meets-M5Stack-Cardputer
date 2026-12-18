@@ -54,10 +54,45 @@ build_wd2*.log
 
 # ---------------------------------------------------------------------------
 # Generated firmware images, archives and CI staging are never committed.
-# They are published as workflow artifacts (see .github/workflows/build.yml).
+# They are published as GitHub release assets (see docs/RELEASING.md).
 # ---------------------------------------------------------------------------
 /Beta_Firmware/
 /firmware/
 /artifact_staging/
 /sdcard.zip
 *.exe
+
+# ---------------------------------------------------------------------------
+# Build output, emulator scaffolding and ad-hoc tool debris.
+# - build_*/ is a glob: every board, plus the QEMU build (build_qemu/ is ~420 MB).
+# - qemu_probe/ holds flash images and serial logs from the emulator runs.
+# - The rest are one-off compile lines, objects and device dumps left at the root.
+# ---------------------------------------------------------------------------
+build_*/
+qemu_probe/
+*.obj
+*.pdb
+vc140.pdb
+tmp_*.cmd
+diag*.bin
+decoded_diag*.bin.txt
+build_base.log
+
+# opencode.json is a LOCAL file that carries a provider API key in plain text.
+# It must never be committed; commit opencode.json.example instead.
+opencode.json
+
+# The Discord release webhook URL is a secret. Put it in tools/webhook.txt
+# (one line, no quotes) or in DISCORD_WEBHOOK_URL; never commit either.
+tools/webhook.txt
+
+# ---------------------------------------------------------------------------
+# Local build/test logs and generated display-reference / QEMU outputs.
+# ---------------------------------------------------------------------------
+*.log
+build_out*.txt
+build_wake_out.txt
+tools/display_ref_host/out/
+docs/img/display_ref/
+docs/DISPLAY_REFERENCE_DIFF.md
+docs/qemu_screenshots/*.png

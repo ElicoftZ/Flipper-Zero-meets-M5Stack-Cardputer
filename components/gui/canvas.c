@@ -205,16 +205,66 @@ void canvas_set_custom_u8g2_font(Canvas* canvas, const uint8_t* font) {
     u8g2_SetFont(&canvas->fb, font);
 }
 
+// Cyrillic-capable font with metrics closest to the requested one
+static const uint8_t* canvas_cyrillic_font(const uint8_t* font) {
+    if(font == u8g2_font_helvB08_tr || font == u8g2_font_helvB08_tf ||
+       font == u8g2_font_helvB08_tn) {
+        return u8g2_font_6x12_t_cyrillic;
+    }
+    if(font == u8g2_font_haxrcorp4089_tr || font == u8g2_font_haxrcorp4089_tn) {
+        return u8g2_font_haxrcorp4089_t_cyrillic;
+    }
+    if(font == u8g2_font_5x7_tr || font == u8g2_font_5x7_tn) {
+        return u8g2_font_5x7_t_cyrillic;
+    }
+    if(font == u8g2_font_6x12_t_cyrillic || font == u8g2_font_haxrcorp4089_t_cyrillic ||
+       font == u8g2_font_5x7_t_cyrillic) {
+        return font;
+    }
+    return u8g2_font_6x12_t_cyrillic;
+}
+
+// Latin-1 supplement (German) capable font with metrics closest to the requested one
+static const uint8_t* canvas_latin1_font(const uint8_t* font) {
+    if(font == u8g2_font_helvB08_tf) return font;
+    if(font == u8g2_font_helvB08_tr || font == u8g2_font_helvB08_tn) {
+        return u8g2_font_helvB08_tf;
+    }
+    if(font == u8g2_font_5x7_tf) return font;
+    if(font == u8g2_font_5x7_tr || font == u8g2_font_5x7_tn) {
+        return u8g2_font_5x7_tf;
+    }
+    if(font == u8g2_font_6x12_tf) return font;
+    if(font == u8g2_font_6x12_tr || font == u8g2_font_6x12_tn) {
+        return u8g2_font_6x12_tf;
+    }
+    // haxrcorp4089 has no Latin-1 build in the vendored set; 6x12 shares its
+    // ascent (7px) and cell advance, so the baseline does not jump
+    return u8g2_font_6x12_tf;
+}
+
+static const uint8_t* canvas_font_for_text(const Canvas* canvas, const char* text, bool translated) {
+    if(locale_str_is_cyrillic(text)) return canvas_cyrillic_font(canvas->fb.font);
+    if(locale_str_is_latin_ext(text)) return canvas_latin1_font(canvas->fb.font);
+    // German text is Latin: ASCII stays in the current font and umlauts were
+    // handled above, so it must never fall through to the CJK font
+    if(translated && locale_language_get() != LocaleLanguageGerman) {
+        return u8g2_font_wqy12_t_gb2312;
+    }
+    return canvas->fb.font;
+}
+
 void canvas_draw_str(Canvas* canvas, int32_t x, int32_t y, const char* str) {
     furi_check(canvas);
     if(!str) return;
     const char* text = locale_translate(str);
     const uint8_t* saved_font = canvas->fb.font;
-    if(text != str) u8g2_SetFont(&canvas->fb, u8g2_font_wqy12_t_gb2312);
+    const uint8_t* font = canvas_font_for_text(canvas, text, text != str);
+    if(font != saved_font) u8g2_SetFont(&canvas->fb, font);
     x += canvas->offset_x;
     y += canvas->offset_y;
     u8g2_DrawUTF8(&canvas->fb, x, y, text);
-    if(text != str) u8g2_SetFont(&canvas->fb, saved_font);
+    if(font != saved_font) u8g2_SetFont(&canvas->fb, saved_font);
 }
 
 void canvas_draw_str_cjk(Canvas* canvas, int32_t x, int32_t y, const char* str) {
@@ -223,7 +273,13 @@ void canvas_draw_str_cjk(Canvas* canvas, int32_t x, int32_t y, const char* str) 
     x += canvas->offset_x;
     y += canvas->offset_y;
     u8g2_SetFontMode(&canvas->fb, 1);
-    u8g2_SetFont(&canvas->fb, u8g2_font_wqy12_t_gb2312);
+    if(locale_str_is_cyrillic(str)) {
+        u8g2_SetFont(&canvas->fb, canvas_cyrillic_font(canvas->fb.font));
+    } else if(locale_str_is_latin_ext(str)) {
+        u8g2_SetFont(&canvas->fb, canvas_latin1_font(canvas->fb.font));
+    } else {
+        u8g2_SetFont(&canvas->fb, u8g2_font_wqy12_t_gb2312);
+    }
     u8g2_DrawUTF8(&canvas->fb, x, y, str);
 }
 
@@ -238,7 +294,8 @@ void canvas_draw_str_aligned(
     if(!str) return;
     const char* text = locale_translate(str);
     const uint8_t* saved_font = canvas->fb.font;
-    if(text != str) u8g2_SetFont(&canvas->fb, u8g2_font_wqy12_t_gb2312);
+    const uint8_t* font = canvas_font_for_text(canvas, text, text != str);
+    if(font != saved_font) u8g2_SetFont(&canvas->fb, font);
     x += canvas->offset_x;
     y += canvas->offset_y;
 
@@ -246,10 +303,10 @@ void canvas_draw_str_aligned(
     case AlignLeft:
         break;
     case AlignRight:
-        x -= u8g2_GetUTF8Width(&canvas->fb, str);
+        x -= u8g2_GetUTF8Width(&canvas->fb, text);
         break;
     case AlignCenter:
-        x -= (u8g2_GetUTF8Width(&canvas->fb, str) / 2);
+        x -= (u8g2_GetUTF8Width(&canvas->fb, text) / 2);
         break;
     default:
         furi_crash();
@@ -271,13 +328,18 @@ void canvas_draw_str_aligned(
     }
 
     u8g2_DrawUTF8(&canvas->fb, x, y, text);
-    if(text != str) u8g2_SetFont(&canvas->fb, saved_font);
+    if(font != saved_font) u8g2_SetFont(&canvas->fb, saved_font);
 }
 
 uint16_t canvas_string_width(Canvas* canvas, const char* str) {
     furi_check(canvas);
     if(!str) return 0;
-    return u8g2_GetUTF8Width(&canvas->fb, str);
+    const uint8_t* saved_font = canvas->fb.font;
+    const uint8_t* font = canvas_font_for_text(canvas, str, false);
+    if(font != saved_font) u8g2_SetFont(&canvas->fb, font);
+    uint16_t width = u8g2_GetUTF8Width(&canvas->fb, str);
+    if(font != saved_font) u8g2_SetFont(&canvas->fb, saved_font);
+    return width;
 }
 
 size_t canvas_glyph_width(Canvas* canvas, uint16_t symbol) {

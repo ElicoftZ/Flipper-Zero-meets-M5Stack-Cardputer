@@ -4,12 +4,14 @@
  */
 
 #include <furi.h>
+#include <furi_hal_diag.h>
 #include <furi_hal_display.h>
 #include <furi_hal_light.h>
 #include <furi_hal_power.h>
 #include <furi_hal_rtc.h>
 #include <furi_hal_speaker.h>
 #include <esp_random.h>
+#include <esp_timer.h>
 #include <input.h>
 #include <saved_struct.h>
 #include <storage/storage.h>
@@ -346,34 +348,98 @@ static void notification_process_internal_message(
  * halted, wakes on any key). Reset on every input event below. */
 #define NOTIFICATION_SLEEP_IDLE_MS (2 * 60 * 1000)
 
-static void notification_sleep_timer_callback(void* context) {
-    NotificationApp* app = context;
-    /* 2 min with no input → light sleep, but ONLY when idling at the desktop /
-     * dolphin / main menu (loader not locked). If an app or tool is running,
-     * halting the CPU would disrupt it (BLE / USB / recording / timing), so we
-     * skip sleep and leave it running — the backlight has already dimmed to the
-     * readable ~89% floor on idle, and any keypress restores full brightness.
-     * No-op too if USB is connected (handled inside furi_hal_power_light_sleep). */
-    Loader* loader = furi_record_open(RECORD_LOADER);
-    bool app_running = loader_is_locked(loader);
-    furi_record_close(RECORD_LOADER);
+/* The halt must NOT run on the FreeRTOS timer daemon: that callback runs on the
+ * Tmr Svc task, and blocking it for the whole sleep (plus the 120 ms wake
+ * settle and the full repaint) stops every other FuriTimer in the system --
+ * the display-off timer, the LED effect, the spectrum tick, the desktop
+ * animations, everything. That is half of what "frozen after sleeping" looks
+ * like. The timer callback below only pokes this worker, which owns the halt. */
+#define NOTIFICATION_SLEEP_THREAD_STACK 4096
+#define NOTIFICATION_SLEEP_THREAD_NAME "NotifSleep"
 
-    if(!app_running) {
-        /* Blocks here until a key/button (or USB plug-in) wakes it. */
-        furi_hal_power_light_sleep();
-        /* Light sleep darkened the WS2812 ring. Animated effects and the status
-         * LED re-light themselves via their periodic timers, but a static color
-         * has no timer — re-apply it now, unless the idle-off had already
-         * darkened the ring (the wake keypress re-lights that case via the
-         * input handler). */
-        if(!app->led_idle_off) {
-            notification_apply_led_color(app);
-        }
-    }
+static FuriThread* notification_sleep_thread;
+static FuriSemaphore* notification_sleep_request;
+
+static void notification_sleep_restart_idle_timer(NotificationApp* app) {
     if(app->sleep_timer) {
         furi_timer_restart(app->sleep_timer, furi_ms_to_ticks(NOTIFICATION_SLEEP_IDLE_MS));
     }
 }
+
+/* Resume stage 4: the notification worker is back and re-arms the idle path,
+ * so the input -> notification hand-off is live again. */
+static int32_t notification_sleep_thread_cb(void* context) {
+    furi_assert(context);
+    NotificationApp* app = context;
+
+    while(true) {
+        furi_check(
+            furi_semaphore_acquire(notification_sleep_request, FuriWaitForever) == FuriStatusOk);
+
+        /* Only idle at the desktop / dolphin / main menu. If an app or tool is
+         * running, halting the CPU would disrupt it (BLE / USB / recording /
+         * timing), so skip the sleep and leave it awake — the backlight has
+         * already dimmed to the readable floor on idle. */
+        Loader* loader = furi_record_open(RECORD_LOADER);
+        const bool app_running = loader_is_locked(loader);
+        furi_record_close(RECORD_LOADER);
+
+        if(app_running) {
+            notification_sleep_restart_idle_timer(app);
+            continue;
+        }
+
+        const int64_t start_us = esp_timer_get_time();
+        const bool slept = furi_hal_power_light_sleep();
+        const int slept_ms = (int)((esp_timer_get_time() - start_us) / 1000);
+
+        if(slept) {
+            /* scene: 0 = desktop / menu idle, 1 = an app had the foreground
+             * when the CPU came back. It is the only foreground-context source
+             * this path can reach without pulling a GUI dependency into the
+             * notification service, and it is what tells "woke on the desktop"
+             * apart from "woke inside an app". */
+            loader = furi_record_open(RECORD_LOADER);
+            const int scene = loader_is_locked(loader) ? 1 : 0;
+            furi_record_close(RECORD_LOADER);
+            fw_diag_log("RESUME sleep=%d scene=%d", slept_ms, scene);
+
+            /* Light sleep darkened the WS2812 ring. Animated effects and the
+             * status LED re-light themselves via their periodic timers, but a
+             * static color has no timer — re-apply it now, unless the idle-off
+             * had already darkened the ring (the wake keypress re-lights that
+             * case via the input handler). */
+            if(!app->led_idle_off) {
+                notification_apply_led_color(app);
+            }
+
+            fw_diag_log(
+                "RESUME stage=input led=%d bl=%u",
+                app->led_idle_off ? 0 : 1,
+                (unsigned)furi_hal_display_get_backlight());
+        }
+
+        notification_sleep_restart_idle_timer(app);
+    }
+
+    return 0;
+}
+
+static void notification_sleep_timer_callback(void* context) {
+    UNUSED(context);
+    /* Runs on the timer daemon: hand the halt to the worker and return
+     * immediately (see the comment on NOTIFICATION_SLEEP_THREAD_STACK). */
+    if(notification_sleep_request) {
+        furi_semaphore_release(notification_sleep_request);
+    }
+}
+
+static void notification_message_send(
+    NotificationApp* app,
+    NotificationAppMessageType type,
+    const NotificationSequence* sequence,
+    FuriEventFlag* back_event,
+    uint32_t timeout);
 
 static void input_event_callback(const void* value, void* context) {
     furi_assert(value);
@@ -384,7 +450,11 @@ static void input_event_callback(const void* value, void* context) {
     if(app->sleep_timer) {
         furi_timer_restart(app->sleep_timer, furi_ms_to_ticks(NOTIFICATION_SLEEP_IDLE_MS));
     }
-    notification_message(app, &sequence_display_backlight_on);
+    /* Bounded (timeout 0): this runs on the input thread, and waiting for the
+     * notification queue here would stall every key event for every subscriber,
+     * including the GUI. Losing a backlight-on is harmless; stalling the input
+     * pipeline is not. */
+    notification_message_send(app, NotificationLayerMessage, &sequence_display_backlight_on, NULL, 0);
     /* Keep the WS2812 ring alive on user input. If the idle-off timer already
      * darkened it, re-light fully (resets phase + restarts the effect). If it's
      * still lit, only re-arm the idle-off timer — restarting here would reset a
@@ -396,11 +466,20 @@ static void input_event_callback(const void* value, void* context) {
     }
 }
 
+/* Bounded send. NotificationAppMessage carries a `const NotificationSequence*`
+ * that the caller often owns on its own stack, so a message that cannot be
+ * queued must be dropped, not waited for. The input path passes timeout 0: it
+ * runs on the *input* thread via pubsub dispatch, so blocking there stops
+ * every key event for every subscriber (the GUI included) until the
+ * notification thread catches up — which is what "the wake key does nothing"
+ * looks like from the outside. A dropped backlight-on message costs one dim
+ * frame; blocking costs the whole input pipeline. */
 static void notification_message_send(
     NotificationApp* app,
     NotificationAppMessageType type,
     const NotificationSequence* sequence,
-    FuriEventFlag* back_event) {
+    FuriEventFlag* back_event,
+    uint32_t timeout) {
     furi_assert(app);
     furi_assert(sequence);
 
@@ -410,7 +489,11 @@ static void notification_message_send(
         .back_event = back_event,
     };
 
-    furi_check(furi_message_queue_put(app->queue, &message, FuriWaitForever) == FuriStatusOk);
+    if(timeout == FuriWaitForever) {
+        furi_check(furi_message_queue_put(app->queue, &message, FuriWaitForever) == FuriStatusOk);
+    } else {
+        (void)furi_message_queue_put(app->queue, &message, timeout);
+    }
 }
 
 static bool notification_load_settings(NotificationApp* app) {
@@ -988,16 +1071,37 @@ static NotificationApp* notification_app_alloc(void) {
     furi_pubsub_subscribe(app->event_record, input_event_callback, app);
     notification_message(app, &sequence_display_backlight_on);
 
-    /* Idle light sleep is deliberately NOT armed.
-     *
-     * The device halts the CPU after NOTIFICATION_SLEEP_IDLE_MS and brings it
-     * back on a keypress. On this board that wake path is not reliable: after
-     * sitting idle the panel comes back with the old frame and the keypress is
-     * swallowed, so the unit looks frozen and no input gets through.
-     * Backlight dimming and the LED idle-off still save power while awake, and
-     * skipping the halt removes a hang that costs the user the whole device.
-     * Re-arm this only together with a verified wake path (keyboard FIFO drain
-     * + full GUI repaint on resume). */
+    /* The halt runs on its own worker, never on the timer daemon: the timer
+     * callback only pokes this semaphore, so the sleep cannot stall the other
+     * ~10 FuriTimers in the system for minutes at a time. The worker is
+     * created before the idle timer is armed, so the first expiry always has
+     * somewhere to go. */
+    if(!notification_sleep_request) {
+        notification_sleep_request = furi_semaphore_alloc(1, 0);
+        furi_check(notification_sleep_request);
+    }
+    if(!notification_sleep_thread) {
+        notification_sleep_thread = furi_thread_alloc();
+        furi_check(notification_sleep_thread);
+        furi_thread_set_name(notification_sleep_thread, NOTIFICATION_SLEEP_THREAD_NAME);
+        furi_thread_set_stack_size(notification_sleep_thread, NOTIFICATION_SLEEP_THREAD_STACK);
+        furi_thread_set_priority(notification_sleep_thread, FuriThreadPriorityLow);
+        furi_thread_set_context(notification_sleep_thread, app);
+        furi_thread_set_callback(notification_sleep_thread, notification_sleep_thread_cb);
+        furi_thread_start(notification_sleep_thread);
+    }
+
+    /* Idle light sleep, armed only now that the wake path is safe end to end:
+     * furi_hal_display_sleep() drains the in-flight stripe under the SPI bus
+     * lock and *refuses the halt* when its completion does not land, the commit
+     * path fails closed instead of queueing an unbounded wait into an owned
+     * esp_lcd slot, the wake re-runs the full ST7789 init (SLPOUT + MADCTL +
+     * COLMOD + invert/swap/mirror/gap + DISPON) and repaints the retained
+     * frame, the backlight is restored from the level the user had, and the
+     * input -> notification hand-off no longer blocks the input thread. */
+    if(app->sleep_timer) {
+        furi_timer_start(app->sleep_timer, furi_ms_to_ticks(NOTIFICATION_SLEEP_IDLE_MS));
+    }
 
     /* If Status LED was left enabled, start its periodic driver (first tick ~1s
      * later opens RECORD_BT once all services are up). */
@@ -1048,20 +1152,20 @@ int32_t notification_srv(void* p) {
 }
 
 void notification_message(NotificationApp* app, const NotificationSequence* sequence) {
-    notification_message_send(app, NotificationLayerMessage, sequence, NULL);
+    notification_message_send(app, NotificationLayerMessage, sequence, NULL, FuriWaitForever);
 }
 
 void notification_message_block(NotificationApp* app, const NotificationSequence* sequence) {
     FuriEventFlag* back_event = furi_event_flag_alloc();
 
-    notification_message_send(app, NotificationLayerMessage, sequence, back_event);
+    notification_message_send(app, NotificationLayerMessage, sequence, back_event, FuriWaitForever);
     furi_event_flag_wait(
         back_event, NOTIFICATION_EVENT_COMPLETE, FuriFlagWaitAny, FuriWaitForever);
     furi_event_flag_free(back_event);
 }
 
 void notification_internal_message(NotificationApp* app, const NotificationSequence* sequence) {
-    notification_message_send(app, InternalLayerMessage, sequence, NULL);
+    notification_message_send(app, InternalLayerMessage, sequence, NULL, FuriWaitForever);
 }
 
 void notification_internal_message_block(
@@ -1069,7 +1173,7 @@ void notification_internal_message_block(
     const NotificationSequence* sequence) {
     FuriEventFlag* back_event = furi_event_flag_alloc();
 
-    notification_message_send(app, InternalLayerMessage, sequence, back_event);
+    notification_message_send(app, InternalLayerMessage, sequence, back_event, FuriWaitForever);
     furi_event_flag_wait(
         back_event, NOTIFICATION_EVENT_COMPLETE, FuriFlagWaitAny, FuriWaitForever);
     furi_event_flag_free(back_event);
@@ -1077,5 +1181,5 @@ void notification_internal_message_block(
 
 void notification_message_save_settings(NotificationApp* app) {
     furi_assert(app);
-    notification_message_send(app, SaveSettingsMessage, &sequence_empty, NULL);
+    notification_message_send(app, SaveSettingsMessage, &sequence_empty, NULL, FuriWaitForever);
 }

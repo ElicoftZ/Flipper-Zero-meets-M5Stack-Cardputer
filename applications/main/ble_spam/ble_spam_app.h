@@ -7,6 +7,7 @@
 #include <gui/modules/submenu.h>
 #include <gui/modules/text_input.h>
 
+#include "ble_spam_hal.h"
 #include "ble_tracker_hal.h"
 #include "scenes/scenes.h"
 
@@ -24,6 +25,9 @@ typedef enum {
     BleSpamAttackPairSpam,
     BleSpamAttackPairSpamRickroll,
     BleSpamAttackPairSpamCustom,
+    // Google payloads collapsed into one brand sink: Fast Pair models plus the
+    // Google broadcast shapes rotate as one family instead of one row each.
+    BleSpamAttackGoogleSink,
     // Rotates every brand family in one cycle. Appended last so the existing
     // mode values are unchanged.
     BleSpamAttackKitchenSink,
@@ -73,6 +77,15 @@ typedef struct {
     uint16_t current_index;
     char current_device[48];
     char custom_pair_name[32];
+    /* Why the last advertising cycle failed (BleSpamHalOk while spam runs).
+     * Shown on the running screen instead of a climbing packet counter. */
+    BleSpamHalResult adv_error;
+    /* Measured on_enter -> first packet on air, in ms. Proves the start cost
+     * (and that the menu prewarm moved it off the press-to-spam path). */
+    uint32_t start_ms;
+    /* The spam menu already paid the controller + host bring-up in this app
+     * run. Only one prewarm per run: cycling the stack leaks RAM. */
+    bool hal_prewarmed;
 
     // BLE Walk state
     View* view_walk_scan;

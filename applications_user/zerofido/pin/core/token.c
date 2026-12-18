@@ -50,6 +50,14 @@ static void zf_pin_usb_diag_status(Storage *storage, const char *stage, uint8_t 
 }
 #endif
 
+/*
+ * CTAP 2.1 caps a pinUvAuthToken at ten minutes. The 30 s protocol default
+ * expired the token while the user-presence prompt was still open, so the
+ * client's follow-up command failed with PIN_TOKEN_EXPIRED and had to redo the
+ * whole flow (including a second touch) even though nothing was wrong.
+ */
+#define ZF_PIN_TOKEN_TTL_MS (10U * 60U * 1000U)
+
 static bool zf_pin_hash_rp_id(const char *rp_id, uint8_t out[32]) {
     if (!rp_id || rp_id[0] == '\0') {
         return false;
@@ -118,7 +126,7 @@ static bool zf_pin_token_rp_id_matches(const ZfClientPinState *state, const char
 
 bool zf_pin_token_is_expired(const ZfClientPinState *state) {
     return (int32_t)(furi_get_tick() - state->pin_token_issued_at) >=
-           (int32_t)ZF_PIN_TOKEN_TIMEOUT_MS;
+           (int32_t)ZF_PIN_TOKEN_TTL_MS;
 }
 
 static size_t zf_pin_uv_auth_param_len(uint64_t pin_protocol) {
@@ -227,21 +235,24 @@ uint8_t zerofido_pin_require_auth(Storage *storage, ZfClientPinState *state, boo
         }
 #if ZF_USB_DIAGNOSTICS
         zf_pin_usb_diag_hex(storage, "cdh", client_data_hash, ZF_CLIENT_DATA_HASH_LEN);
-        zf_pin_usb_diag_hex(storage, "got", pin_auth, pin_auth_len);
-        zf_pin_usb_diag_hex(storage, "exp", expected, zf_pin_uv_auth_param_len(pin_protocol));
-#endif
+        /*
+         * The expected HMAC is derived from the pinUvAuthToken, so it is a secret:
+         * never write it to the SD-card log. Only the match outcome is logged.
+         */
         if (!zf_crypto_constant_time_equal(expected, pin_auth,
                                            zf_pin_uv_auth_param_len(pin_protocol))) {
-#if ZF_USB_DIAGNOSTICS
             uint8_t mismatch_status = zf_pin_note_pin_auth_mismatch(storage, state);
             zf_pin_usb_diag_status(storage, "mismatch", mismatch_status);
             zf_crypto_secure_zero(expected, sizeof(expected));
             return mismatch_status;
+        }
 #else
+        if (!zf_crypto_constant_time_equal(expected, pin_auth,
+                                           zf_pin_uv_auth_param_len(pin_protocol))) {
             zf_crypto_secure_zero(expected, sizeof(expected));
             return zf_pin_note_pin_auth_mismatch(storage, state);
-#endif
         }
+#endif
         if ((state->pin_token_permissions & required_permissions) != required_permissions) {
             zf_crypto_secure_zero(expected, sizeof(expected));
 #if ZF_USB_DIAGNOSTICS

@@ -1,204 +1,124 @@
 #include "subghz_jammer.h"
-#include <furi.h>
-#include <furi_hal.h>
-#include <furi_hal_region.h>
+
+#include "../subghz_jammer.h"
+
+#include <gui/canvas.h>
 #include <gui/elements.h>
-#include <toolbox/level_duration.h>
-#include <subghz/devices/devices.h>
+#include <input/input.h>
+#include <stdio.h>
 
-#define TAG "SubGhzJammer"
+/* Plan track: one tick per step, a full-height marker on the current one. The
+ * track shows the plan being walked, so it never implies a wider bandwidth. */
+static void subghz_jammer_draw_plan(Canvas* canvas, const SubGhzJammerModel* model) {
+    const int sx = 2;
+    const int sy = 32;
+    const int sw = 124;
+    const int sh = 8;
 
-/* Decorative scrolling activity graph (no real RSSI — CC1101 is half-duplex
- * and busy transmitting noise while jamming). */
-#define GRAPH_WIDTH  128
-#define GRAPH_TOP    27
-#define GRAPH_BOTTOM 49
-#define GRAPH_HEIGHT (GRAPH_BOTTOM - GRAPH_TOP)
-#define GRAPH_TICK_MS 60
+    canvas_draw_frame(canvas, sx, sy, sw, sh);
+    if(model->steps == 0) return;
 
-/* TX is allowed on the full Sub-GHz range so any Read-Mode frequency works. */
-static FuriHalRegion jammer_unlocked_region = {
-    .country_code = "FTW",
-    .bands_count = 3,
-    .bands =
-        {
-            {.start = 299999755, .end = 348000000, .power_limit = 20, .duty_cycle = 50},
-            {.start = 386999938, .end = 464000000, .power_limit = 20, .duty_cycle = 50},
-            {.start = 778999847, .end = 928000000, .power_limit = 20, .duty_cycle = 50},
-        },
-};
-
-typedef struct {
-    uint32_t frequency;
-    bool is_running;
-    uint8_t graph[GRAPH_WIDTH]; // 0..GRAPH_HEIGHT, scrolls left
-} SubGhzJammerModel;
-
-struct SubGhzJammer {
-    View* view;
-    SubGhzJammerCallback callback;
-    void* context;
-
-    SubGhzSetting* setting; // Read-Mode frequency list (owned by SubGhz app)
-    size_t freq_index; // index into the setting frequency list
-
-    const SubGhzDevice* device;
-    volatile bool tx_running; // read from the async-TX callback (ISR/timer context)
-    volatile bool async_level; // current OOK line state inside the callback
-    uint32_t async_rng; // xorshift state (no rand() — must stay ISR-safe)
-
-    FuriTimer* graph_timer;
-};
-
-/* Continuous async-TX yield callback.
- *
- * Runs in timer/ISR context, so it must stay lightweight: no logging, no
- * malloc, no locks. It keeps toggling the OOK data line forever (until
- * tx_running clears), which holds the CC1101 in TX the whole time — unlike the
- * old packet worker, which framed ≤60-byte packets and dropped to idle/RX in
- * between (the gaps that were observed on the spectrum).
- *
- * The async-TX middleware merges equal consecutive levels and only emits a
- * sample on a transition, so a constant level would loop forever — we must
- * alternate. Highs dominate (long carrier-on, short off) for a near-continuous,
- * high-duty jam; durations are slightly randomized to spread the energy. */
-static LevelDuration jammer_async_tx_yield(void* context) {
-    SubGhzJammer* instance = context;
-    if(!instance->tx_running) return level_duration_reset();
-
-    uint32_t x = instance->async_rng;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    instance->async_rng = x;
-
-    instance->async_level = !instance->async_level;
-    uint32_t duration = instance->async_level ? (400 + (x % 600)) : (20 + (x % 60));
-    return level_duration_make(instance->async_level, duration);
-}
-
-/* Bring the radio up on the given frequency and start continuous noise TX. */
-static void jammer_jam_start(SubGhzJammer* instance, uint32_t frequency) {
-    if(!instance->device) return;
-
-    subghz_devices_reset(instance->device);
-    subghz_devices_idle(instance->device);
-    subghz_devices_load_preset(instance->device, FuriHalSubGhzPresetOok650Async, NULL);
-    subghz_devices_set_frequency(instance->device, frequency);
-
-    instance->async_level = false;
-    instance->async_rng = (frequency ^ furi_get_tick()) | 1u; // xorshift seed, never 0
-    instance->tx_running = true;
-
-    if(!subghz_devices_start_async_tx(instance->device, jammer_async_tx_yield, instance)) {
-        instance->tx_running = false;
-        subghz_devices_idle(instance->device);
-        FURI_LOG_E(TAG, "start_async_tx failed");
-    } else {
-        FURI_LOG_I(TAG, "Jamming on %lu Hz", frequency);
-    }
-}
-
-static void jammer_jam_stop(SubGhzJammer* instance) {
-    if(!instance->device) return;
-    if(instance->tx_running) {
-        instance->tx_running = false; // callback yields reset on next call
-        subghz_devices_stop_async_tx(instance->device);
-    }
-    subghz_devices_idle(instance->device);
-}
-
-static void jammer_toggle(SubGhzJammer* instance) {
-    bool now_running;
-    uint32_t frequency;
-    with_view_model(
-        instance->view,
-        SubGhzJammerModel * model,
-        {
-            model->is_running = !model->is_running;
-            now_running = model->is_running;
-            frequency = model->frequency;
-        },
-        true);
-
-    if(now_running) {
-        jammer_jam_start(instance, frequency);
-    } else {
-        jammer_jam_stop(instance);
-    }
-}
-
-/* Step through the Read-Mode frequency list; restart TX live if jamming. */
-static void jammer_step_frequency(SubGhzJammer* instance, bool up) {
-    if(!instance->setting) return;
-    size_t count = subghz_setting_get_frequency_count(instance->setting);
-    if(count == 0) return;
-
-    if(up) {
-        instance->freq_index = (instance->freq_index + 1) % count;
-    } else {
-        instance->freq_index = (instance->freq_index + count - 1) % count;
+    const int inner = sx + 1;
+    const int span = sw - 2;
+    int last_x = -1;
+    for(uint16_t i = 0; i < model->steps; i++) {
+        const int x = inner + ((int)i * span) / (int)model->steps;
+        if(x == last_x) continue;
+        last_x = x;
+        canvas_draw_line(canvas, x, sy + sh - 2, x, sy + sh - 3);
     }
 
-    uint32_t frequency = subghz_setting_get_frequency(instance->setting, instance->freq_index);
-
-    with_view_model(
-        instance->view, SubGhzJammerModel * model, { model->frequency = frequency; }, true);
-
-    if(instance->tx_running) {
-        jammer_jam_stop(instance);
-        jammer_jam_start(instance, frequency);
+    if(model->running && model->step < model->steps) {
+        const int x = inner + ((int)model->step * span) / (int)model->steps;
+        canvas_draw_line(canvas, x, sy + 1, x, sy + sh - 2);
     }
-}
-
-static void jammer_graph_timer_callback(void* context) {
-    SubGhzJammer* instance = context;
-    with_view_model(
-        instance->view,
-        SubGhzJammerModel * model,
-        {
-            memmove(model->graph, model->graph + 1, GRAPH_WIDTH - 1);
-            /* Constant level representing the (fixed) TX power while jamming. */
-            model->graph[GRAPH_WIDTH - 1] = model->is_running ? GRAPH_HEIGHT : 0;
-        },
-        true);
 }
 
 static void subghz_jammer_draw_callback(Canvas* canvas, void* _model) {
     SubGhzJammerModel* model = _model;
+    char line[40];
+
     canvas_clear(canvas);
-
-    /* Title */
     canvas_set_color(canvas, ColorBlack);
-    canvas_set_font(canvas, FontPrimary);
-    canvas_draw_str_aligned(canvas, 64, 0, AlignCenter, AlignTop, "SubGhz Jammer");
-    canvas_draw_line(canvas, 0, 11, 127, 11);
 
-    /* Current frequency */
-    char freq_str[24];
-    snprintf(
-        freq_str,
-        sizeof(freq_str),
-        "%lu.%02lu MHz",
-        model->frequency / 1000000,
-        (model->frequency % 1000000) / 10000);
-    canvas_set_font(canvas, FontPrimary);
-    canvas_draw_str_aligned(canvas, 64, 14, AlignCenter, AlignTop, freq_str);
-
-    /* Decorative activity graph */
-    canvas_draw_line(canvas, 0, GRAPH_BOTTOM, 127, GRAPH_BOTTOM);
-    for(int x = 0; x < GRAPH_WIDTH; x++) {
-        int h = model->graph[x];
-        if(h > 0) {
-            if(h > GRAPH_HEIGHT) h = GRAPH_HEIGHT;
-            canvas_draw_line(canvas, x, GRAPH_BOTTOM - h, x, GRAPH_BOTTOM);
-        }
+    if(!model->radio_ok) {
+        canvas_set_font(canvas, FontPrimary);
+        canvas_draw_str_aligned(canvas, 64, 20, AlignCenter, AlignCenter, "No radio");
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(
+            canvas,
+            64,
+            34,
+            AlignCenter,
+            AlignCenter,
+            model->notice[0] ? model->notice : "Sub-GHz module absent");
+        canvas_draw_str_aligned(canvas, 64, 48, AlignCenter, AlignCenter, "Back: exit");
+        return;
     }
 
-    /* Bottom bar: real Flipper UI buttons (Left/Right = MHz, OK = Start/Stop) */
-    elements_button_left(canvas, "-");
-    elements_button_right(canvas, "+");
-    elements_button_center(canvas, model->is_running ? "Stop" : "Start");
+    /* Row 0: band left, strategy badge right (filled while transmitting). */
+    canvas_set_font(canvas, FontSecondary);
+    canvas_draw_str_aligned(canvas, 0, 1, AlignLeft, AlignTop, model->band_label);
+
+    const int bw = canvas_string_width(canvas, model->strategy_label) + 7;
+    const int bx = 127 - bw;
+    if(model->running) {
+        canvas_draw_box(canvas, bx, 0, bw, 11);
+        canvas_set_color(canvas, ColorWhite);
+        canvas_draw_str_aligned(
+            canvas, bx + bw / 2, 1, AlignCenter, AlignTop, model->strategy_label);
+        canvas_set_color(canvas, ColorBlack);
+    } else {
+        canvas_draw_rframe(canvas, bx, 0, bw, 11, 2);
+        canvas_draw_str_aligned(
+            canvas, bx + bw / 2, 1, AlignCenter, AlignTop, model->strategy_label);
+    }
+
+    /* Row 12: live frequency (the channel actually driven) and plan position. */
+    canvas_set_font(canvas, FontPrimary);
+    snprintf(
+        line,
+        sizeof(line),
+        "%lu.%03lu",
+        (unsigned long)(model->frequency / 1000000),
+        (unsigned long)((model->frequency % 1000000) / 1000));
+    canvas_draw_str_aligned(canvas, 0, 12, AlignLeft, AlignTop, line);
+
+    canvas_set_font(canvas, FontSecondary);
+    snprintf(line, sizeof(line), "%u/%u", model->step + 1u, model->steps);
+    canvas_draw_str_aligned(canvas, 127, 12, AlignRight, AlignTop, line);
+
+    /* Row 24: selected power (left) and the reach that power buys (right), or
+     * the refusal text when the radio cannot run the selected config. */
+    if(model->notice[0] && !model->running) {
+        canvas_draw_str_aligned(canvas, 64, 24, AlignCenter, AlignTop, model->notice);
+    } else {
+        canvas_draw_str_aligned(canvas, 0, 24, AlignLeft, AlignTop, model->power_label);
+        canvas_draw_str_aligned(canvas, 127, 24, AlignRight, AlignTop, model->reach_label);
+    }
+
+    subghz_jammer_draw_plan(canvas, model);
+
+    /* Row 42: runtime counters and the measured hop rate, or the control hint
+     * while idle. The plan track owns rows 32..40, so the counters sit below. */
+    if(model->running) {
+        const unsigned long secs = model->elapsed_ms / 1000UL;
+        snprintf(
+            line,
+            sizeof(line),
+            "%02lu:%02lu %u/s %luswp",
+            secs / 60UL,
+            secs % 60UL,
+            model->hops_per_sec,
+            (unsigned long)model->sweeps);
+        canvas_draw_str_aligned(canvas, 64, 42, AlignCenter, AlignTop, line);
+    } else {
+        canvas_draw_str_aligned(canvas, 64, 42, AlignCenter, AlignTop, "Up/Down: strategy");
+    }
+
+    elements_button_left(canvas, "Band");
+    elements_button_right(canvas, "Pwr");
+    elements_button_center(canvas, model->running ? "Stop" : "Start");
 }
 
 static bool subghz_jammer_input_callback(InputEvent* event, void* context) {
@@ -209,137 +129,35 @@ static bool subghz_jammer_input_callback(InputEvent* event, void* context) {
 
     switch(event->key) {
     case InputKeyBack:
-        if(instance->callback) {
-            instance->callback(SubGhzCustomEventViewReceiverBack, instance->context);
-        }
+        subghz_jammer_back(instance);
         return true;
     case InputKeyOk:
-        jammer_toggle(instance);
+        subghz_jammer_toggle(instance);
+        return true;
+    case InputKeyLeft:
+        subghz_jammer_next_band(instance);
+        return true;
+    case InputKeyRight:
+        subghz_jammer_next_power(instance);
         return true;
     case InputKeyUp:
-        /* "-" : step down the frequency list */
-        jammer_step_frequency(instance, false);
-        return true;
     case InputKeyDown:
-        /* "+" : step up the frequency list */
-        jammer_step_frequency(instance, true);
+        subghz_jammer_next_strategy(instance);
         return true;
     default:
         return false;
     }
 }
 
-SubGhzJammer* subghz_jammer_alloc(void) {
-    SubGhzJammer* instance = malloc(sizeof(SubGhzJammer));
-
-    instance->view = view_alloc();
-    view_allocate_model(instance->view, ViewModelTypeLocking, sizeof(SubGhzJammerModel));
-    view_set_context(instance->view, instance);
-    view_set_draw_callback(instance->view, subghz_jammer_draw_callback);
-    view_set_input_callback(instance->view, subghz_jammer_input_callback);
-
-    with_view_model(
-        instance->view,
-        SubGhzJammerModel * model,
-        {
-            model->frequency = 433920000;
-            model->is_running = false;
-            memset(model->graph, 0, sizeof(model->graph));
-        },
-        true);
-
-    instance->callback = NULL;
-    instance->context = NULL;
-    instance->setting = NULL;
-    instance->freq_index = 0;
-    instance->device = NULL;
-    instance->tx_running = false;
-    instance->async_level = false;
-    instance->async_rng = 1u;
-    instance->graph_timer =
-        furi_timer_alloc(jammer_graph_timer_callback, FuriTimerTypePeriodic, instance);
-
-    return instance;
+View* subghz_jammer_view_alloc(void) {
+    View* view = view_alloc();
+    view_allocate_model(view, ViewModelTypeLocking, sizeof(SubGhzJammerModel));
+    view_set_draw_callback(view, subghz_jammer_draw_callback);
+    view_set_input_callback(view, subghz_jammer_input_callback);
+    return view;
 }
 
-void subghz_jammer_free(SubGhzJammer* instance) {
-    furi_assert(instance);
-
-    subghz_jammer_stop(instance);
-    furi_timer_free(instance->graph_timer);
-    view_free(instance->view);
-    free(instance);
-}
-
-View* subghz_jammer_get_view(SubGhzJammer* instance) {
-    furi_assert(instance);
-    return instance->view;
-}
-
-void subghz_jammer_set_callback(
-    SubGhzJammer* instance,
-    SubGhzJammerCallback callback,
-    void* context) {
-    furi_assert(instance);
-    instance->callback = callback;
-    instance->context = context;
-}
-
-void subghz_jammer_set_setting(SubGhzJammer* instance, SubGhzSetting* setting) {
-    furi_assert(instance);
-    instance->setting = setting;
-}
-
-void subghz_jammer_start(SubGhzJammer* instance) {
-    furi_assert(instance);
-
-    furi_hal_region_set(&jammer_unlocked_region);
-
-    /* Devices already initialized by SubGhz app's subghz_txrx_alloc(). */
-    instance->device = subghz_devices_get_by_name("cc1101_int");
-    if(!instance->device) {
-        FURI_LOG_E(TAG, "Failed to get radio device");
-        return;
-    }
-
-    /* Pick the default Read-Mode frequency as the starting point. */
-    uint32_t frequency = 433920000;
-    if(instance->setting) {
-        size_t count = subghz_setting_get_frequency_count(instance->setting);
-        if(count > 0) {
-            instance->freq_index = subghz_setting_get_frequency_default_index(instance->setting);
-            if(instance->freq_index >= count) instance->freq_index = 0;
-            frequency = subghz_setting_get_frequency(instance->setting, instance->freq_index);
-        }
-    }
-
-    with_view_model(
-        instance->view,
-        SubGhzJammerModel * model,
-        {
-            model->frequency = frequency;
-            model->is_running = false;
-            memset(model->graph, 0, sizeof(model->graph));
-        },
-        true);
-
-    /* Graph animates the whole time the scene is open; jamming starts on OK. */
-    furi_timer_start(instance->graph_timer, furi_ms_to_ticks(GRAPH_TICK_MS));
-}
-
-void subghz_jammer_stop(SubGhzJammer* instance) {
-    furi_assert(instance);
-
-    furi_timer_stop(instance->graph_timer);
-    jammer_jam_stop(instance);
-
-    if(instance->device) {
-        subghz_devices_idle(instance->device);
-        instance->device = NULL;
-    }
-
-    with_view_model(
-        instance->view, SubGhzJammerModel * model, { model->is_running = false; }, true);
-
-    FURI_LOG_I(TAG, "Jammer stopped");
+void subghz_jammer_view_free(View* view) {
+    furi_assert(view);
+    view_free(view);
 }

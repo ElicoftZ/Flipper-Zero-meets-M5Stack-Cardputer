@@ -20,9 +20,12 @@
 #include "ctap/dispatch.h"
 #include "ctap/policy.h"
 #include "zerofido_app_i.h"
+#include "zerofido_cbor.h"
 #include "zerofido_runtime_config.h"
 #include "zerofido_telemetry.h"
 #include "zerofido_usb_diagnostics.h"
+
+#include <string.h>
 
 #if ZF_RELEASE_DIAGNOSTICS || ZF_USB_DIAGNOSTICS
 #define ZF_CTAP_LOG_TAG "ZeroFIDO:CTAP"
@@ -65,14 +68,26 @@ static const char *zf_ctap_status_name(uint8_t status) {
         return "CBOR";
     case ZF_CTAP_ERR_MISSING_PARAMETER:
         return "MISS";
+    case ZF_CTAP_ERR_LIMIT_EXCEEDED:
+        return "LIMIT";
+    case ZF_CTAP_ERR_UNSUPPORTED_EXTENSION:
+        return "EXT";
     case ZF_CTAP_ERR_CREDENTIAL_EXCLUDED:
         return "EXCL";
+    case ZF_CTAP_ERR_PROCESSING:
+        return "PROC";
+    case ZF_CTAP_ERR_INVALID_CREDENTIAL:
+        return "ICRED";
     case ZF_CTAP_ERR_UNSUPPORTED_ALGORITHM:
         return "ALG";
     case ZF_CTAP_ERR_OPERATION_DENIED:
         return "DENY";
     case ZF_CTAP_ERR_KEY_STORE_FULL:
         return "FULL";
+    case ZF_CTAP_ERR_NOT_BUSY:
+        return "NBUSY";
+    case ZF_CTAP_ERR_NO_OPERATION_PENDING:
+        return "NOPEND";
     case ZF_CTAP_ERR_UNSUPPORTED_OPTION:
         return "UOPT";
     case ZF_CTAP_ERR_INVALID_OPTION:
@@ -101,8 +116,20 @@ static const char *zf_ctap_status_name(uint8_t status) {
         return "PPOL";
     case ZF_CTAP_ERR_PIN_TOKEN_EXPIRED:
         return "PTOK";
+    case ZF_CTAP_ERR_REQUEST_TOO_LARGE:
+        return "BIG";
+    case ZF_CTAP_ERR_ACTION_TIMEOUT:
+        return "ATIME";
+    case ZF_CTAP_ERR_UP_REQUIRED:
+        return "UPREQ";
+    case ZF_CTAP_ERR_UV_BLOCKED:
+        return "UVBLK";
+    case ZF_CTAP_ERR_INTEGRITY_FAILURE:
+        return "INTEG";
     case ZF_CTAP_ERR_INVALID_SUBCOMMAND:
         return "SUB";
+    case ZF_CTAP_ERR_UV_INVALID:
+        return "UVINV";
     case ZF_CTAP_ERR_UNAUTHORIZED_PERMISSION:
         return "UPERM";
     case ZF_CTAP_ERR_OTHER:
@@ -155,27 +182,48 @@ static void zf_ctap_usb_note_result(ZerofidoApp *app, uint8_t cmd, uint8_t statu
 #endif
 
 /*
+ * Command parsers skip unknown fields, so validate the whole request body once
+ * at the top of the layer. This rejects non-canonical CBOR (non-minimal lengths,
+ * invalid UTF-8 text) and trailing bytes even when the field is not inspected,
+ * which is what CTAP's canonical-CBOR requirement asks for. Commands with an
+ * empty-payload rule keep their own INVALID_LENGTH response.
+ */
+static bool zf_ctap_command_has_cbor_body(uint8_t cmd) {
+    return cmd == ZfCtapeCmdMakeCredential || cmd == ZfCtapeCmdGetAssertion ||
+           cmd == ZfCtapeCmdClientPin;
+}
+
+static bool zf_ctap_body_is_canonical(const uint8_t *body, size_t body_len) {
+    ZfCborCursor cursor;
+
+    zf_cbor_cursor_init(&cursor, body, body_len);
+    return zf_cbor_skip(&cursor) && cursor.ptr == cursor.end;
+}
+
+/*
  * CTAP2 transport entry point. The incoming buffer is the CTAP command byte
  * followed by the command-specific CBOR body; the outgoing buffer always starts
  * with one CTAP status byte followed by the response body on success.
  *
  * Runtime capability/profile checks happen before command dispatch so disabled
- * commands fail without entering stateful handlers. On error, any response body
- * already written by a lower layer is intentionally discarded.
+ * commands fail without entering stateful handlers. On error the response body is
+ * cleared: transports must only send the status byte, and stale bytes from an
+ * earlier response can never leak out if a length calculation drifts.
  */
 size_t zerofido_handle_ctap2(ZerofidoApp *app, ZfTransportSessionId session_id,
                              const uint8_t *request, size_t request_len, uint8_t *response,
                              size_t response_capacity) {
     uint8_t status = ZF_CTAP_ERR_INVALID_COMMAND;
     size_t body_len = 0;
-    size_t body_capacity = response_capacity - 1;
+    size_t body_capacity = 0;
     ZfResolvedCapabilities capabilities;
-    uint8_t cmd = 0U;
+    uint8_t cmd = 0;
 
-    if (request_len == 0 || response_capacity <= 1) {
+    if (!request || !response || request_len == 0 || response_capacity < 1) {
         return 0;
     }
 
+    body_capacity = response_capacity - 1;
     cmd = request[0];
     ZF_CTAP_DIAG("start cmd=%s len=%u", zf_ctap_command_name(cmd), (unsigned)request_len);
 #if ZF_USB_DIAGNOSTICS
@@ -186,22 +234,25 @@ size_t zerofido_handle_ctap2(ZerofidoApp *app, ZfTransportSessionId session_id,
 #endif
     zf_runtime_get_effective_capabilities(app, &capabilities);
     if (!zf_runtime_ctap_command_enabled(app, cmd)) {
-        response[0] = ZF_CTAP_ERR_INVALID_COMMAND;
-        zf_ctap_note_result(app, cmd, ZF_CTAP_ERR_INVALID_COMMAND, 0U);
-#if ZF_USB_DIAGNOSTICS
-        zf_ctap_usb_note_result(app, cmd, ZF_CTAP_ERR_INVALID_COMMAND, 0U);
-#endif
-        return 1;
+        status = ZF_CTAP_ERR_INVALID_COMMAND;
+    } else if (request_len - 1U > ZF_MAX_MSG_SIZE) {
+        status = ZF_CTAP_ERR_REQUEST_TOO_LARGE;
+    } else if (request_len > 1U && zf_ctap_command_has_cbor_body(cmd) &&
+               !zf_ctap_body_is_canonical(request + 1, request_len - 1)) {
+        status = ZF_CTAP_ERR_INVALID_CBOR;
+    } else {
+        ZF_CTAP_DIAG("dispatch cmd=%s", zf_ctap_command_name(cmd));
+        zf_telemetry_log("ctap dispatch before");
+        status = zf_ctap_dispatch_command(app, &capabilities, session_id, cmd, request + 1,
+                                          request_len - 1, response + 1, body_capacity, &body_len);
+        zf_telemetry_log("ctap dispatch after");
     }
-
-    ZF_CTAP_DIAG("dispatch cmd=%s", zf_ctap_command_name(cmd));
-    zf_telemetry_log("ctap dispatch before");
-    status = zf_ctap_dispatch_command(app, &capabilities, session_id, cmd, request + 1,
-                                      request_len - 1, response + 1, body_capacity, &body_len);
-    zf_telemetry_log("ctap dispatch after");
 
     if (status != ZF_CTAP_SUCCESS) {
         body_len = 0;
+        if (body_capacity > 0U) {
+            memset(response + 1, 0, body_capacity);
+        }
     }
 
     response[0] = status;

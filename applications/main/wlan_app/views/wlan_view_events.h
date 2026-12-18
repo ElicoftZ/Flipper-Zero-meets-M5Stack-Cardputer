@@ -60,4 +60,6 @@ typedef enum {
     WlanAppCustomEventUpdateSdStart = 200,
     WlanAppCustomEventUpdateSdCancel = 201,
     WlanAppCustomEventUpdateSdFinished = 202,
+
+    WlanAppCustomEventWardriveStop = 210,
 } WlanAppCustomEvent;

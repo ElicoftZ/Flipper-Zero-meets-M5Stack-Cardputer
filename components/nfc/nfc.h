@@ -119,6 +119,10 @@ typedef enum {
     NfcErrorTimeout, /**< Operation is taking too long (e.g. card does not respond). */
     NfcErrorIncompleteFrame, /**< An incomplete data frame has been received. */
     NfcErrorDataFormat, /**< Data has not been parsed due to wrong/unknown format. */
+    /** The front-end itself did not answer (bus error, no oscillator, NACK).
+     * Distinct from NfcErrorTimeout on purpose: "the card said nothing" and
+     * "the reader said nothing" have different fixes. */
+    NfcErrorCommunication,
 } NfcError;
 
 /**

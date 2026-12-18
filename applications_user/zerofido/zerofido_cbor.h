@@ -36,6 +36,12 @@ typedef struct {
  * Minimal definite-length CBOR encoder/decoder for CTAP payloads. It rejects
  * malformed input by returning false and never allocates; callers enforce each
  * command's map keys and semantic constraints.
+ *
+ * Decoding enforces CTAP canonical CBOR: minimal additional-information lengths
+ * for integers and container counts, valid UTF-8 text, and container counts that
+ * fit in the remaining buffer. Unknown fields may be skipped with zf_cbor_skip,
+ * which applies the same canonical rules instead of relying on the caller to
+ * re-parse them.
  */
 #if defined(ZF_CBOR_IMPLEMENTATION)
 bool zf_cbor_encoder_init(ZfCborEncoder *enc, uint8_t *buf, size_t capacity);

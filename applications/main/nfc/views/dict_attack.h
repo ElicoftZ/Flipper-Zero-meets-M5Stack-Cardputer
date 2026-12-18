@@ -47,6 +47,14 @@ void dict_attack_set_total_dict_keys(DictAttack* instance, size_t dict_keys_tota
 
 void dict_attack_set_current_dict_key(DictAttack* instance, size_t cur_key_num);
 
+void dict_attack_set_starting(DictAttack* instance, bool starting);
+
+void dict_attack_set_load_time(DictAttack* instance, uint32_t load_ms);
+
+void dict_attack_set_pass(DictAttack* instance, uint8_t pass, uint8_t pass_max);
+
+void dict_attack_set_retry(DictAttack* instance, uint8_t count, uint8_t max);
+
 void dict_attack_set_key_attack(DictAttack* instance, uint8_t sector);
 
 void dict_attack_reset_key_attack(DictAttack* instance);

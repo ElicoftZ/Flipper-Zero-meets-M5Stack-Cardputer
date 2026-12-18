@@ -34,7 +34,19 @@ void furi_event_loop_init_tick(FuriEventLoop* instance) {
 
 void furi_event_loop_process_tick(FuriEventLoop* instance) {
     if(instance->tick.callback && furi_event_loop_tick_is_expired(instance)) {
-        instance->tick.prev_time += instance->tick.interval;
+        /* Skip to the next future period instead of stepping one interval per
+         * pass. When the loop or a tick callback was stalled for longer than
+         * an interval (a slow callback, or the CPU halted in light sleep on a
+         * build with tickless idle), prev_time is many intervals behind and a
+         * single step per pass replays the whole backlog one callback at a
+         * time. Each replay is a full scene tick and a repaint, so the device
+         * appears frozen for seconds after a long sleep before it settles.
+         * missed * interval <= elapsed, so this cannot overflow. */
+        const uint32_t elapsed = xTaskGetTickCount() - instance->tick.prev_time;
+        const uint32_t missed = elapsed / instance->tick.interval;
+
+        instance->tick.prev_time += (missed ? missed : 1U) * instance->tick.interval;
+
         instance->tick.callback(instance->tick.callback_context);
     }
 }

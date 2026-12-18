@@ -39,6 +39,14 @@ MfClassicPoller* mf_classic_poller_alloc(Iso14443_3aPoller* iso14443_3a_poller) 
     instance->rx_encrypted_buffer = bit_buffer_alloc(MF_CLASSIC_MAX_BUFF_SIZE);
     instance->current_type_check = MfClassicType4k;
     instance->card_state = MfClassicCardStateLost;
+    /* A dirty malloc would start the wake budget half spent and a card that is
+     * present could be reported lost on its first miss. */
+    instance->wake_retry_count = 0;
+    instance->card_halted = false;
+    /* The first PollerReady dispatches through this index before any handler
+     * has run. A dirty malloc would call through a garbage state, so start at
+     * the state that only names the card type. */
+    instance->state = MfClassicPollerStateDetectType;
 
     instance->mfc_event.data = &instance->mfc_event_data;
 
@@ -99,6 +107,8 @@ static NfcCommand mf_classic_poller_handle_data_update(MfClassicPoller* instance
     data_update->backdoor = instance->mode_ctx.dict_attack_ctx.backdoor;
     data_update->nested_target_key = instance->mode_ctx.dict_attack_ctx.nested_target_key;
     data_update->msb_count = instance->mode_ctx.dict_attack_ctx.msb_count;
+    data_update->retry_count = instance->mode_ctx.dict_attack_ctx.retry_count;
+    data_update->retry_max = MF_CLASSIC_BLOCK_RETRY_MAX;
     instance->mfc_event.type = MfClassicPollerEventTypeDataUpdate;
     return instance->callback(instance->general_event, instance->context);
 }
@@ -825,6 +835,7 @@ NfcCommand mf_classic_poller_handler_next_sector(MfClassicPoller* instance) {
     MfClassicPollerDictAttackContext* dict_attack_ctx = &instance->mode_ctx.dict_attack_ctx;
 
     dict_attack_ctx->current_sector++;
+    dict_attack_ctx->retry_count = 0;
 
     if(dict_attack_ctx->current_sector == instance->sectors_total) {
         instance->state = MfClassicPollerStateSuccess;
@@ -865,8 +876,12 @@ NfcCommand mf_classic_poller_handler_read_sector(MfClassicPoller* instance) {
                 NULL,
                 false);
             if(error != MfClassicErrorNone) {
-                instance->state = MfClassicPollerStateNextSector;
-                FURI_LOG_W(TAG, "Failed to re-auth. Go to next sector");
+                FURI_LOG_W(
+                    TAG,
+                    "S%02d B%02d re-auth FAIL (err=%d)",
+                    dict_attack_ctx->current_sector,
+                    block_num,
+                    error);
                 break;
             }
         }
@@ -888,6 +903,21 @@ NfcCommand mf_classic_poller_handler_read_sector(MfClassicPoller* instance) {
             }
         }
     } while(false);
+
+    /* A miss while the card still answers is transient. Retry the same block,
+     * counted, instead of dropping the rest of the sector on it; the block is
+     * only given up once the budget is spent, and the loop cannot spin because
+     * current_block advances on every exhausted or successful attempt. */
+    if(!mf_classic_is_block_read(instance->data, block_num) &&
+       (dict_attack_ctx->retry_count < MF_CLASSIC_BLOCK_RETRY_MAX)) {
+        dict_attack_ctx->retry_count++;
+        FURI_LOG_W(TAG, "S%02d B%02d retry %d/%d",
+            dict_attack_ctx->current_sector, block_num,
+            dict_attack_ctx->retry_count, MF_CLASSIC_BLOCK_RETRY_MAX);
+        mf_classic_poller_handle_data_update(instance);
+        return command;
+    }
+    dict_attack_ctx->retry_count = 0;
 
     uint8_t sec_tr_block_num =
         mf_classic_get_sector_trailer_num_by_sector(dict_attack_ctx->current_sector);
@@ -1060,7 +1090,12 @@ NfcCommand mf_classic_poller_handler_key_reuse_read_sector(MfClassicPoller* inst
                 NULL,
                 false);
             if(error != MfClassicErrorNone) {
-                instance->state = MfClassicPollerStateKeyReuseStart;
+                FURI_LOG_W(
+                    TAG,
+                    "S%02d B%02d reuse re-auth FAIL (err=%d)",
+                    dict_attack_ctx->reuse_key_sector,
+                    block_num,
+                    error);
                 break;
             }
         }
@@ -1082,6 +1117,20 @@ NfcCommand mf_classic_poller_handler_key_reuse_read_sector(MfClassicPoller* inst
             }
         }
     } while(false);
+
+    /* Same rule as the dictionary phase: one transient miss on a card that still
+     * answers re-tries the block instead of ending the reuse pass. */
+    if(!mf_classic_is_block_read(instance->data, block_num) &&
+       (dict_attack_ctx->retry_count < MF_CLASSIC_BLOCK_RETRY_MAX)) {
+        dict_attack_ctx->retry_count++;
+        FURI_LOG_W(TAG, "S%02d B%02d reuse retry %d/%d",
+            dict_attack_ctx->reuse_key_sector, block_num,
+            dict_attack_ctx->retry_count, MF_CLASSIC_BLOCK_RETRY_MAX);
+        instance->state = MfClassicPollerStateKeyReuseReadSector;
+        mf_classic_poller_handle_data_update(instance);
+        return command;
+    }
+    dict_attack_ctx->retry_count = 0;
 
     uint16_t sec_tr_block_num =
         mf_classic_get_sector_trailer_num_by_sector(dict_attack_ctx->reuse_key_sector);
@@ -2009,6 +2058,33 @@ NfcCommand mf_classic_poller_handler_nested_controller(MfClassicPoller* instance
         bool is_last_iter_for_hard_key =
             ((!is_weak) && ((dict_attack_ctx->nested_target_key % 8) == 7));
         if(initial_dict_attack_iter) {
+            /* The nested search needs a rewindable copy of each source
+             * dictionary. Those copies used to be made on every entry to the
+             * dictionary-attack scene, which put two whole-file copies (the
+             * system dictionary alone is 40-70 KB) between the user's press
+             * and the first frame. They are only read from here on, so create
+             * them at the point where they are opened. */
+            Storage* storage = furi_record_open(RECORD_STORAGE);
+            if(keys_dict_check_presence(MF_CLASSIC_NESTED_SYSTEM_DICT_PATH)) {
+                storage_common_remove(storage, MF_CLASSIC_NESTED_SYSTEM_DICT_PATH);
+            }
+            if(keys_dict_check_presence(NFC_ASSETS_FOLDER "/mf_classic_dict.nfc")) {
+                storage_common_copy(
+                    storage,
+                    NFC_ASSETS_FOLDER "/mf_classic_dict.nfc",
+                    MF_CLASSIC_NESTED_SYSTEM_DICT_PATH);
+            }
+            if(keys_dict_check_presence(MF_CLASSIC_NESTED_USER_DICT_PATH)) {
+                storage_common_remove(storage, MF_CLASSIC_NESTED_USER_DICT_PATH);
+            }
+            if(keys_dict_check_presence(NFC_ASSETS_FOLDER "/mf_classic_dict_user.nfc")) {
+                storage_common_copy(
+                    storage,
+                    NFC_ASSETS_FOLDER "/mf_classic_dict_user.nfc",
+                    MF_CLASSIC_NESTED_USER_DICT_PATH);
+            }
+            furi_record_close(RECORD_STORAGE);
+
             // Initialize dictionaries
             // Note: System dict should always exist
             dict_attack_ctx->mf_classic_system_dict =
@@ -2293,6 +2369,35 @@ static const MfClassicPollerReadHandler
         [MfClassicPollerStateFail] = mf_classic_poller_handler_fail,
 };
 
+/* Wake a PICC that is still on the coil, then let the caller resume the phase it
+ * was in.
+ *
+ * A PICC that answered a moment ago misses the next activation because this
+ * poller halted it: at the end of a sector, after a refused key, or when a block
+ * exchange failed. That card is in HALT, and HALT answers neither REQA nor the
+ * HLTA that opens an activation - only the WUPA that follows it brings the card
+ * back. The 3A poller owns exactly that sequence (activate() starts with WUPA
+ * once its halted flag is set), so this only asks for a fresh activation; no
+ * frame is built here.
+ *
+ * One front end cannot send that WUPA: the PN532 short-frame primitive ignores
+ * the frame type and always runs an InListPassiveTarget (a REQA), and the HLTA
+ * this stack sends is relayed as an InRelease, so the card stays in HALT and no
+ * frame reaches it again while the carrier is up. Its power has to be cycled
+ * for the PICC to come back in IDLE. NfcCommandReset asks the worker for that
+ * cycle (field off, 100 ms, field on); the next Ready starts a plain activation
+ * that now finds the card again. */
+static NfcCommand mf_classic_poller_wake_card(MfClassicPoller* instance) {
+    if(mf_classic_poller_has_native_auth()) {
+        return NfcCommandReset;
+    }
+
+    /* The 3A poller re-activates on the next tick and its halted flag selects
+     * the WUPA-first sequence. Keep the FSM state so the same phase resumes. */
+    instance->iso14443_3a_poller->state = Iso14443_3aPollerStateIdle;
+    return NfcCommandContinue;
+}
+
 NfcCommand mf_classic_poller_run(NfcGenericEvent event, void* context) {
     furi_assert(event.event_data);
     furi_assert(event.protocol == NfcProtocolIso14443_3a);
@@ -2303,17 +2408,61 @@ NfcCommand mf_classic_poller_run(NfcGenericEvent event, void* context) {
     NfcCommand command = NfcCommandContinue;
 
     if(iso14443_3a_event->type == Iso14443_3aPollerEventTypeReady) {
-        if(instance->card_state == MfClassicCardStateLost) {
-            instance->card_state = MfClassicCardStateDetected;
-            instance->mfc_event.type = MfClassicPollerEventTypeCardDetected;
-            instance->callback(instance->general_event, instance->context);
+        if(instance->card_halted) {
+            /* This Ready is the 3A poller's stale Activated state: the PICC
+             * was halted by this poller and the front end cannot send the WUPA
+             * that would wake it. Cycle the field - the only wake there - and
+             * resume the same phase on the next Ready. Nothing is dispatched
+             * here, so the phase state stays untouched. */
+            instance->card_halted = false;
+            command = NfcCommandReset;
+        } else {
+            if(instance->card_state == MfClassicCardStateLost) {
+                instance->card_state = MfClassicCardStateDetected;
+                instance->mfc_event.type = MfClassicPollerEventTypeCardDetected;
+                instance->callback(instance->general_event, instance->context);
+            }
+            /* The PICC answered: the wake budget is whole again. */
+            instance->wake_retry_count = 0;
+            command = mf_classic_poller_dict_attack_handler[instance->state](instance);
         }
-        command = mf_classic_poller_dict_attack_handler[instance->state](instance);
     } else if(iso14443_3a_event->type == Iso14443_3aPollerEventTypeError) {
+        /* A failed activation mid-attack is usually the card HALTing itself
+         * after a refused attempt or after a sector was closed, not the card
+         * leaving the coil. Wake it and resume the same phase; only a card that
+         * stays silent through the whole wake budget is gone. The budget lives
+         * in wake_retry_count and is bounded because every wake costs a real
+         * activation, so this can neither spin nor end a crack that is
+         * progressing. */
         if(instance->card_state == MfClassicCardStateDetected) {
-            instance->card_state = MfClassicCardStateLost;
-            instance->mfc_event.type = MfClassicPollerEventTypeCardLost;
-            command = instance->callback(instance->general_event, instance->context);
+            /* Whatever was pending is settled on this path: the field cycle
+             * below is the same wake the flag would have asked for. */
+            instance->card_halted = false;
+            if(instance->state == MfClassicPollerStateDetectType) {
+                /* No phase to resume: the attack never started, so the card
+                 * really is absent and the caller has to be told. */
+                instance->card_state = MfClassicCardStateLost;
+                instance->mfc_event.type = MfClassicPollerEventTypeCardLost;
+                command = instance->callback(instance->general_event, instance->context);
+            } else if(instance->wake_retry_count < MF_CLASSIC_WAKE_RETRY_MAX) {
+                instance->wake_retry_count++;
+                FURI_LOG_W(
+                    TAG,
+                    "Activation miss %u/%u in state %u, waking PICC",
+                    instance->wake_retry_count,
+                    MF_CLASSIC_WAKE_RETRY_MAX,
+                    instance->state);
+                command = mf_classic_poller_wake_card(instance);
+            } else {
+                /* The wake attempts failed too: the card has left the coil. */
+                FURI_LOG_W(
+                    TAG,
+                    "No answer after %u wake attempts, card lost",
+                    instance->wake_retry_count);
+                instance->card_state = MfClassicCardStateLost;
+                instance->mfc_event.type = MfClassicPollerEventTypeCardLost;
+                command = instance->callback(instance->general_event, instance->context);
+            }
         }
     }
 

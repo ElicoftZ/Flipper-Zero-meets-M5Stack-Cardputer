@@ -1,4 +1,7 @@
 #include "../ble_spam_app.h"
+#include "../ble_spam_hal.h"
+#include <esp_log.h>
+#include <esp_timer.h>
 
 static const char* attack_names[] = {
     [BleSpamAttackAppleDevice] = "Apple Device Popup",
@@ -12,6 +15,7 @@ static const char* attack_names[] = {
     [BleSpamAttackPairSpam] = "Pair Spam",
     [BleSpamAttackPairSpamRickroll] = "Pair Spam (Rickroll)",
     [BleSpamAttackPairSpamCustom] = "Pair Spam (Custom)",
+    [BleSpamAttackGoogleSink] = "Google Sink",
     [BleSpamAttackKitchenSink] = "Kitchen Sink (all)",
     [BleSpamAttackAppleSink] = "Apple All-In-One",
 };
@@ -23,6 +27,25 @@ static void spam_menu_callback(void* context, uint32_t index) {
 
 void ble_spam_scene_spam_menu_on_enter(void* context) {
     BleSpamApp* app = context;
+
+    /* Pay the one-time controller + NimBLE host bring-up here instead of on the
+     * first attack: this screen is the only step between the user and "Start",
+     * and the list takes a moment to read, so the ~tens of milliseconds of
+     * stack init and the 20 ms first advertising event stay off the
+     * press-to-first-packet path. Exactly once per app run: the stack leaks
+     * ~13-20 KB per init/deinit cycle on this no-PSRAM build, so bouncing in
+     * and out of this menu must not cycle it. A failure is not reported here
+     * (the menu still works, the attack start retries and reports on screen). */
+    if(!app->hal_prewarmed) {
+        app->hal_prewarmed = true;
+        uint32_t t0 = (uint32_t)esp_timer_get_time();
+        if(ble_spam_hal_prewarm()) {
+            ESP_LOGI(
+                "BleSpam",
+                "Radio prewarmed in %lums",
+                (unsigned long)(((uint32_t)esp_timer_get_time() - t0) / 1000));
+        }
+    }
 
     // Kitchen Sink hits every brand, so it goes first as the default pick.
     submenu_add_item(

@@ -31,14 +31,22 @@
 /* Unwraps a credential private key with the device unique key and caller-owned IV. */
 static bool zf_unwrap_private_key(const ZfCredentialRecord *record,
                                   uint8_t private_key[ZF_PRIVATE_KEY_LEN]) {
-    if (!record || !private_key ||
+    bool ok = false;
+
+    if (!record || !private_key) {
+        return false;
+    }
+    if (!zf_crypto_ensure_store_key() ||
         !furi_hal_crypto_enclave_load_key(ZF_UNIQUE_KEY_SLOT, record->private_iv)) {
         return false;
     }
 
-    bool ok = furi_hal_crypto_decrypt(record->private_wrapped, private_key,
-                                      sizeof(record->private_wrapped));
+    ok = furi_hal_crypto_decrypt(record->private_wrapped, private_key,
+                                 sizeof(record->private_wrapped));
     furi_hal_crypto_enclave_unload_key(ZF_UNIQUE_KEY_SLOT);
+    if (!ok) {
+        zf_crypto_secure_zero(private_key, ZF_PRIVATE_KEY_LEN);
+    }
     return ok;
 }
 
@@ -164,8 +172,12 @@ bool zf_crypto_ecdh_shared_secret(const ZfP256KeyAgreementKey *key,
                                   const uint8_t peer_y[ZF_PUBLIC_KEY_LEN], uint8_t out[32]) {
     uint8_t secret_x[32] = {0};
 
+    if (!out) {
+        return false;
+    }
     if (!zf_p256_ecdh_raw_secret(key, peer_x, peer_y, secret_x)) {
         zf_crypto_secure_zero(secret_x, sizeof(secret_x));
+        zf_crypto_secure_zero(out, 32);
         return false;
     }
     zf_crypto_sha256(secret_x, sizeof(secret_x), out);
@@ -180,7 +192,8 @@ bool zf_crypto_generate_credential_keypair(ZfCredentialRecord *record) {
     uint8_t private_key[ZF_PRIVATE_KEY_LEN] = {0};
 
     do {
-        if (!record || !zf_p256_generate_keypair(private_key, record->public_x, record->public_y)) {
+        if (!record || !zf_crypto_ensure_store_key() ||
+            !zf_p256_generate_keypair(private_key, record->public_x, record->public_y)) {
             break;
         }
 
@@ -200,6 +213,13 @@ bool zf_crypto_generate_credential_keypair(ZfCredentialRecord *record) {
     } while (false);
 
     zf_crypto_secure_zero(private_key, sizeof(private_key));
+    if (!ok && record) {
+        /* Never leave a public key, IV, or wrapped blob behind for a failed pair. */
+        zf_crypto_secure_zero(record->public_x, sizeof(record->public_x));
+        zf_crypto_secure_zero(record->public_y, sizeof(record->public_y));
+        zf_crypto_secure_zero(record->private_iv, sizeof(record->private_iv));
+        zf_crypto_secure_zero(record->private_wrapped, sizeof(record->private_wrapped));
+    }
     return ok;
 }
 
@@ -225,12 +245,16 @@ bool zf_crypto_sign_hash_with_private_key(const uint8_t private_key[ZF_PRIVATE_K
     uint8_t signature[ZF_PUBLIC_KEY_LEN * 2U];
     bool ok = false;
 
-    if (!out_len || !zf_p256_sign_hash_raw(private_key, hash, signature)) {
+    if (!out_len) {
+        return false;
+    }
+    *out_len = 0;
+    if (!out || out_capacity == 0U || !zf_p256_sign_hash_raw(private_key, hash, signature)) {
         goto cleanup;
     }
     *out_len =
         zf_ecdsa_der_encode_signature(signature, signature + ZF_PUBLIC_KEY_LEN, out, out_capacity);
-    ok = *out_len > 0U;
+    ok = *out_len > 0U && *out_len <= ZF_ECDSA_DER_SIGNATURE_MAX_LEN;
 
 cleanup:
     zf_crypto_secure_zero(signature, sizeof(signature));
@@ -242,10 +266,11 @@ bool zf_crypto_verify_hash_with_public_key(const uint8_t public_x[ZF_PUBLIC_KEY_
                                            const uint8_t public_y[ZF_PUBLIC_KEY_LEN],
                                            const uint8_t hash[32], const uint8_t *signature,
                                            size_t signature_len) {
-    uint8_t raw_signature[ZF_PUBLIC_KEY_LEN * 2U];
+    uint8_t raw_signature[ZF_PUBLIC_KEY_LEN * 2U] = {0};
     bool ok = false;
 
-    if (!zf_ecdsa_der_decode_signature(signature, signature_len, raw_signature)) {
+    if (!signature || signature_len == 0U ||
+        !zf_ecdsa_der_decode_signature(signature, signature_len, raw_signature)) {
         goto cleanup;
     }
     ok = zf_p256_verify_hash_raw(public_x, public_y, hash, raw_signature);

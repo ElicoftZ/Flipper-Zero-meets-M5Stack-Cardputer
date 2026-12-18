@@ -116,6 +116,20 @@ typedef struct {
     uint16_t current_key_idx; // Current key index for CUID dictionary mode
     uint8_t*
         cuid_key_indices_bitmap; // Bitmap of key indices present in CUID dictionary (256 bits = 32 bytes)
+    /* One-pass CUID dictionary: 7 bytes per key index (index byte + 6-byte key),
+     * filled while the bitmap is built, so answering a key request is a memcpy
+     * instead of another scan of the whole file. Allocated only when the card's
+     * own CUID dictionary exists; freed with it. */
+    uint8_t* cuid_keys;
+    /* "Failed crack, tag still there": how many passes the current dictionary
+     * phase has used (1-based, bounded by the scene) and the per-block retry
+     * the poller is currently counting. */
+    uint8_t crack_pass;
+    uint8_t retry_count;
+    uint8_t retry_max;
+    /* Measured dictionary load time, drawn on the crack screen. */
+    uint32_t load_ms;
+    bool starting; // The dictionary load is running: the view says so
 } NfcMfClassicDictAttackContext;
 
 typedef struct {

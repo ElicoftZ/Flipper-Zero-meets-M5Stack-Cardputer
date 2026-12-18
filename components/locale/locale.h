@@ -21,6 +21,8 @@ typedef enum {
 typedef enum {
     LocaleLanguageEnglish = 0,
     LocaleLanguageChinese = 1,
+    LocaleLanguageRussian = 2,
+    LocaleLanguageGerman = 3,
 } LocaleLanguage;
 
 typedef enum {
@@ -35,6 +37,8 @@ void locale_language_set(LocaleLanguage language);
 const char* locale_translate(const char* text);
 const char* locale_app_name(const char* appid, const char* fallback);
 bool locale_str_is_cjk(const char* text);
+bool locale_str_is_cyrillic(const char* text);
+bool locale_str_is_latin_ext(const char* text);
 LocaleMeasurementUnits locale_get_measurement_unit(void);
 void locale_set_measurement_unit(LocaleMeasurementUnits format);
 float locale_fahrenheit_to_celsius(float temp_f);

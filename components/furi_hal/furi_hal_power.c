@@ -1,6 +1,7 @@
 #include "furi_hal_power.h"
 #include "furi_hal_bq27220.h"
 #include "furi_hal_bq25896.h"
+#include "furi_hal_diag.h"
 #include "furi_hal_display.h"
 #include "furi_hal_light.h"
 #include "boards/board.h"
@@ -44,6 +45,32 @@
 #define FURI_HAL_POWER_ADC_DIVIDER_RATIO        (3.0f)
 #endif
 #define FURI_HAL_POWER_SAMPLE_REFRESH_US        (250000LL)
+/* The pre-halt drain bound lives with the driver it protects:
+ * FURI_HAL_DISPLAY_DRAIN_TIMEOUT_MS in furi_hal_display.c. A stripe is under
+ * a millisecond on the wire, so it only expires when the completion interrupt
+ * is not coming at all — in which case halting would strand the esp_lcd
+ * transaction slot forever.
+
+ * Skip records are rate limited: they repeat every idle cycle, and each record
+ * is a flash page write. */
+#define FURI_HAL_POWER_SLEEP_DIAG_LIMIT         (8U)
+/* Keep a full SLEEP trail for the first cycles of a boot, then one every N. */
+#define FURI_HAL_POWER_SLEEP_TRACE_LIMIT        (8U)
+#define FURI_HAL_POWER_SLEEP_TRACE_EVERY        (8U)
+/* ADC quiet window after a light-sleep exit.
+ *
+ * The SAR ADC oneshot path polls its RTC-controller done bit *inside*
+ * portENTER_CRITICAL(&rtc_spinlock) and that poll has no timeout:
+ *   esp_adc/adc_oneshot.c: portENTER_CRITICAL -> adc_oneshot_hal_convert()
+ *   hal/adc_oneshot_hal.c: while (!adc_oneshot_ll_get_event(event)) { ; }
+ * The first conversion issued in the instant after esp_light_sleep_start()
+ * returns can miss that event (the RTC/analog side is still settling) and then
+ * spins forever with the calling core's interrupts off: the FreeRTOS tick on
+ * that core stops, every task on it stops, no diag record is written, and
+ * nothing resets the chip -- IDF's one-second RTC watchdog is armed only
+ * *inside* esp_light_sleep_start() and is already disarmed by the time we get
+ * back. Serve the pre-sleep sample for this window instead. */
+#define FURI_HAL_POWER_WAKE_ADC_QUIET_US        (2000000LL)
 #define FURI_HAL_POWER_CHARGE_LIMIT_MIN_V       (3.840f)
 #define FURI_HAL_POWER_CHARGE_LIMIT_MAX_V       (4.208f)
 #define FURI_HAL_POWER_CHARGE_LIMIT_STEP_V      (0.016f)
@@ -168,7 +195,22 @@ static uint8_t furi_hal_power_voltage_to_pct(float voltage) {
     return 100;
 }
 
+/* esp_timer deadline before which furi_hal_power_refresh_sample() must not
+ * issue an ADC conversion (set on every light-sleep exit). Declared up here
+ * because the sample path and the sleep path both use it. */
+static int64_t furi_hal_power_adc_quiet_until_us;
+
 static void furi_hal_power_ensure_initialized(void) {
+#ifdef FLIPPER_QEMU
+    /* APB_SARADC is not modelled by QEMU: adc_oneshot_new_unit() would touch an
+     * unmapped register block, and even if it returned the channel conversion
+     * would never complete. Staying "no ADC" is a state every getter below
+     * already handles — furi_hal_power_get_pct() reports 100% (USB powered) and
+     * furi_hal_power_get_estimated_battery_voltage() reports 0, which keeps
+     * furi_hal_power_is_shutdown_requested() false. */
+    furi_hal_power.init_attempted = true;
+    return;
+#endif
     if(furi_hal_power.init_attempted) {
         return;
     }
@@ -230,6 +272,13 @@ static void furi_hal_power_refresh_sample(void) {
     }
 
     const int64_t now = esp_timer_get_time();
+    if(now < furi_hal_power_adc_quiet_until_us) {
+        /* Just came out of light sleep (see FURI_HAL_POWER_WAKE_ADC_QUIET_US):
+         * keep the cached sample and leave the ADC alone until it has settled.
+         * Bounded by construction -- the deadline is set from esp_timer, which
+         * keeps counting across the halt. */
+        return;
+    }
     if((now - furi_hal_power.last_sample_us) < FURI_HAL_POWER_SAMPLE_REFRESH_US &&
        furi_hal_power.last_sample_ok) {
         return;
@@ -289,6 +338,15 @@ static float furi_hal_power_get_estimated_battery_voltage(void) {
 }
 
 void furi_hal_power_init(void) {
+#ifdef FLIPPER_QEMU
+    /* No ADC, no BQ27220/BQ25896 and no I2C controller to probe them on. The
+     * ensure_initialized() call above the board's I2C block already returns
+     * early under QEMU; this keeps the chip probes and the 50 ms settle wait
+     * off the boot path as well. */
+    furi_hal_power_ensure_initialized();
+    ESP_LOGW(TAG, "QEMU: power ADC/I2C init skipped (neutral: USB powered, 100%%)");
+    return;
+#else
     furi_hal_power_ensure_initialized();
 
     /* Initialize shared I2C bus for power ICs (BQ27220 + BQ25896).
@@ -330,6 +388,7 @@ void furi_hal_power_init(void) {
         ESP_LOGI(TAG, "Charger: BQ25896 (VBUS=%umV, VREG=%umV)",
             furi_hal_bq25896_get_vbus_voltage_mv(), furi_hal_bq25896_get_vreg_voltage_mv());
     }
+#endif /* FLIPPER_QEMU */
 }
 
 bool furi_hal_power_gauge_is_ok(void) {
@@ -435,8 +494,12 @@ void furi_hal_power_shutdown(void) {
     gpio_hold_en((gpio_num_t)BOARD_PIN_LCD_BL);
 #endif
 
-    /* Put the ST7789 panel to sleep (SLPIN) — saves another ~10-15 mA. */
-    furi_hal_display_sleep();
+    /* Put the ST7789 panel to sleep (DISPOFF + SLPIN) — saves another
+     * ~10-15 mA. The in-flight stripe is reaped first: cutting the CPU with a
+     * transfer pending would strand the esp_lcd slot, and the next boot's first
+     * draw would be the one that wedges. The return value is advisory here
+     * (deep sleep resets everything anyway). */
+    (void)furi_hal_display_sleep();
 
     /* Power down peripherals (CC1101 + WS2812) */
 #ifdef BOARD_PIN_PWR_EN
@@ -469,6 +532,11 @@ uint32_t furi_hal_power_get_uptime_sec(void) {
 
 static atomic_uint furi_hal_power_g0_wake;
 
+/* Bounded: one skip record per idle cycle would write the diag flash page
+ * every 2 minutes forever (USB stays plugged in for days). */
+static uint32_t furi_hal_power_sleep_diag_count;
+static uint32_t furi_hal_power_sleep_count;
+
 bool furi_hal_power_take_g0_wake(void) {
     return atomic_exchange_explicit(&furi_hal_power_g0_wake, 0, memory_order_relaxed) != 0;
 }
@@ -479,6 +547,14 @@ bool furi_hal_power_light_sleep(void) {
     furi_hal_power_refresh_sample();
     if(furi_hal_power_is_usb_present()) return false;
 
+    /* Never halt the CPU while another driver owns a bus (SD card, CC1101,
+     * NRF24, LCD): a transaction cut by the halt never completes, and that
+     * driver's next queue blocks on a completion that can no longer arrive.
+     * furi_hal_spi_acquire() raises the insomnia level around every SPI
+     * transaction, so this is the system-wide "no transaction in flight"
+     * gate. */
+    if(!furi_hal_power_sleep_available()) return false;
+
     /* Never light-sleep while the BLE controller is initialised. This build
      * leaves CONFIG_BT_CTRL_MODEM_SLEEP off, so the controller's PHY/baseband is
      * not parked for sleep and its state is lost across esp_light_sleep_start():
@@ -488,21 +564,51 @@ bool furi_hal_power_light_sleep(void) {
      * Bluetooth off in Settings brings light sleep back. Every other radio path
      * in this tree already gates on this same controller status before touching
      * the radio -- the sleep path was the one place that did not. */
-    if(esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE) return false;
+    if(esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE) {
+        if(furi_hal_power_sleep_diag_count < FURI_HAL_POWER_SLEEP_DIAG_LIMIT) {
+            furi_hal_power_sleep_diag_count++;
+            fw_diag_log("SLP skip bt=%d", (int)esp_bt_controller_get_status());
+        }
+        return false;
+    }
+
+    /* Reap the frame that is in flight *before* the halt. esp_lcd's SPI panel
+     * IO has a single transaction slot that only its completion callback
+     * returns, and furi_hal_display_sleep() drains it under the SPI bus lock.
+     * It refuses (returns false) when the completion does not arrive in time:
+     * halting then would leave the slot owned by a transfer that can never
+     * complete, and the first draw after the wake would block inside
+     * spi_device_queue_trans(portMAX_DELAY) holding the bus mutex -- every
+     * painter, the wake repaint and the input->notification hand-off behind
+     * it. A refused sleep costs idle power, never the display. */
+    if(!furi_hal_display_sleep()) {
+        if(furi_hal_power_sleep_diag_count < FURI_HAL_POWER_SLEEP_DIAG_LIMIT) {
+            furi_hal_power_sleep_diag_count++;
+            fw_diag_log("SLP skip display=drain");
+        }
+        return false;
+    }
 
     /* Backlight fully OFF for sleep — bypass the readable-idle floor clamp in
-     * furi_hal_display_set_backlight() (which never goes below ~86%). */
+     * furi_hal_display_set_backlight() (which never goes below ~86%). The
+     * display HAL keeps the level the user had, and furi_hal_display_wake()
+     * restores it. */
     furi_hal_light_set(LightBacklight, 0);
+    /* Latch the pad OFF: the LEDC is clock-gated while the CPU is halted, and a
+     * floating backlight enable reads as ON on this panel (lit screen showing
+     * the retained image, which is exactly what a dead-but-"frozen" device
+     * looked like). Released after the halt, before display_wake() restores
+     * the level. */
+    furi_hal_light_backlight_hold(true);
     furi_hal_light_set_rgb_all(0, 0, 0); /* status LED / WS2812 dark during sleep */
-    furi_hal_display_sleep(); /* panel SLPIN */
 
     /* Wake sources:
      *  - keyboard controller INT (active low) → any key wakes.
      *  - BOOT / power button (active low) → reliable hardware force-wake fallback
      *    if the keyboard-INT path ever misbehaves.
-     *  - timer watchdog → bounds each sleep chunk so the loop re-checks USB
-     *    presence; any GPIO wake breaks out, so the device can never stay
-     *    asleep while a wake source is armed. */
+     *  - timer watchdog → bounds each sleep chunk so the loop can re-arm the
+     *    timer; any GPIO wake breaks out, so the device can never stay asleep
+     *    while a wake source is armed. */
 #ifdef KB_PIN_INT
     /* The TCA8418 INT line is open-drain and no furi_hal GPIO init claims it,
      * so give it input + pull-up first — otherwise the pin floats and the
@@ -518,11 +624,39 @@ bool furi_hal_power_light_sleep(void) {
     gpio_wakeup_enable((gpio_num_t)BOARD_PIN_BUTTON_BOOT, GPIO_INTR_LOW_LEVEL);
     esp_sleep_enable_gpio_wakeup();
 
-    const uint64_t LS_WATCHDOG_US = 15ULL * 1000000ULL; /* re-check every 15 s */
+    /* Halting point marker. The RESUME record is written as the first thing
+     * after esp_light_sleep_start() returns, so a freeze with SLEEP as the
+     * last record names the halt exit (not the panel, not the GUI, not the
+     * notification worker): IDF's one-second RTC watchdog already proves the
+     * sleep itself was left. */
+    furi_hal_power_sleep_count++;
+    /* Rate limited: an unattended device sleeps every idle cycle and every
+     * record is a flash program. Keep the whole trail for the first cycles of a
+     * boot (where a fresh build fails first) and one in every TRACE_EVERY
+     * afterwards. RESUME is still written for every wake (user-driven, rare). */
+    if(furi_hal_power_sleep_count <= FURI_HAL_POWER_SLEEP_TRACE_LIMIT ||
+       (furi_hal_power_sleep_count % FURI_HAL_POWER_SLEEP_TRACE_EVERY) == 0) {
+        fw_diag_log(
+            "SLEEP n=%u up=%us",
+            (unsigned)furi_hal_power_sleep_count,
+            (unsigned)furi_hal_power_get_uptime_sec());
+    }
+
+    const uint64_t LS_WATCHDOG_US = 15ULL * 1000000ULL; /* one bounded chunk */
     esp_sleep_wakeup_cause_t cause = ESP_SLEEP_WAKEUP_UNDEFINED;
+    unsigned sleep_chunks = 0;
+    /* esp_timer (not the FreeRTOS tick) is the only clock that keeps counting
+     * across the halt: ESP-IDF advances it by the measured sleep duration on
+     * wake, so this reports the real idle time. */
+    const int64_t sleep_start_us = esp_timer_get_time();
     do {
         esp_sleep_enable_timer_wakeup(LS_WATCHDOG_US);
         if(esp_light_sleep_start() != ESP_OK) break; /* couldn't sleep → bail out */
+        sleep_chunks++;
+        /* Re-arm the settle window after every chunk, not only once the loop
+         * exits: between a timer wake and the next sleep entry another task
+         * can run, and the ADC hang lives in the instant after the halt. */
+        furi_hal_power_adc_quiet_until_us = esp_timer_get_time() + FURI_HAL_POWER_WAKE_ADC_QUIET_US;
         cause = esp_sleep_get_wakeup_cause();
         if(cause != ESP_SLEEP_WAKEUP_TIMER) {
             /* G0 also controls the lock screen while awake. Leave the current
@@ -532,21 +666,49 @@ bool furi_hal_power_light_sleep(void) {
             }
             break;
         }
-        furi_hal_power_refresh_sample();
-        if(furi_hal_power_is_usb_present()) break; /* plugged in → wake */
-    } while(1);
+        /* A timer chunk only bounds one sleep period: go straight back to
+         * sleep. Deliberately no battery/ADC/USB sample here (see
+         * FURI_HAL_POWER_WAKE_ADC_QUIET_US): the first thing to touch after the
+         * halt must be nothing at all, and USB plug-in cannot wake this chip
+         * anyway (the USB-Serial-JTAG is not a light-sleep wake source on the
+         * S3). The entry check above notices a cable on the next idle cycle. */
+    } while(true);
 
-    /* Tear down the wake sources we added. */
+    /* The halt is over. Hold every caller off the ADC for the settle window,
+     * including the power service's 1 s poll, which fires as soon as the timer
+     * daemon resumes and would otherwise be the first conversion. */
+    furi_hal_power_adc_quiet_until_us = esp_timer_get_time() + FURI_HAL_POWER_WAKE_ADC_QUIET_US;
+
+    /* Stage 1 of the resume chain, written *before* the wake-source teardown
+     * and before any peripheral or bus is touched, so a freeze still names the
+     * halt exit instead of dying silently in front of the record. The stages
+     * after this one: display (furi_hal_display_wake) -> desktop (first GUI
+     * frame after the repaint) -> input (notification worker). */
+    fw_diag_log(
+        "RESUME stage=wake chunks=%u ms=%d cause=%d",
+        sleep_chunks,
+        (int)((esp_timer_get_time() - sleep_start_us) / 1000),
+        (int)cause);
+
+    /* Tear down every wake source we added, trigger included: a GPIO wake
+     * trigger left armed would wake the deep-sleep shutdown path too, and the
+     * next light sleep must arm its own sources again. */
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
 #ifdef KB_PIN_INT
     gpio_wakeup_disable((gpio_num_t)KB_PIN_INT);
 #endif
     gpio_wakeup_disable((gpio_num_t)BOARD_PIN_BUTTON_BOOT);
 
-    /* Restore the panel + backlight. The wake keypress also reaches the
-     * notification service, which re-applies the user's configured brightness. */
-    furi_hal_display_wake(); /* panel SLPOUT */
-    furi_hal_display_set_backlight(255);
+    /* Release the latched backlight pad before display_wake() restores it. */
+    furi_hal_light_backlight_hold(false);
+
+    /* Restore the panel before the light: a panel that is still in SLPIN shows
+     * nothing, and a lit backlight over a slept panel reads as a frozen black
+     * screen. furi_hal_display_wake() re-runs the full panel init (SLPOUT +
+     * MADCTL/COLMOD/invert/swap/mirror/gap + DISPON), repaints the retained
+     * frame and restores the last requested backlight level. */
+    furi_hal_display_wake();
     return true;
 }
 

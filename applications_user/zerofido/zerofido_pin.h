@@ -29,8 +29,12 @@
 /*
  * Complete clientPIN runtime state. Only pin_hash, retry count, consecutive
  * mismatch count, and auth-block flag are durable. pin_token, token metadata,
- * and key_agreement are runtime secrets regenerated on init/reset and must not
- * be serialized.
+ * key_agreement, and the retry pacing fields are runtime-only: they are
+ * regenerated on init/reset and must not be serialized.
+ *
+ * The durable retry counter is never restored by a restart, but the runtime
+ * pacing lets a restart earn exactly one more attempt (CTAP power-cycle
+ * behavior) with a growing delay, so a mistyped PIN can never brick the key.
  */
 typedef struct {
     bool pin_set;
@@ -46,6 +50,9 @@ typedef struct {
     uint8_t pin_retries;
     uint8_t pin_consecutive_mismatches;
     bool pin_auth_blocked;
+    uint32_t pin_retry_delay_until;
+    uint8_t pin_retry_backoff_stage;
+    bool pin_retry_window_used;
     ZfP256KeyAgreementKey key_agreement;
 } ZfClientPinState;
 
@@ -61,6 +68,13 @@ ZfPinInitResult zerofido_pin_init_with_result(Storage *storage, ZfClientPinState
 bool zerofido_pin_is_set(const ZfClientPinState *state);
 bool zerofido_pin_is_auth_blocked(const ZfClientPinState *state);
 uint8_t zerofido_pin_get_retries(const ZfClientPinState *state);
+/* True when a PIN attempt cannot start yet: auth blocked, retries exhausted
+ * for this session, or the growing post-failure delay is still running. */
+bool zerofido_pin_is_retry_blocked(const ZfClientPinState *state);
+/* Milliseconds left on the current retry delay, 0 when an attempt may start. */
+uint32_t zerofido_pin_get_retry_delay_ms(const ZfClientPinState *state);
+/* Shared 4..63 code point policy, so the PIN entry view and CTAP agree. */
+bool zerofido_pin_policy_is_valid(const char *pin);
 uint8_t zerofido_pin_verify_plaintext(Storage *storage, ZfClientPinState *state, const char *pin);
 uint8_t zerofido_pin_set_plaintext(Storage *storage, ZfClientPinState *state, const char *pin);
 uint8_t zerofido_pin_replace_plaintext(Storage *storage, ZfClientPinState *state,

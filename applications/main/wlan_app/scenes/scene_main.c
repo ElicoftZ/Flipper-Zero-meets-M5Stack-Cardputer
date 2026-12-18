@@ -13,6 +13,8 @@ enum MainIndex {
     MainIndexChannelEvilPortal = 14,
     MainIndexUpdateSd = 15,
     MainIndexChannelPcap = 16,
+    MainIndexChannelJammer = 17,
+    MainIndexWardriving = 18,
 };
 
 static void wlan_app_scene_main_submenu_cb(void* context, uint32_t index) {
@@ -70,6 +72,12 @@ void wlan_app_scene_main_on_enter(void* context) {
         wlan_app_scene_main_submenu_cb, app);
     submenu_add_item(
         app->submenu, "Evil Portal", MainIndexChannelEvilPortal,
+        wlan_app_scene_main_submenu_cb, app);
+    submenu_add_item(
+        app->submenu, "WiFi Jammer", MainIndexChannelJammer,
+        wlan_app_scene_main_submenu_cb, app);
+    submenu_add_item(
+        app->submenu, "Wardriving", MainIndexWardriving,
         wlan_app_scene_main_submenu_cb, app);
     submenu_add_item(
         app->submenu, "Update SD", MainIndexUpdateSd,
@@ -147,6 +155,19 @@ bool wlan_app_scene_main_on_event(void* context, SceneManagerEvent event) {
             break;
         case MainIndexChannelEvilPortal:
             scene_manager_next_scene(app->scene_manager, WlanAppSceneEvilPortalMenu);
+            consumed = true;
+            break;
+        case MainIndexChannelJammer:
+            // Cardputer S3 is the primary radio; the C5 row only unlocks
+            // while the Grove link answers.
+            scene_manager_next_scene(app->scene_manager, WlanAppSceneJammerMenu);
+            consumed = true;
+            break;
+        case MainIndexWardriving:
+            // Runs its own AP sweep and logs every sighting with a position;
+            // no target and no channel mode are involved.
+            app->channel_mode_active = false;
+            scene_manager_next_scene(app->scene_manager, WlanAppSceneWardriving);
             consumed = true;
             break;
         case MainIndexUpdateSd:

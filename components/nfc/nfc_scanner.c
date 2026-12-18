@@ -4,8 +4,16 @@
 #include <protocols/nfc_poller_defs.h>
 
 #include <furi/furi.h>
+#include <furi_hal_nfc.h>
 
 #define TAG "NfcScanner"
+
+/* A complete sweep of every base protocol that detects nothing also asks the HAL
+ * whether a front-end is still there. A unit that no longer answers (unplugged
+ * Grove module, dead bus) cannot detect anything however many sweeps run, so the
+ * app is told instead of the worker spinning mute forever. The back-off bounds
+ * the re-probe rate on the shared Grove bus while the unit is away. */
+#define NFC_SCANNER_NO_READER_RETRY_MS (250u)
 
 typedef enum {
     NfcScannerStateIdle,
@@ -211,13 +219,59 @@ static NfcScannerStateHandler nfc_scanner_state_handlers[NfcScannerStateNum] = {
     [NfcScannerStateComplete] = nfc_scanner_state_handler_complete,
 };
 
+/* Ask the HAL whether a front-end is still there, once per completed sweep that
+ * found nothing. Announced once per loss, never once per sweep, so the app is not
+ * flooded while the unit stays away. */
+static void nfc_scanner_check_reader(NfcScanner* instance, bool* no_reader_reported) {
+    if(furi_hal_nfc_is_hal_ready() == FuriHalNfcErrorNone) {
+        /* The front-end answers, the sweep simply found no card. */
+        if(!*no_reader_reported) return;
+        *no_reader_reported = false;
+        FURI_LOG_I(TAG, "NFC front-end is back, scanning resumed");
+        NfcScannerEvent event = {
+            .type = NfcScannerEventTypeReaderRestored,
+            .data = {0},
+        };
+        instance->callback(event, instance->context);
+        return;
+    }
+
+    if(*no_reader_reported) {
+        /* Already announced; keep probing, but never at bus speed. */
+        furi_delay_ms(NFC_SCANNER_NO_READER_RETRY_MS);
+        return;
+    }
+
+    *no_reader_reported = true;
+    FURI_LOG_W(TAG, "No NFC front-end answered the sweep, reporting no reader");
+    /* The worker may have been asked to stop (or the corrupt sweep may have
+     * completed) while the probe ran; a callback on a scene that is being torn
+     * down is the same shape as the `Detected` path's own stop check. */
+    if(instance->session_state != NfcScannerSessionStateActive) return;
+    NfcScannerEvent event = {
+        .type = NfcScannerEventTypeNoReader,
+        .data = {0},
+    };
+    instance->callback(event, instance->context);
+}
+
 static int32_t nfc_scanner_worker(void* context) {
     furi_assert(context);
 
     NfcScanner* instance = context;
+    bool no_reader_reported = false;
 
     while(instance->session_state == NfcScannerSessionStateActive) {
+        NfcScannerState state_before = instance->state;
         nfc_scanner_state_handlers[instance->state](instance);
+
+        /* base_protocols_idx wraps to 0 only after the last base protocol has
+         * been tried, so this is the end of one complete sweep. */
+        if(state_before == NfcScannerStateTryBasePollers &&
+           instance->state == NfcScannerStateTryBasePollers &&
+           instance->base_protocols_idx == 0 && instance->detected_protocols_num == 0) {
+            nfc_scanner_check_reader(instance, &no_reader_reported);
+        }
     }
 
     nfc_scanner_reset(instance);

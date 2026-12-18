@@ -121,6 +121,8 @@ typedef struct {
     uint16_t nested_target_key; /**< Target key for nested attack. */
     uint16_t
         msb_count; /**< Number of unique most significant bytes seen during Hardnested attack. */
+    uint8_t retry_count; /**< Consecutive failed attempts on the current block. */
+    uint8_t retry_max; /**< Retry budget for the current block. */
 } MfClassicPollerEventDataUpdate;
 
 /**

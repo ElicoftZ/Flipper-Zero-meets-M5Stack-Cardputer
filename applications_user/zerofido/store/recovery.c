@@ -143,6 +143,12 @@ void zf_store_recovery_cleanup_temp_files(Storage *storage) {
     zf_crypto_secure_zero(buffer, sizeof(buffer));
 }
 
+/*
+ * Removes one credential's files. The record file is the commit point: once it
+ * is gone the credential is gone, so a stale counter floor (which is only read
+ * while a record exists) must not turn a completed deletion into a failure and
+ * leave the live index pointing at a record that no longer exists.
+ */
 bool zf_store_recovery_remove_record_paths(Storage *storage, const char *file_name) {
     char record_path[128];
     char temp_path[128];
@@ -153,6 +159,13 @@ bool zf_store_recovery_remove_record_paths(Storage *storage, const char *file_na
     zf_store_build_temp_path(file_name, temp_path, sizeof(temp_path));
     zf_store_build_counter_floor_path(file_name, counter_path, sizeof(counter_path));
     zf_store_build_counter_floor_temp_path(file_name, counter_temp_path, sizeof(counter_temp_path));
-    return zf_storage_remove_atomic_file(storage, record_path, temp_path) &&
-           zf_storage_remove_atomic_file(storage, counter_path, counter_temp_path);
+
+    bool record_removed = zf_storage_remove_atomic_file(storage, record_path, temp_path);
+    /*
+     * A leftover floor is harmless: it is only read while the record exists, so
+     * it is cleaned up without failing the deletion or logging from a path that
+     * runs on the CTAP thread.
+     */
+    (void)zf_storage_remove_atomic_file(storage, counter_path, counter_temp_path);
+    return record_removed;
 }

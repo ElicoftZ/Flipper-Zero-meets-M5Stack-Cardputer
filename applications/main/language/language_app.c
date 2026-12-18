@@ -6,6 +6,8 @@
 
 extern const uint8_t u8g2_font_wqy12_t_gb2312[];
 
+#define LANGUAGE_COUNT 4
+
 typedef struct {
     uint8_t selected;
 } LanguageModel;
@@ -16,8 +18,16 @@ typedef struct {
     ViewDispatcher* view_dispatcher;
 } LanguageApp;
 
-static void language_store(bool zh) {
-    locale_language_set(zh ? LocaleLanguageChinese : LocaleLanguageEnglish);
+static void language_store(uint8_t selected) {
+    LocaleLanguage language = LocaleLanguageEnglish;
+    if(selected == 1) {
+        language = LocaleLanguageChinese;
+    } else if(selected == 2) {
+        language = LocaleLanguageRussian;
+    } else if(selected == 3) {
+        language = LocaleLanguageGerman;
+    }
+    locale_language_set(language);
 }
 
 static void language_draw_callback(Canvas* canvas, void* _model) {
@@ -29,24 +39,32 @@ static void language_draw_callback(Canvas* canvas, void* _model) {
     canvas_draw_str_aligned(canvas, 64, 1, AlignCenter, AlignTop, "Language");
     canvas_draw_line(canvas, 0, 13, 127, 13);
 
-    const char* const labels[] = {"English", "\xE4\xB8\xAD\xE6\x96\x87"};
-    for(uint8_t i = 0; i < 2; i++) {
-        int32_t top = 17 + (int32_t)i * 17;
+    const char* const labels[LANGUAGE_COUNT] = {
+        "English",
+        "\xE4\xB8\xAD\xE6\x96\x87",
+        "\xD0\xA0\xD1\x83\xD1\x81\xD1\x81\xD0\xBA\xD0\xB8\xD0\xB9",
+        "Deutsch",
+    };
+    for(uint8_t i = 0; i < LANGUAGE_COUNT; i++) {
+        int32_t top = 15 + (int32_t)i * 10;
         if(model->selected == i) {
             canvas_set_color(canvas, ColorBlack);
-            canvas_draw_box(canvas, 2, top, 124, 15);
+            canvas_draw_box(canvas, 2, top, 124, 10);
             canvas_set_color(canvas, ColorWhite);
         } else {
             canvas_set_color(canvas, ColorBlack);
         }
-        canvas_set_custom_u8g2_font(canvas, u8g2_font_wqy12_t_gb2312);
-        canvas_draw_str(canvas, 10, top + 12, labels[i]);
+        if(i == 1) {
+            // Chinese glyphs need the CJK font
+            canvas_set_custom_u8g2_font(canvas, u8g2_font_wqy12_t_gb2312);
+        }
+        canvas_draw_str(canvas, 10, top + 8, labels[i]);
         canvas_set_font(canvas, FontSecondary);
     }
 
     canvas_set_color(canvas, ColorBlack);
     canvas_set_font(canvas, FontSecondary);
-    canvas_draw_str_aligned(canvas, 64, 62, AlignCenter, AlignBottom, "ok select  back save");
+    canvas_draw_str_aligned(canvas, 64, 63, AlignCenter, AlignBottom, "ok select  back save");
 }
 
 static bool language_input_callback(InputEvent* event, void* context) {
@@ -58,22 +76,26 @@ static bool language_input_callback(InputEvent* event, void* context) {
             app->view,
             LanguageModel * model,
             {
-                model->selected = (event->key == InputKeyUp) ? 0 : 1;
+                if(event->key == InputKeyUp) {
+                    model->selected = (model->selected + LANGUAGE_COUNT - 1) % LANGUAGE_COUNT;
+                } else {
+                    model->selected = (model->selected + 1) % LANGUAGE_COUNT;
+                }
             },
             true);
         return true;
     }
 
     if(event->key == InputKeyOk || event->key == InputKeyBack) {
-        bool zh = false;
+        uint8_t selected = 0;
         with_view_model(
             app->view,
             LanguageModel * model,
             {
-                zh = (model->selected == 1);
+                selected = model->selected;
             },
             false);
-        language_store(zh);
+        language_store(selected);
         view_dispatcher_stop(app->view_dispatcher);
         return true;
     }
@@ -93,7 +115,15 @@ int32_t language_app(void* p) {
         app->view,
         LanguageModel * model,
         {
-            model->selected = (locale_language_get() == LocaleLanguageChinese) ? 1 : 0;
+            model->selected = 0;
+            LocaleLanguage language = locale_language_get();
+            if(language == LocaleLanguageChinese) {
+                model->selected = 1;
+            } else if(language == LocaleLanguageRussian) {
+                model->selected = 2;
+            } else if(language == LocaleLanguageGerman) {
+                model->selected = 3;
+            }
         },
         false);
     view_set_draw_callback(app->view, language_draw_callback);

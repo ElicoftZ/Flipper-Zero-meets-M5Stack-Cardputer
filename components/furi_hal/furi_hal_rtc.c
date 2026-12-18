@@ -5,6 +5,7 @@
 #include <time.h>
 
 #include <esp_attr.h>
+#include <esp_timer.h>
 #include <nvs.h>
 #include <nvs_flash.h>
 #include <freertos/FreeRTOS.h>
@@ -97,7 +98,10 @@ typedef struct {
     uint32_t epoch;
 } FuriHalRtcSavedTime;
 static uint32_t furi_hal_rtc_saved_epoch;
-static TickType_t furi_hal_rtc_saved_tick;
+/* Wall-clock timebase (esp_timer), not the FreeRTOS tick: the tick stops while
+ * the CPU is in light sleep, so a tick-based "10 minutes passed" never expires
+ * on a device that idles through sleeps — the clock would never be saved. */
+static int64_t furi_hal_rtc_saved_us;
 static int64_t furi_hal_rtc_offset_read(void);
 static bool furi_hal_rtc_load_saved(uint32_t* epoch) {
     nvs_handle_t nvs;
@@ -123,7 +127,7 @@ static void furi_hal_rtc_store_saved(uint32_t epoch) {
     }
     nvs_close(nvs);
     furi_hal_rtc_saved_epoch = epoch;
-    furi_hal_rtc_saved_tick = xTaskGetTickCount();
+    furi_hal_rtc_saved_us = esp_timer_get_time();
 }
 static void furi_hal_rtc_store_throttled(void) {
     const int64_t now = (int64_t)time(NULL) + furi_hal_rtc_offset_read();
@@ -131,9 +135,9 @@ static void furi_hal_rtc_store_throttled(void) {
     const uint32_t epoch = (uint32_t)now;
     if(furi_hal_rtc_saved_epoch != 0) {
         const int64_t delta = (int64_t)epoch - (int64_t)furi_hal_rtc_saved_epoch;
-        const TickType_t elapsed = xTaskGetTickCount() - furi_hal_rtc_saved_tick;
+        const int64_t elapsed_us = esp_timer_get_time() - furi_hal_rtc_saved_us;
         if(delta < (int64_t)FURI_HAL_RTC_SAVE_MIN_DELTA_S &&
-           elapsed < pdMS_TO_TICKS(FURI_HAL_RTC_SAVE_INTERVAL_MS)) {
+           elapsed_us < (int64_t)FURI_HAL_RTC_SAVE_INTERVAL_MS * 1000) {
             return;
         }
     }
@@ -209,7 +213,7 @@ void furi_hal_rtc_init(void) {
     /* Seed the throttle so a clock that did not actually move is not written
      * back just for having been read. */
     furi_hal_rtc_saved_epoch = restored;
-    furi_hal_rtc_saved_tick = xTaskGetTickCount();
+    furi_hal_rtc_saved_us = esp_timer_get_time();
 }
 
 void furi_hal_rtc_prepare_for_shutdown(void) {

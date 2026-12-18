@@ -145,6 +145,14 @@ static size_t zf_pin_unpadded_length(const uint8_t *data, size_t size) {
     return len;
 }
 
+/* Shared policy check for the PIN entry view and plaintext SET/CHANGE paths. */
+bool zerofido_pin_policy_is_valid(const char *pin) {
+    if (!pin) {
+        return false;
+    }
+    return zf_pin_validate_plaintext_policy((const uint8_t *)pin, strlen(pin)) == ZF_CTAP_SUCCESS;
+}
+
 /*
  * CTAP encrypted PIN plaintext is a NUL-terminated UTF-8 PIN followed only by
  * zero padding. This extracts the unpadded PIN length; policy validation runs
@@ -179,6 +187,9 @@ uint8_t zf_pin_apply_plaintext(Storage *storage, ZfClientPinState *state, const 
     uint8_t previous_pin_retries = state->pin_retries;
     uint8_t previous_pin_consecutive_mismatches = state->pin_consecutive_mismatches;
     bool previous_pin_auth_blocked = state->pin_auth_blocked;
+    uint32_t previous_pin_retry_delay_until = state->pin_retry_delay_until;
+    uint8_t previous_pin_retry_backoff_stage = state->pin_retry_backoff_stage;
+    bool previous_pin_retry_window_used = state->pin_retry_window_used;
 
     status = zf_pin_validate_plaintext_policy(pin, pin_len);
     if (status != ZF_CTAP_SUCCESS) {
@@ -194,6 +205,8 @@ uint8_t zf_pin_apply_plaintext(Storage *storage, ZfClientPinState *state, const 
     state->pin_set = true;
     state->pin_retries = ZF_PIN_RETRIES_MAX;
     zf_pin_clear_auth_block_state(state);
+    zf_pin_clear_retry_delay(state);
+    state->pin_retry_window_used = false;
     memcpy(state->pin_hash, pin_hash, ZF_PIN_HASH_LEN);
     if (!zf_pin_persist_state(storage, state)) {
         memcpy(state->pin_hash, previous_hash, sizeof(previous_hash));
@@ -201,6 +214,9 @@ uint8_t zf_pin_apply_plaintext(Storage *storage, ZfClientPinState *state, const 
         state->pin_retries = previous_pin_retries;
         state->pin_consecutive_mismatches = previous_pin_consecutive_mismatches;
         state->pin_auth_blocked = previous_pin_auth_blocked;
+        state->pin_retry_delay_until = previous_pin_retry_delay_until;
+        state->pin_retry_backoff_stage = previous_pin_retry_backoff_stage;
+        state->pin_retry_window_used = previous_pin_retry_window_used;
         zf_crypto_secure_zero(previous_hash, sizeof(previous_hash));
         zf_crypto_secure_zero(pin_hash, sizeof(pin_hash));
         zf_crypto_secure_zero(next_pin_token, sizeof(next_pin_token));

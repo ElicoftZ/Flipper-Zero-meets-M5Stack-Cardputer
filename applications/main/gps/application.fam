@@ -1,0 +1,11 @@
+App(
+    appid="gps",
+    name="GPS",
+    apptype=FlipperAppType.MENUEXTERNAL,
+    entry_point="gps_app",
+    stack_size=4 * 1024,
+    # Own glyph: a map pin, so the tile does not borrow the GPIO or IR icon.
+    icon="A_Gps_14",
+    order=70,
+    fap_libs=["assets"],
+)

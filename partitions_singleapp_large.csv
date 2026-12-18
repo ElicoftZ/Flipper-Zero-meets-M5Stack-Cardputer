@@ -4,3 +4,12 @@
 nvs,      data, nvs,     ,        0x6000,
 phy_init, data, phy,     ,        0x1000,
 factory,  app,  factory, ,        0x600000,
+# Post-mortem space. The 8 MB flash has 1.9 MB free after `factory`, so both
+# records live there and neither shrinks the app slot.
+#   coredump: IDF's own ELF core dump (CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH).
+#             Decode with `idf.py coredump-info` / esp-coredump against the ELF.
+#   crashlog: the 136-byte panic record in components/crashlog (data subtype
+#             0x99 is a custom one, 0x03 is taken by coredump). Decode with
+#             `python tools/decode_backtrace.py --dump crashlog.bin`.
+coredump, data, coredump, ,        0x10000,
+crashlog, data, 0x99,    ,        0x1000,

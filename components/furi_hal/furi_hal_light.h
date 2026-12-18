@@ -24,6 +24,22 @@ void furi_hal_light_init(void);
  */
 void furi_hal_light_set(Light light, uint8_t value);
 
+/** Latch the LCD backlight pad at its OFF level for a CPU halt.
+ *
+ *  furi_hal_light_set(LightBacklight, 0) already drives the pad low, but the
+ *  LEDC's clock is gated while the CPU is halted in light sleep and the pad can
+ *  then float. The panel's boost driver reads a floating enable as ON, which
+ *  shows the retained image over a slept panel (a lit screen that never
+ *  changes). The IO_MUX hold keeps the pad low until hold == false.
+ *
+ *  Call with hold = true right before esp_light_sleep_start() and with
+ *  hold = false right after it returns, before the backlight level is
+ *  restored.
+ *
+ *  @param      hold  true to latch the pad, false to release it
+ */
+void furi_hal_light_backlight_hold(bool hold);
+
 /** Start hardware LED blinking mode
  *
  * @param      light  Light

@@ -122,11 +122,13 @@ static bool zf_cbor_utf8_is_valid(const uint8_t *ptr, size_t size) {
 }
 
 static bool zf_cbor_append(ZfCborEncoder *enc, const void *data, size_t size) {
-    if (!enc || enc->offset > enc->capacity || size > enc->capacity - enc->offset ||
-        (size > 0 && !data)) {
+    if (!enc || !enc->buf || enc->offset > enc->capacity ||
+        size > enc->capacity - enc->offset || (size > 0 && !data)) {
         return false;
     }
-    memcpy(enc->buf + enc->offset, data, size);
+    if (size > 0) {
+        memcpy(enc->buf + enc->offset, data, size);
+    }
     enc->offset += size;
     return true;
 }
@@ -197,8 +199,14 @@ bool zf_cbor_encode_bool(ZfCborEncoder *enc, bool value) {
 }
 
 bool zf_cbor_encode_bytes(ZfCborEncoder *enc, const uint8_t *data, size_t size) {
-    return zf_cbor_encode_head(enc, ZF_CBOR_MAJOR_BYTES, size) &&
-           (size == 0 || zf_cbor_append(enc, data, size));
+    size_t old_offset = enc ? enc->offset : 0;
+    bool ok = zf_cbor_encode_head(enc, ZF_CBOR_MAJOR_BYTES, size) &&
+              (size == 0 || zf_cbor_append(enc, data, size));
+    if (!ok && enc) {
+        /* A failed multi-part value must not leave a dangling head byte. */
+        enc->offset = old_offset;
+    }
+    return ok;
 }
 
 bool zf_cbor_reserve_bytes(ZfCborEncoder *enc, size_t size, uint8_t **out) {
@@ -225,8 +233,18 @@ bool zf_cbor_encode_text(ZfCborEncoder *enc, const char *text) {
 }
 
 bool zf_cbor_encode_text_n(ZfCborEncoder *enc, const char *text, size_t size) {
-    return zf_cbor_encode_head(enc, ZF_CBOR_MAJOR_TEXT, size) &&
-           (size == 0 || zf_cbor_append(enc, text, size));
+    size_t old_offset = enc ? enc->offset : 0;
+    bool ok = false;
+
+    if (!text && size > 0U) {
+        return false;
+    }
+    ok = zf_cbor_encode_head(enc, ZF_CBOR_MAJOR_TEXT, size) &&
+         (size == 0 || zf_cbor_append(enc, text, size));
+    if (!ok && enc) {
+        enc->offset = old_offset;
+    }
+    return ok;
 }
 
 bool zf_cbor_encode_map(ZfCborEncoder *enc, size_t pairs) {
@@ -239,11 +257,17 @@ bool zf_cbor_encode_array(ZfCborEncoder *enc, size_t items) {
 
 bool zf_cbor_encode_p256_cose_key(ZfCborEncoder *enc, int64_t alg, const uint8_t *x, size_t x_size,
                                   const uint8_t *y, size_t y_size) {
-    return zf_cbor_encode_map(enc, 5) && zf_cbor_encode_int(enc, 1) && zf_cbor_encode_int(enc, 2) &&
-           zf_cbor_encode_int(enc, 3) && zf_cbor_encode_int(enc, alg) &&
-           zf_cbor_encode_int(enc, -1) && zf_cbor_encode_int(enc, 1) &&
-           zf_cbor_encode_int(enc, -2) && zf_cbor_encode_bytes(enc, x, x_size) &&
-           zf_cbor_encode_int(enc, -3) && zf_cbor_encode_bytes(enc, y, y_size);
+    size_t old_offset = enc ? enc->offset : 0;
+    bool ok = zf_cbor_encode_map(enc, 5) && zf_cbor_encode_int(enc, 1) &&
+              zf_cbor_encode_int(enc, 2) && zf_cbor_encode_int(enc, 3) &&
+              zf_cbor_encode_int(enc, alg) && zf_cbor_encode_int(enc, -1) &&
+              zf_cbor_encode_int(enc, 1) && zf_cbor_encode_int(enc, -2) &&
+              zf_cbor_encode_bytes(enc, x, x_size) && zf_cbor_encode_int(enc, -3) &&
+              zf_cbor_encode_bytes(enc, y, y_size);
+    if (!ok && enc) {
+        enc->offset = old_offset;
+    }
+    return ok;
 }
 
 void zf_cbor_cursor_init(ZfCborCursor *cursor, const uint8_t *data, size_t size) {
@@ -396,11 +420,20 @@ bool zf_cbor_read_text_ptr(ZfCborCursor *cursor, const uint8_t **data, size_t *s
 bool zf_cbor_read_map_start(ZfCborCursor *cursor, size_t *pairs) {
     uint8_t major = 0;
     uint64_t raw = 0;
+    size_t remaining = 0;
 
     if (!zf_cbor_read_head(cursor, &major, &raw) || major != ZF_CBOR_MAJOR_MAP) {
         return false;
     }
     if (raw > (uint64_t)SIZE_MAX) {
+        return false;
+    }
+    /*
+     * Each pair needs at least a key head byte and a value head byte. A larger
+     * count cannot be well-formed, so reject it before any caller loops on it.
+     */
+    remaining = zf_cbor_remaining(cursor);
+    if (raw > (uint64_t)(remaining / 2U)) {
         return false;
     }
 
@@ -411,6 +444,7 @@ bool zf_cbor_read_map_start(ZfCborCursor *cursor, size_t *pairs) {
 bool zf_cbor_read_array_start(ZfCborCursor *cursor, size_t *items) {
     uint8_t major = 0;
     uint64_t raw = 0;
+    size_t remaining = 0;
 
     if (!zf_cbor_read_head(cursor, &major, &raw) || major != ZF_CBOR_MAJOR_ARRAY) {
         return false;
@@ -418,18 +452,33 @@ bool zf_cbor_read_array_start(ZfCborCursor *cursor, size_t *items) {
     if (raw > (uint64_t)SIZE_MAX) {
         return false;
     }
+    /* Every array item costs at least one byte; a larger count is malformed. */
+    remaining = zf_cbor_remaining(cursor);
+    if (raw > (uint64_t)remaining) {
+        return false;
+    }
 
     *items = (size_t)raw;
     return true;
 }
 
+/*
+ * Skipped values still have to be well-formed CTAP CBOR: unknown fields are
+ * ignored, but non-minimal additional-information lengths and invalid UTF-8
+ * text are rejected so a malformed request cannot hide behind a skip.
+ */
 static bool zf_cbor_skip_read_head(ZfCborCursor *cursor, uint8_t *major, uint64_t *value) {
+    uint8_t byte = 0;
+    uint8_t info = 0;
+    size_t width = 0;
+    uint64_t raw = 0;
+
     if (cursor->ptr >= cursor->end) {
         return false;
     }
 
-    uint8_t byte = *cursor->ptr++;
-    uint8_t info = byte & 0x1F;
+    byte = *cursor->ptr++;
+    info = byte & 0x1F;
     *major = byte >> 5;
 
     if (info < 24) {
@@ -437,47 +486,51 @@ static bool zf_cbor_skip_read_head(ZfCborCursor *cursor, uint8_t *major, uint64_
         return true;
     }
     if (info == 24) {
-        if (zf_cbor_remaining(cursor) < 1) {
-            return false;
-        }
-        *value = *cursor->ptr++;
-        return true;
+        width = 1;
+    } else if (info == 25) {
+        width = 2;
+    } else if (info == 26) {
+        width = 4;
+    } else if (info == 27) {
+        width = 8;
+    } else {
+        return false;
     }
-    if (info == 25) {
-        if (zf_cbor_remaining(cursor) < 2) {
-            return false;
-        }
-        *value = ((uint64_t)cursor->ptr[0] << 8) | cursor->ptr[1];
-        cursor->ptr += 2;
-        return true;
-    }
-    if (info == 26) {
-        if (zf_cbor_remaining(cursor) < 4) {
-            return false;
-        }
-        *value = ((uint64_t)cursor->ptr[0] << 24) | ((uint64_t)cursor->ptr[1] << 16) |
-                 ((uint64_t)cursor->ptr[2] << 8) | cursor->ptr[3];
-        cursor->ptr += 4;
-        return true;
-    }
-    if (info == 27) {
-        if (zf_cbor_remaining(cursor) < 8) {
-            return false;
-        }
-        *value = ((uint64_t)cursor->ptr[0] << 56) | ((uint64_t)cursor->ptr[1] << 48) |
-                 ((uint64_t)cursor->ptr[2] << 40) | ((uint64_t)cursor->ptr[3] << 32) |
-                 ((uint64_t)cursor->ptr[4] << 24) | ((uint64_t)cursor->ptr[5] << 16) |
-                 ((uint64_t)cursor->ptr[6] << 8) | cursor->ptr[7];
-        cursor->ptr += 8;
-        return true;
+    if (zf_cbor_remaining(cursor) < width) {
+        return false;
     }
 
-    return false;
+    for (size_t i = 0; i < width; ++i) {
+        raw = (raw << 8) | cursor->ptr[i];
+    }
+    cursor->ptr += width;
+
+    /* Canonical CBOR: integers and lengths use the shortest possible head. */
+    if (*major <= ZF_CBOR_MAJOR_MAP && width == 1 && raw < 24) {
+        return false;
+    }
+    if (*major <= ZF_CBOR_MAJOR_MAP && width == 2 && raw <= UINT8_MAX) {
+        return false;
+    }
+    if (*major <= ZF_CBOR_MAJOR_MAP && width == 4 && raw <= UINT16_MAX) {
+        return false;
+    }
+    if (*major <= ZF_CBOR_MAJOR_MAP && width == 8 && raw <= UINT32_MAX) {
+        return false;
+    }
+    /* Simple values below 32 must use the one-byte form (0xF8 is not canonical). */
+    if (*major == ZF_CBOR_MAJOR_SIMPLE && width == 1 && raw < 32) {
+        return false;
+    }
+
+    *value = raw;
+    return true;
 }
 
 static bool zf_cbor_skip_inner(ZfCborCursor *cursor, size_t depth) {
     uint8_t major = 0;
     uint64_t raw = 0;
+    size_t remaining = 0;
 
     if (depth > ZF_CBOR_SKIP_DEPTH_LIMIT) {
         return false;
@@ -486,6 +539,7 @@ static bool zf_cbor_skip_inner(ZfCborCursor *cursor, size_t depth) {
         return false;
     }
 
+    remaining = zf_cbor_remaining(cursor);
     switch (major) {
     case ZF_CBOR_MAJOR_UINT:
     case ZF_CBOR_MAJOR_NEGINT:
@@ -493,13 +547,22 @@ static bool zf_cbor_skip_inner(ZfCborCursor *cursor, size_t depth) {
     case ZF_CBOR_MAJOR_SIMPLE:
         return raw != 31;
     case ZF_CBOR_MAJOR_BYTES:
+        if (raw > (uint64_t)remaining) {
+            return false;
+        }
+        cursor->ptr += (size_t)raw;
+        return true;
     case ZF_CBOR_MAJOR_TEXT:
-        if (raw > (uint64_t)zf_cbor_remaining(cursor)) {
+        if (raw > (uint64_t)remaining ||
+            !zf_cbor_utf8_is_valid(cursor->ptr, (size_t)raw)) {
             return false;
         }
         cursor->ptr += (size_t)raw;
         return true;
     case ZF_CBOR_MAJOR_ARRAY:
+        if (raw > (uint64_t)remaining) {
+            return false;
+        }
         for (size_t i = 0; i < raw; ++i) {
             if (!zf_cbor_skip_inner(cursor, depth + 1)) {
                 return false;
@@ -507,6 +570,9 @@ static bool zf_cbor_skip_inner(ZfCborCursor *cursor, size_t depth) {
         }
         return true;
     case ZF_CBOR_MAJOR_MAP:
+        if (raw > (uint64_t)(remaining / 2U)) {
+            return false;
+        }
         for (size_t i = 0; i < raw; ++i) {
             if (!zf_cbor_skip_inner(cursor, depth + 1) || !zf_cbor_skip_inner(cursor, depth + 1)) {
                 return false;

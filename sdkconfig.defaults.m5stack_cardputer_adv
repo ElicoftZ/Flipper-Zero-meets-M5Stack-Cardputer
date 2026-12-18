@@ -228,3 +228,33 @@ CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y
 # up is time spent not booting. Warnings and errors still come through.
 CONFIG_LOG_DEFAULT_LEVEL_WARN=y
 CONFIG_LOG_DEFAULT_LEVEL=2
+
+# =============================================================================
+# Crash evidence
+# =============================================================================
+# A panic used to leave NOTHING: the USB-Serial-JTAG console is gone with the
+# reset, so "NFC crashes" had no reason, no PC and no app name. Keep the panic
+# in flash instead:
+#   - IDF writes an ELF core dump to the `coredump` partition (0x610000, 64 KiB,
+#     partitions_singleapp_large.csv). Decode with
+#         idf.py -B build_wr coredump-info      (or esp-coredump dbg_corefile)
+#   - components/crashlog writes its 136-byte record to the `crashlog`
+#     partition (0x620000, 4 KiB) from an esp_panic_handler hook and shows it on
+#     the next boot; tools/decode_backtrace.py symbolises the recorded PCs.
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
+CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y
+CONFIG_ESP_COREDUMP_CHECK_BOOT=y
+# Run the dump writer on its own 1.8 KB stack. On a stack-overflow panic the
+# crashed task's stack is exactly what is gone, so dumping on it truncates.
+CONFIG_ESP_COREDUMP_USE_STACK_SIZE=y
+CONFIG_ESP_COREDUMP_STACK_SIZE=1792
+# 5 KB of DRAM back: the capture is verified on screen, on SD and via
+# `tools/decode_backtrace.py`, so the coredump component's own logs are not
+# needed.
+CONFIG_ESP_COREDUMP_LOGS=n
+# A panic must reboot, not halt: the record is only useful on the next boot.
+CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y
+CONFIG_ESP_SYSTEM_PANIC_SILENT_REBOOT=n
+CONFIG_ESP_SYSTEM_PANIC_GDBSTUB=n
+CONFIG_ESP_SYSTEM_PANIC_REBOOT_DELAY_SECONDS=0

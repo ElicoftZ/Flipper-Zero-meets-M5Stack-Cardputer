@@ -195,6 +195,36 @@ void bt_resume_after_heavy_app(void);
 void bt_mark_mem_released(void);
 bool bt_is_mem_released(void);
 
+/** Free internal heap, the pool the BT controller allocates from. Cheap enough
+ * to poll from a UI thread (it reads the heap caps counters, no lock on the
+ * allocator's free lists). */
+size_t bt_get_free_internal(void);
+
+/** Hand the radio to a caller that drives NimBLE itself (BLE Spam, BLE Jam,
+ * BLE Detector).
+ *
+ * Stops the service's own stack (which may hold ~36-64 KB), waits for the
+ * controller to reach IDLE, tears down a controller left INITED/ENABLED by a
+ * partial start, then checks the heap gate. min_free_internal must cover the
+ * controller + host bring-up plus whatever the caller does afterwards: below it
+ * nimble_port_init() runs out of internal RAM and aborts *inside* ESP-IDF
+ * instead of returning an error, which reboots the board.
+ *
+ * Returns false, leaving the radio fully quiet, when the controller's RAM was
+ * released for WiFi, when the BT service record does not exist, when the radio
+ * will not settle, or when the heap gate fails. Pair with
+ * bt_app_radio_release().
+ *
+ * Not reentrant: callers serialize through the BT service queue, so only one
+ * borrower exists at a time -- the same contract BLE Spam already relies on. */
+bool bt_app_radio_acquire(size_t min_free_internal);
+
+/** Undo bt_app_radio_acquire(): tear down whatever the borrower left behind
+ * and let the BT service restore its own stack. That restore re-checks the
+ * BT setting and the heap gate, so on a no-PSRAM board (BT off by default) it
+ * stays down and costs nothing. Idempotent. */
+void bt_app_radio_release(void);
+
 #ifdef __cplusplus
 }
 #endif

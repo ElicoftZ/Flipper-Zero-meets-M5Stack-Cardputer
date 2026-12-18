@@ -50,6 +50,9 @@
 #define TYPE_4_TAG_T4T_CC_VNO          (0x20)
 #define TYPE_4_TAG_T4T_CC_RW_LOCK_NONE (0x00)
 #define TYPE_4_TAG_T4T_CC_MIN_SIZE     (sizeof(Type4TagCc) + sizeof(Type4TagCcTlv))
+/* CCLEN is tag-supplied. A v2.0 container is 15 bytes and proprietary
+ * TLVs can extend it, but it is never allowed to size an unbounded buffer. */
+#define TYPE_4_TAG_T4T_CC_MAX_SIZE (64U)
 
 // Implementation-specific sizes and defaults
 // 4a layer adds 1..3 byte prefix, 3a layer adds 2 byte suffix and has 256 byte buffer

@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 /** One snapshot of the GNSS receiver state. `valid` is false until the module
- * has produced a fix with a checked RMC sentence. */
+ * has produced coordinates from a checked RMC or a fix-quality GGA sentence. */
 typedef struct {
     bool valid;
     double latitude; /* decimal degrees, south negative */
@@ -22,7 +22,11 @@ typedef struct {
 } FuriHalGpsFix;
 
 /** Start the receiver worker. Idempotent. Returns false when the board has no
- * GNSS or the UART could not be installed; the worker is never started twice. */
+ * GNSS, no unit is wired to the port, or the UART could not be installed.
+ * The receiver is detected inside the call (a bounded wait for a valid
+ * checksummed RMC/GGA sentence, retrying the other supported baud once), so a
+ * missing unit fails here instead of starting a thread that waits on a silent
+ * line; the worker is never started twice. */
 bool furi_hal_gps_init(void);
 
 /** Stop the worker and release the UART. Idempotent. */

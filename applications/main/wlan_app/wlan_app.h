@@ -14,6 +14,7 @@
 #include "scenes/scenes.h"
 #include "views/wlan_view_events.h"
 #include "wlan_handshake_settings.h"
+#include "wlan_jammer.h"
 #include "wlan_mitm_payloads.h"
 #include "wlan_evil_portal_templates.h"
 #include "wlan_sd_update.h"
@@ -28,6 +29,8 @@
 #include "views/wlan_evil_portal_captured_view.h"
 #include "views/wlan_live_creds_view.h"
 #include "views/wlan_sd_update_view.h"
+#include "views/wlan_wardrive_view.h"
+#include "wlan_wardrive.h"
 
 #define WLAN_APP_TAG "WlanApp"
 #define WLAN_APP_MAX_APS 32
@@ -54,6 +57,7 @@ typedef enum {
     WlanAppViewEvilPortalCaptured,
     WlanAppViewLiveCreds,
     WlanAppViewSdUpdate,
+    WlanAppViewWardrive,
 } WlanAppView;
 
 typedef struct {
@@ -221,6 +225,9 @@ struct WlanApp {
     // Persistente Handshake-Settings (Channel/Hopping/SaveTo).
     WlanHandshakeSettings hs_settings;
 
+    // WiFi jammer (Cardputer S3 primary, external C5 optional over Grove I2C).
+    WlanJammer jammer;
+
     // Beacon-Spam (SSID Spam) — persistiert nur scene-lokal.
     uint8_t beacon_mode; // WlanHalBeaconMode
     char beacon_custom_ssid[33];
@@ -235,6 +242,11 @@ struct WlanApp {
     bool update_sd_flow;
     WlanSdUpdate* sd_update;
     View* view_sd_update;
+
+    // Wardriving: session state is allocated per scene visit (dedup table +
+    // track buffer), the view lives with the app.
+    View* view_wardrive;
+    WlanWardrive* wardrive;
 };
 
 /** Lazily allocate the ~15 KB credential sniffer (deferred at app start so

@@ -219,6 +219,13 @@ SubGhz* subghz_alloc(bool alloc_for_tx_only) {
             SubGhzViewIdJammer,
             subghz_jammer_get_view(subghz->subghz_jammer));
 
+        // LoRa (SX1262 only: the scene refuses on any other radio)
+        subghz->subghz_lora = subghz_lora_alloc();
+        view_dispatcher_add_view(
+            subghz->view_dispatcher,
+            SubGhzViewIdLora,
+            subghz_lora_get_view(subghz->subghz_lora));
+
         // Playlist
         subghz->subghz_playlist = subghz_playlist_alloc();
         view_dispatcher_add_view(
@@ -379,6 +386,10 @@ void subghz_free(SubGhz* subghz, bool alloc_for_tx_only) {
         // Jammer
         view_dispatcher_remove_view(subghz->view_dispatcher, SubGhzViewIdJammer);
         subghz_jammer_free(subghz->subghz_jammer);
+
+        // LoRa
+        view_dispatcher_remove_view(subghz->view_dispatcher, SubGhzViewIdLora);
+        subghz_lora_free(subghz->subghz_lora);
 
         // Playlist
         view_dispatcher_remove_view(subghz->view_dispatcher, SubGhzViewIdPlaylist);

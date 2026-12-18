@@ -6,6 +6,7 @@
  */
 
 #include "furi_hal_display.h"
+#include "furi_hal_diag.h"
 #include "furi_hal_light.h"
 #include "furi_hal_resources.h"
 #include "furi_hal_spi_bus.h"
@@ -47,13 +48,27 @@ static const char* TAG = "FuriHalDisplay";
  * is always >= the margin and is painted with the background color. */
 #define USABLE_H_RES (LCD_H_RES - 2 * DISPLAY_SIDE_MARGIN)
 
-/* Scale the 128x64 framebuffer to the largest centered size that keeps aspect ratio. */
+/* Fill the panel: stretch the 128x64 framebuffer across every physical pixel.
+ * The aspect-fit path letterboxes a 2:1 picture on the 240x135 glass (4 px
+ * side margins, ~9 px bars top and bottom); this uses the whole panel instead
+ * (1.875x horizontal, 2.109x vertical). Set DISPLAY_FILL_PANEL to 0 for the old
+ * letterboxed picture. */
+#ifndef DISPLAY_FILL_PANEL
+#define DISPLAY_FILL_PANEL 1
+#endif
+
+#if DISPLAY_FILL_PANEL
+#define SCALED_WIDTH  LCD_H_RES
+#define SCALED_HEIGHT LCD_V_RES
+#else
+/* Aspect-fit: the largest centered size that keeps the 2:1 ratio. */
 #if (USABLE_H_RES * FB_HEIGHT) <= (LCD_V_RES * FB_WIDTH)
 #define SCALED_WIDTH  USABLE_H_RES
 #define SCALED_HEIGHT ((USABLE_H_RES * FB_HEIGHT) / FB_WIDTH)
 #else
 #define SCALED_HEIGHT LCD_V_RES
 #define SCALED_WIDTH  ((LCD_V_RES * FB_WIDTH) / FB_HEIGHT)
+#endif
 #endif
 
 /* Centering margins */
@@ -116,6 +131,35 @@ static volatile bool panel_suspended = false;
 static const uint8_t* last_frame = NULL;
 static uint32_t last_frame_size = 0;
 
+/* ── Flush accounting ────────────────────────────────────────────────────
+ * esp_lcd's SPI panel IO is created with trans_queue_depth = 1, so the single
+ * transaction slot is handed back to the driver only from
+ * on_color_trans_done. If that completion never arrives -- a CPU halt in the
+ * middle of a stripe is the classic cause -- the *next*
+ * esp_lcd_panel_draw_bitmap() blocks inside spi_device_queue_trans() with
+ * portMAX_DELAY **while the caller holds the SPI bus mutex**. Every painter,
+ * the GUI commit, the wake repaint and the input→notification hand-off then
+ * wait forever: the screen stops updating and the wake key appears dead.
+ *
+ * Two invariants make that impossible:
+ *   1. never halt with a stripe outstanding: furi_hal_display_drain(), run
+ *      under the bus lock by furi_hal_display_sleep(), reaps it with a bound
+ *      and refuses the halt when it does not land;
+ *   2. never queue into a slot whose completion has not been seen: reap it
+ *      with a bound, or fail closed and abandon the frame. Nothing here ever
+ *      waits unbounded on a completion it merely hopes is still coming. */
+#define FURI_HAL_DISPLAY_FLUSH_TIMEOUT_MS 120U /* one stripe is <1 ms on the wire */
+#define FURI_HAL_DISPLAY_DRAIN_TIMEOUT_MS 250U /* pre-halt reap bound */
+#define FURI_HAL_DISPLAY_DIAG_LIMIT      8U    /* skip/abort records before quiet */
+
+/* 0 or 1: the esp_lcd transaction slot is owned by a stripe whose
+ * on_color_trans_done has not been seen yet. */
+static volatile uint32_t lcd_flush_inflight;
+static volatile uint32_t lcd_flush_timeouts; /* completions that never landed */
+static volatile uint32_t lcd_flush_aborts;   /* frames abandoned, fail-closed */
+static volatile uint32_t lcd_diag_count;     /* bounded diag records written */
+static volatile bool lcd_resume_marker;      /* log the first GUI frame after a resume */
+
 static bool furi_hal_display_flush_done_callback(
     esp_lcd_panel_io_handle_t panel_io,
     esp_lcd_panel_io_event_data_t* edata,
@@ -123,6 +167,10 @@ static bool furi_hal_display_flush_done_callback(
     UNUSED(panel_io);
     UNUSED(edata);
     UNUSED(user_ctx);
+
+    /* The slot is free again. Drop the flag before signalling so a waiter that
+     * receives the token also observes inflight == 0. */
+    if(lcd_flush_inflight) lcd_flush_inflight--;
 
     BaseType_t yield = pdFALSE;
     if(lcd_flush_done) {
@@ -132,18 +180,78 @@ static bool furi_hal_display_flush_done_callback(
     return yield == pdTRUE;
 }
 
-static void furi_hal_display_prepare_flush(void) {
-    if(!lcd_flush_done) return;
+/* Queue one stripe. The caller holds the SPI bus lock. Returns false instead
+ * of queueing when the previous completion is still missing, because queueing
+ * there is the unbounded portMAX_DELAY wait inside esp_lcd that wedges the bus
+ * mutex for every other task. */
+static bool furi_hal_display_flush_issue(
+    int x_start,
+    int y_start,
+    int x_end,
+    int y_end,
+    const uint16_t* data) {
+    if(!panel_handle || !data) return false;
 
-    xSemaphoreTake(lcd_flush_done, 0);
+    if(lcd_flush_inflight) {
+        /* A completion is still outstanding: give it a bound. If it does not
+         * land the slot is gone and we must not touch the panel again. */
+        if(!lcd_flush_done ||
+           xSemaphoreTake(lcd_flush_done, pdMS_TO_TICKS(FURI_HAL_DISPLAY_DRAIN_TIMEOUT_MS)) !=
+               pdTRUE) {
+            lcd_flush_timeouts++;
+            return false;
+        }
+        lcd_flush_inflight = 0;
+    } else if(lcd_flush_done) {
+        /* Quiescent. Drop a token left by a stripe whose waiter already gave
+         * up, so the wait below matches this transaction and not the last. */
+        xSemaphoreTake(lcd_flush_done, 0);
+    }
+
+    lcd_flush_inflight = 1;
+    if(esp_lcd_panel_draw_bitmap(panel_handle, x_start, y_start, x_end, y_end, data) != ESP_OK) {
+        lcd_flush_inflight = 0;
+        if(lcd_flush_done) xSemaphoreTake(lcd_flush_done, 0);
+        return false;
+    }
+
+    return true;
 }
 
-static void furi_hal_display_wait_flush(void) {
-    if(!lcd_flush_done) return;
+/* Wait, bounded, for the stripe queued by furi_hal_display_flush_issue(). On
+ * timeout the in-flight flag deliberately stays set: the next issue() has to
+ * reap the completion or refuse to touch the panel, never queue behind it. */
+static bool furi_hal_display_flush_wait(uint32_t timeout_ms) {
+    if(!lcd_flush_done) return true;
 
-    if(xSemaphoreTake(lcd_flush_done, pdMS_TO_TICKS(250)) != pdTRUE) {
-        ESP_LOGW(TAG, "Timed out waiting for LCD flush");
+    if(xSemaphoreTake(lcd_flush_done, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        lcd_flush_timeouts++;
+        return false;
     }
+    lcd_flush_inflight = 0;
+
+    return true;
+}
+
+bool furi_hal_display_drain(uint32_t timeout_ms) {
+    if(!panel_handle) return true;
+
+    if(!lcd_flush_inflight) {
+        /* Nothing outstanding. Drop a stray token from a stripe whose waiter
+         * timed out so it cannot be mistaken for the next completion. */
+        if(lcd_flush_done) xSemaphoreTake(lcd_flush_done, 0);
+        return true;
+    }
+
+    if(!lcd_flush_done) return false;
+
+    if(xSemaphoreTake(lcd_flush_done, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        lcd_flush_timeouts++;
+        return false;
+    }
+
+    lcd_flush_inflight = 0;
+    return true;
 }
 
 static void furi_hal_display_init_scale_lut(void) {
@@ -156,18 +264,26 @@ static void furi_hal_display_init_scale_lut(void) {
     }
 }
 
-static void display_fill_color(uint16_t color) {
+static bool display_fill_color(uint16_t color) {
     uint16_t* line = heap_caps_malloc(LCD_H_RES * sizeof(uint16_t), MALLOC_CAP_DMA);
-    if(!line) return;
+    if(!line) return false;
     for(int i = 0; i < LCD_H_RES; i++) line[i] = color;
+    bool ok = true;
     furi_hal_spi_bus_lock();
     for(int y = 0; y < LCD_V_RES; y++) {
-        furi_hal_display_prepare_flush();
-        esp_lcd_panel_draw_bitmap(panel_handle, 0, y, LCD_H_RES, y + 1, line);
-        furi_hal_display_wait_flush();
+        /* Bounded per stripe: on the first completion that does not land the
+         * fill is abandoned rather than queued behind a dead slot (see the
+         * flush-accounting comment above). */
+        if(!furi_hal_display_flush_issue(0, y, LCD_H_RES, y + 1, line) ||
+           !furi_hal_display_flush_wait(FURI_HAL_DISPLAY_FLUSH_TIMEOUT_MS)) {
+            ok = false;
+            break;
+        }
     }
     furi_hal_spi_bus_unlock();
     free(line);
+
+    return ok;
 }
 
 /* RGB888 -> RGB565 with the ESP32-S3 SPI byte swap. Mirrors
@@ -286,9 +402,11 @@ void furi_hal_display_set_bg_gradient(
 
 /* Paint a rectangle with the background: one gradient row/col per pixel when
  * the gradient is on, otherwise a flat fill. Chunks vertically at STRIPE_HEIGHT
- * to stay within the buffer capacity. Caller must hold the SPI bus lock. */
-static void display_paint_bg_rect(size_t x, size_t y, size_t w, size_t h) {
-    if(w == 0 || h == 0 || w > LCD_H_RES) return;
+ * to stay within the buffer capacity. Caller must hold the SPI bus lock.
+ * Returns false when a stripe could not be queued or drained (fail closed: the
+ * caller abandons the frame instead of queueing into an owned slot). */
+static bool display_paint_bg_rect(size_t x, size_t y, size_t w, size_t h) {
+    if(w == 0 || h == 0 || w > LCD_H_RES) return true;
 
     for(size_t y_off = 0; y_off < h; y_off += STRIPE_HEIGHT) {
         size_t chunk_h = h - y_off;
@@ -311,11 +429,14 @@ static void display_paint_bg_rect(size_t x, size_t y, size_t w, size_t h) {
             }
         }
 
-        furi_hal_display_prepare_flush();
-        esp_lcd_panel_draw_bitmap(
-            panel_handle, x, y + y_off, x + w, y + y_off + chunk_h, rgb565_buf);
-        furi_hal_display_wait_flush();
+        if(!furi_hal_display_flush_issue(
+               x, y + y_off, x + w, y + y_off + chunk_h, rgb565_buf) ||
+           !furi_hal_display_flush_wait(FURI_HAL_DISPLAY_FLUSH_TIMEOUT_MS)) {
+            return false;
+        }
     }
+
+    return true;
 }
 
 void furi_hal_display_init(void) {
@@ -450,7 +571,9 @@ void furi_hal_display_init(void) {
     }
 
     /* Clear entire screen to background (unset pixels = FG) */
-    display_fill_color(fg_color);
+    if(!display_fill_color(fg_color)) {
+        ESP_LOGW(TAG, "Init clear aborted: LCD flush did not complete");
+    }
 
     ESP_LOGI(TAG, "Display initialized (%dx%d, scaled %dx%d, stripe=%d lines, buf=%d bytes)",
              FB_WIDTH, FB_HEIGHT, SCALED_WIDTH, SCALED_HEIGHT, STRIPE_HEIGHT, (int)stripe_bytes);
@@ -476,6 +599,22 @@ void furi_hal_display_commit(const uint8_t* data, uint32_t size) {
      */
     furi_hal_spi_bus_lock();
 
+    /* Re-check under the lock. furi_hal_display_sleep() raises the guard while
+     * it holds this same bus lock, so a commit that passed the check at the top
+     * of this function and then queued behind the lock must not start a frame
+     * now: the halt could arrive mid-frame and strand the esp_lcd transaction
+     * slot (the freeze this file exists to avoid). */
+    if(panel_suspended) {
+        furi_hal_spi_bus_unlock();
+        return;
+    }
+
+    /* Fail closed: the first stripe whose completion does not land abandons the
+     * frame. Continuing would queue the next stripe into the esp_lcd slot that
+     * is still owned by a transfer whose completion can never arrive, which is
+     * the unbounded portMAX_DELAY wait that holds the bus mutex forever. */
+    bool ok = true;
+
     /* Repaint the margin strips with the current fg_color every frame so the
      * entire screen tracks UI Color changes. Without this the init-time fill
      * persists and the margins keep showing the boot-time orange while the
@@ -485,19 +624,23 @@ void furi_hal_display_commit(const uint8_t* data, uint32_t size) {
      * DISPLAY_SIDE_MARGIN inset, plus any extra from aspect-fit centering) span
      * only the height of the scaled image so they don't overdraw the corners. */
     if(MARGIN_Y > 0) {
-        display_paint_bg_rect(0, 0, LCD_H_RES, MARGIN_Y);
-        display_paint_bg_rect(
-            0, MARGIN_Y + SCALED_HEIGHT,
-            LCD_H_RES, LCD_V_RES - MARGIN_Y - SCALED_HEIGHT);
+        ok = display_paint_bg_rect(0, 0, LCD_H_RES, MARGIN_Y);
+        if(ok) {
+            ok = display_paint_bg_rect(
+                0, MARGIN_Y + SCALED_HEIGHT,
+                LCD_H_RES, LCD_V_RES - MARGIN_Y - SCALED_HEIGHT);
+        }
     }
-    if(MARGIN_X > 0) {
-        display_paint_bg_rect(0, MARGIN_Y, MARGIN_X, SCALED_HEIGHT);
-        display_paint_bg_rect(
-            MARGIN_X + SCALED_WIDTH, MARGIN_Y,
-            LCD_H_RES - MARGIN_X - SCALED_WIDTH, SCALED_HEIGHT);
+    if(ok && MARGIN_X > 0) {
+        ok = display_paint_bg_rect(0, MARGIN_Y, MARGIN_X, SCALED_HEIGHT);
+        if(ok) {
+            ok = display_paint_bg_rect(
+                MARGIN_X + SCALED_WIDTH, MARGIN_Y,
+                LCD_H_RES - MARGIN_X - SCALED_WIDTH, SCALED_HEIGHT);
+        }
     }
 
-    for(size_t stripe_y = 0; stripe_y < SCALED_HEIGHT; stripe_y += STRIPE_HEIGHT) {
+    for(size_t stripe_y = 0; ok && (stripe_y < SCALED_HEIGHT); stripe_y += STRIPE_HEIGHT) {
         size_t stripe_h = STRIPE_HEIGHT;
         if(stripe_y + stripe_h > SCALED_HEIGHT) {
             stripe_h = SCALED_HEIGHT - stripe_y;
@@ -538,17 +681,36 @@ void furi_hal_display_commit(const uint8_t* data, uint32_t size) {
             }
         }
 
-        /* DMA send this stripe */
-        furi_hal_display_prepare_flush();
-        esp_lcd_panel_draw_bitmap(
-            panel_handle,
-            MARGIN_X, MARGIN_Y + stripe_y,
-            MARGIN_X + SCALED_WIDTH, MARGIN_Y + stripe_y + stripe_h,
-            rgb565_buf);
-        furi_hal_display_wait_flush();
+        /* DMA send this stripe, bounded and fail-closed. */
+        ok = furi_hal_display_flush_issue(
+                 MARGIN_X, MARGIN_Y + stripe_y,
+                 MARGIN_X + SCALED_WIDTH, MARGIN_Y + stripe_y + stripe_h,
+                 rgb565_buf) &&
+             furi_hal_display_flush_wait(FURI_HAL_DISPLAY_FLUSH_TIMEOUT_MS);
     }
 
     furi_hal_spi_bus_unlock();
+
+    if(!ok) {
+        lcd_flush_aborts++;
+        if(lcd_diag_count < FURI_HAL_DISPLAY_DIAG_LIMIT) {
+            lcd_diag_count++;
+            /* Flash write: task context only, and throttled because a failing
+             * frame path must not log once per frame. */
+            fw_diag_log(
+                "LCD frame aborted inflight=%u timeouts=%u",
+                (unsigned)lcd_flush_inflight,
+                (unsigned)lcd_flush_timeouts);
+        }
+        return;
+    }
+
+    if(lcd_resume_marker) {
+        /* First frame the GUI/desktop painted on its own after a resume: the
+         * stage after the retained-frame repaint. */
+        lcd_resume_marker = false;
+        fw_diag_log("WAKE stage=gui aborts=%u", (unsigned)lcd_flush_aborts);
+    }
 }
 
 /* ~90% of 255. The Cardputer-ADV panel's backlight boost driver only emits
@@ -560,59 +722,146 @@ void furi_hal_display_commit(const uint8_t* data, uint32_t size) {
  * Deep sleep still cuts the backlight fully — its pin is gpio_hold'd LOW there,
  * bypassing this path. */
 #define FURI_HAL_DISPLAY_BACKLIGHT_MIN 227 /* ~89% (86/88% still dipped dark on HW) */
+#define FURI_HAL_DISPLAY_BACKLIGHT_INIT 255
+
+/* Last level requested through the HAL, after the readable-floor clamp. The
+ * light-sleep path cuts the LED straight to 0 through furi_hal_light_set() (to
+ * go below the floor for the halt), so the wake path cannot recover the
+ * user's level from the LEDC duty — it restores it from here. */
+static uint8_t backlight_level = FURI_HAL_DISPLAY_BACKLIGHT_INIT;
 
 void furi_hal_display_set_backlight(uint8_t brightness) {
     if(brightness < FURI_HAL_DISPLAY_BACKLIGHT_MIN) brightness = FURI_HAL_DISPLAY_BACKLIGHT_MIN;
+    backlight_level = brightness;
     furi_hal_light_set(LightBacklight, brightness);
 }
 
-void furi_hal_display_sleep(void) {
-    if(!panel_handle) return;
+uint8_t furi_hal_display_get_backlight(void) {
+    return backlight_level;
+}
+
+bool furi_hal_display_sleep(void) {
+    if(!panel_handle) return true; /* nothing was ever driven: nothing to drain */
+
     furi_hal_spi_bus_lock();
-    /* Set the guard while holding the bus lock: furi_hal_display_commit() holds
-     * the same lock for an entire frame, so any in-flight frame has already
-     * finished and no new one can start once the lock is released. This keeps
-     * the system from entering light sleep with a stripe DMA still pending,
-     * which would abort the transfer and leave a torn stripe on the panel. */
+    /* Raise the guard before draining. Holding the bus lock is what makes the
+     * drain conclusive (furi_hal_display_commit() keeps it for a whole frame),
+     * and putting the guard up first means a painter that is already waiting
+     * for the lock re-checks it and bails out instead of starting a frame the
+     * halt would cut in half. If the in-flight stripe cannot be reaped the
+     * guard comes straight back down and the sleep is refused — halting then
+     * would strand the esp_lcd transaction slot, and the first draw after the
+     * wake would block in spi_device_queue_trans(portMAX_DELAY) with the bus
+     * mutex held, which is the freeze. A refused sleep only costs idle power. */
     panel_suspended = true;
-    esp_lcd_panel_disp_on_off(panel_handle, false);
+    if(!furi_hal_display_drain(FURI_HAL_DISPLAY_DRAIN_TIMEOUT_MS)) {
+        panel_suspended = false;
+        furi_hal_spi_bus_unlock();
+        if(lcd_diag_count < FURI_HAL_DISPLAY_DIAG_LIMIT) {
+            lcd_diag_count++;
+            fw_diag_log(
+                "SLP refused inflight=%u timeouts=%u",
+                (unsigned)lcd_flush_inflight,
+                (unsigned)lcd_flush_timeouts);
+        }
+        return false;
+    }
+
+    /* The guard went up before the drain, so no painter can start a stripe
+     * behind us; DISPOFF + SLPIN now land on a quiet panel and stay in effect
+     * until furi_hal_display_wake(). */
+    esp_lcd_panel_disp_on_off(panel_handle, false); /* DISPOFF */
     if(lcd_io_handle) {
         /* SLPIN: stop the panel's internal oscillator/booster to cut idle
-         * current. ST7789 retains GRAM through SLPIN, so the image comes back
-         * on wake and only has to be repainted if a frame was cut short. */
+         * current. GRAM still holds the image, but every register
+         * (MADCTL/COLMOD/inversion/gap/DISPON) is lost -- see wake(). */
         esp_lcd_panel_io_tx_param(lcd_io_handle, 0x10 /* SLPIN */, NULL, 0);
     }
     furi_hal_spi_bus_unlock();
     /* ST7789 requires 5 ms after SLPIN before the next command. */
     furi_delay_ms(5);
+
+    return true;
 }
 
 void furi_hal_display_wake(void) {
     if(!panel_handle) return;
 
     furi_hal_spi_bus_lock();
-    if(lcd_io_handle) {
-        esp_lcd_panel_io_tx_param(lcd_io_handle, 0x11 /* SLPOUT */, NULL, 0);
+    /* Every esp_lcd call -- tx_param (SLPOUT/MADCTL/COLMOD/DISPON) as well as
+     * tx_color -- starts by waiting *unbounded* (portMAX_DELAY) for any
+     * transaction that esp_lcd still counts as in flight
+     * (esp_lcd_panel_io_spi.c: panel_io_spi_tx_param -> get_trans_result).
+     * So if a stripe is still stranded, re-initialising the panel here would
+     * hang forever while holding the SPI bus mutex, which is the same freeze
+     * with a different name. Reap it with a bound first; if it does not land,
+     * refuse to touch the panel at all and say so. */
+    if(!furi_hal_display_drain(FURI_HAL_DISPLAY_DRAIN_TIMEOUT_MS)) {
+        furi_hal_spi_bus_unlock();
+        if(lcd_diag_count < FURI_HAL_DISPLAY_DIAG_LIMIT) {
+            lcd_diag_count++;
+            fw_diag_log(
+                "WAKE stage=panel stranded inflight=%u",
+                (unsigned)lcd_flush_inflight);
+        }
+        /* panel_suspended stays set: painters keep failing closed instead of
+         * blocking inside esp_lcd, so keys and the rest of the system live on. */
+        return;
     }
-    furi_hal_spi_bus_unlock();
-    /* ST7789 datasheet: 120 ms after SLPOUT before any further command or
-     * pixel data. Sleeping on this is what stops the first stripe after a wake
-     * from being dropped, which showed up as a garbled band along the top. */
-    furi_delay_ms(120);
 
-    furi_hal_spi_bus_lock();
-    esp_lcd_panel_disp_on_off(panel_handle, true);
-    /* Drop any completion token left over from a flush that the suspend
-     * interrupted, so the repaint below waits on its own interrupt instead of
-     * matching a stale one. */
+    /* SLPIN does not just park the oscillator: the ST7789 comes back with
+     * every register at its reset value, so assume nothing survived. Re-run the
+     * boot sequence's register set rather than only SLPOUT:
+     *   esp_lcd_panel_init() -> SLPOUT + 100 ms + MADCTL (our swap/mirror
+     *   bits, tracked inside esp_lcd) + COLMOD + RAMCTRL,
+     * then the registers esp_lcd's init() does not re-send: inversion, the
+     * explicit COLMOD, NORON and DISPON. */
+    const esp_err_t init_err = esp_lcd_panel_init(panel_handle);
+    esp_lcd_panel_invert_color(panel_handle, BOARD_LCD_INVERT_COLOR);
+    esp_lcd_panel_swap_xy(panel_handle, BOARD_LCD_SWAP_XY);
+    esp_lcd_panel_mirror(panel_handle, BOARD_LCD_MIRROR_X, BOARD_LCD_MIRROR_Y);
+    esp_lcd_panel_set_gap(panel_handle, BOARD_LCD_GAP_X, BOARD_LCD_GAP_Y);
+    if(lcd_io_handle) {
+        const uint8_t colmod = 0x55; /* 16 bpp RGB565, matches bits_per_pixel */
+        esp_lcd_panel_io_tx_param(lcd_io_handle, 0x3A /* COLMOD */, &colmod, 1);
+        esp_lcd_panel_io_tx_param(lcd_io_handle, 0x13 /* NORON */, NULL, 0);
+    }
+    esp_lcd_panel_disp_on_off(panel_handle, true); /* DISPON */
+    furi_hal_spi_bus_unlock();
+
+    /* ST7789 datasheet: 120 ms after SLPOUT before any further command or
+     * pixel data. esp_lcd_panel_init() already waited 100 ms, so cover the
+     * rest here; that is what stops the first stripe after a wake from being
+     * dropped, which showed up as a garbled band along the top. */
+    furi_delay_ms(20);
+
+    /* The repaint must start from a clean slot: the drain above already saw
+     * the only stripe the halt could have stranded, and a token from it must
+     * not be matched by the first stripe of the repaint. */
+    lcd_flush_inflight = 0;
     if(lcd_flush_done) xSemaphoreTake(lcd_flush_done, 0);
     panel_suspended = false;
-    furi_hal_spi_bus_unlock();
+
+    fw_diag_log("WAKE stage=panel rc=%d", (int)init_err);
 
     /* Repaint the entire panel from the retained framebuffer. The GUI only
-     * commits when its canvas is dirtied, so without this a stripe torn by the
-     * suspend stays broken for as long as the user leaves the device alone. */
+     * commits when its canvas is dirtied, and the halt left a stripe torn, so
+     * without this the screen would keep showing it. */
     if(last_frame) furi_hal_display_commit(last_frame, last_frame_size);
+    /* From here on, the next commit is the desktop/app painting on its own:
+     * that is the resume stage after the retained-frame repaint. */
+    lcd_resume_marker = true;
+
+    /* SLPIN left the panel dark and the sleep path drove the LED to 0. Restore
+     * the level the user had; the floor clamp in set_backlight() guarantees it
+     * is readable even if the last write was the idle floor. */
+    furi_hal_display_set_backlight(backlight_level);
+
+    fw_diag_log(
+        "WAKE stage=paint frame=%d aborts=%u bl=%u",
+        last_frame != NULL,
+        (unsigned)lcd_flush_aborts,
+        (unsigned)backlight_level);
 }
 
 uint16_t furi_hal_display_get_h_res(void) {

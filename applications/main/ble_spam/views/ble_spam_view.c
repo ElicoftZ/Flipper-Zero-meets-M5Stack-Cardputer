@@ -19,17 +19,29 @@ static void ble_spam_view_draw_callback(Canvas* canvas, void* _model) {
 
     const char* dev = model->device_name[0] ? model->device_name : "---";
     snprintf(buf, sizeof(buf), "Device: %.22s", dev);
-    canvas_draw_str(canvas, 2, 24, buf);
+    canvas_draw_str(canvas, 2, 22, buf);
 
     snprintf(buf, sizeof(buf), "Packets: %lu", (unsigned long)model->packet_count);
-    canvas_draw_str(canvas, 2, 34, buf);
+    canvas_draw_str(canvas, 2, 32, buf);
 
     snprintf(buf, sizeof(buf), "Speed: %lums", (unsigned long)model->delay_ms);
-    canvas_draw_str(canvas, 2, 44, buf);
+    canvas_draw_str(canvas, 2, 42, buf);
+
+    /* Last line: the radio verdict. A refused advertising start shows the
+     * reason here (the packet counter stops climbing); a healthy one shows how
+     * long press -> first PDU took. */
+    if(model->error[0]) {
+        snprintf(buf, sizeof(buf), "ERR: %.17s", model->error);
+    } else {
+        snprintf(buf, sizeof(buf), "Radio: %lums", (unsigned long)model->start_ms);
+    }
+    canvas_draw_str(canvas, 2, 52, buf);
 
     canvas_set_font(canvas, FontPrimary);
     if(model->running) {
         canvas_draw_str_aligned(canvas, 64, 63, AlignCenter, AlignBottom, "OK:Pause  ^v:Speed");
+    } else if(model->error[0]) {
+        canvas_draw_str_aligned(canvas, 64, 63, AlignCenter, AlignBottom, "OK:Retry");
     } else {
         canvas_draw_str_aligned(canvas, 64, 63, AlignCenter, AlignBottom, "OK: Start");
     }

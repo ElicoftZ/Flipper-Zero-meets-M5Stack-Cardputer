@@ -126,8 +126,17 @@ static Type4TagError type_4_tag_poller_iso_read(
     const uint8_t chunk_max = instance->data->is_tag_specific ?
                                   MIN(instance->data->chunk_max_read, TYPE_4_TAG_CHUNK_LEN) :
                                   TYPE_4_TAG_CHUNK_LEN;
-    if(offset + length > TYPE_4_TAG_ISO_READ_P_OFFSET_MAX + chunk_max - sizeof(length)) {
-        FURI_LOG_E(TAG, "File too large: %zu bytes", length);
+    /* A CC that declares zero bytes per read would make the chunk loop below
+     * subtract zero forever. */
+    if(chunk_max == 0) {
+        FURI_LOG_E(TAG, "CC declares chunk len 0");
+        return Type4TagErrorWrongFormat;
+    }
+    /* P1/P2 encode the offset as a 15-bit value and the loop below advances
+     * it per chunk, so the whole span has to stay inside what it can encode. */
+    if(offset > TYPE_4_TAG_ISO_READ_P_OFFSET_MAX ||
+       length > TYPE_4_TAG_ISO_READ_P_OFFSET_MAX + 1U - offset) {
+        FURI_LOG_E(TAG, "File too large: offset=%hu len=%hu", offset, length);
         return Type4TagErrorNotSupported;
     }
 
@@ -176,6 +185,12 @@ static Type4TagError type_4_tag_poller_iso_write(
     const uint8_t chunk_max = instance->data->is_tag_specific ?
                                   MIN(instance->data->chunk_max_write, TYPE_4_TAG_CHUNK_LEN) :
                                   TYPE_4_TAG_CHUNK_LEN;
+    /* Same zero-length trap as the read path: every chunk must make
+     * progress. */
+    if(chunk_max == 0) {
+        FURI_LOG_E(TAG, "CC declares chunk len 0");
+        return Type4TagErrorWrongFormat;
+    }
     if(offset + length > TYPE_4_TAG_ISO_READ_P_OFFSET_MAX + chunk_max - sizeof(length)) {
         FURI_LOG_E(TAG, "File too large: %zu bytes", length);
         return Type4TagErrorNotSupported;
@@ -289,6 +304,13 @@ Type4TagError type_4_tag_poller_read_cc(Type4TagPoller* instance) {
         if(error != Type4TagErrorNone) break;
         cc_len = bit_lib_bytes_to_num_be(cc_len_be, sizeof(cc_len_be));
 
+        /* CCLEN is tag-controlled: clamp it before it sizes a buffer. */
+        if(cc_len < TYPE_4_TAG_T4T_CC_MIN_SIZE || cc_len > TYPE_4_TAG_T4T_CC_MAX_SIZE) {
+            FURI_LOG_E(TAG, "CC len out of range: %hu", cc_len);
+            error = Type4TagErrorWrongFormat;
+            break;
+        }
+
         FURI_LOG_D(TAG, "Read CC");
         uint8_t cc_buf[cc_len];
         error = type_4_tag_poller_iso_read(instance, 0, sizeof(cc_buf), cc_buf);
@@ -323,6 +345,17 @@ Type4TagError type_4_tag_poller_read_ndef(Type4TagPoller* instance) {
 
         if(ndef_len == 0) {
             FURI_LOG_D(TAG, "NDEF file is empty");
+            break;
+        }
+
+        /* NLEN is tag-controlled and the read below allocates and fills a
+         * buffer of exactly that size: a file cannot be larger than the max
+         * length the capability container declared, nor larger than the NDEF
+         * buffer the app keeps. */
+        const uint16_t ndef_limit = MIN(instance->data->ndef_max_len, TYPE_4_TAG_DEFAULT_NDEF_SIZE);
+        if(ndef_len > ndef_limit) {
+            FURI_LOG_E(TAG, "NDEF len %hu exceeds limit %hu", ndef_len, ndef_limit);
+            error = Type4TagErrorWrongFormat;
             break;
         }
 

@@ -99,7 +99,11 @@ typedef struct {
     uint32_t frequency;
     Sx126xPacketType packet_type;
     uint16_t preamble_length;
+    uint8_t lora_bandwidth; /**< Sx126xLoraBandwidth of the last LoRa config */
     bool crc;
+    /** Inverted IQ from the last LoRa configuration: transmit() rebuilds the
+     * LoRa packet parameters for every packet and has to restore this bit. */
+    bool lora_invert_iq;
     uint8_t tcxo_voltage; /**< 0 = no TCXO, else SX126x TCXO code */
     bool initialized;
     bool receive_active;

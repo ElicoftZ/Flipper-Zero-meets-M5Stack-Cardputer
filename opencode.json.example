@@ -1,0 +1,23 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "openscale": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "OpenScale",
+      "options": {
+        "baseURL": "https://api.openscale.so/v1",
+        "apiKey": "sk-openscale-plan-REPLACE_ME"
+      },
+      "models": {
+        "deepseek/deepseek-v4.1-flash": {
+          "tool_call": true,
+          "reasoning": true,
+          "attachment": true,
+          "interleaved": { "field": "reasoning_content" },
+          "limit": { "context": 1048568, "output": 384000 }
+        }
+      }
+    }
+  },
+  "model": "openscale/deepseek/deepseek-v4.1-flash"
+}

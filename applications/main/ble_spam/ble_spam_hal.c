@@ -43,14 +43,33 @@ static volatile bool s_advertising = false;
  * *advertising* on exit, and full teardown happens once when leaving the spam
  * section. */
 static bool s_hal_started = false;
+/* The dolphin deed is claimed once per app run by the first real attack, not by
+ * the menu prewarm, so browsing the menu does not bump it. */
+static bool s_deed_claimed = false;
 
-/* Advertising parameters, converted from the old esp_ble_adv_params_t:
- * connectable undirected (allows pairing), all channels, 20-40 ms interval,
- * any scan/connect filter policy. The own address type is passed per call to
- * ble_gap_adv_start() as BLE_OWN_ADDR_RANDOM (spam rotates a random static
- * address per packet). */
-#define SPAM_ADV_ITVL_MIN 0x20 /* 20 ms (0.625 ms units) */
-#define SPAM_ADV_ITVL_MAX 0x40 /* 40 ms */
+/* Advertising parameters.
+
+ * 0x20 = 20 ms in 0.625 ms units and is the shortest legacy interval this
+ * host accepts: ble_gap_adv_validate() rejects itvl_min < 0x20 unless
+ * BLE_HIGH_DUTY_ADV_ITVL is enabled, and it is not in sdkconfig. min == max
+ * on purpose: with a range the controller is free to stretch the interval
+ * towards 40 ms, which halves how often each payload is repeated while it is
+ * on air.
+ *
+ * channel_map 0x07 = channels 37, 38 and 39. Legacy advertising sends one
+ * PDU per enabled channel per advertising event, so 3 PDUs go out every
+ * 20 ms and a phone scanning any single channel still hears the payload.
+ *
+ * disc_mode NON: the spam payloads are never scannable (no scan response
+ * data is set), so advertising is ADV_IND or ADV_NONCONN_IND and nothing
+ * answers SCAN_REQ. The own address type is BLE_OWN_ADDR_RANDOM: spam
+ * rotates a random static address per packet. */
+#define SPAM_ADV_ITVL 0x20
+#define SPAM_ADV_CHANNEL_MAP 0x07
+/* One retry per start attempt for a busy connection slot, then give up and
+ * report: a refused start must not turn into a retry loop. */
+#define SPAM_ADV_START_ATTEMPTS 3
+#define SPAM_ADV_RETRY_DELAY_MS 5
 
 /* Stack bring-up hooks: spam only advertises, it registers no GATT services. */
 static const FuriBleStackHooks spam_stack_hooks = {0};
@@ -65,14 +84,15 @@ static int spam_gap_event(struct ble_gap_event* event, void* arg) {
         break;
     case BLE_GAP_EVENT_CONNECT:
         /* NimBLE clears the slave state on an inbound connection WITHOUT
-         * raising ADV_COMPLETE (ble_gap.c: ble_gap_slave_reset_state()), and
-         * spam advertises connectable because the payloads require it. An
-         * accepted link therefore sits in the single connection slot
-         * (MAX_CONNECTIONS=1) and every later ble_gap_adv_start() fails with
-         * BLE_HS_ENOMEM, because connectable advertising needs a free
-         * connection object (ble_hs_conn_can_alloc()). Spam stopped silently
-         * and permanently the first time a phone or scanner connected.
-         * Spam never wants a peer: drop the link immediately. */
+         * raising ADV_COMPLETE (ble_gap.c: ble_gap_slave_reset_state()),
+         * and the pair-prompt payloads advertise connectable because
+         * Android's Fast Pair searcher needs a connectable advertisement.
+         * An accepted link therefore sits in the single connection slot
+         * (MAX_CONNECTIONS=1) and a later connectable
+         * ble_gap_adv_start() fails with BLE_HS_ENOMEM, because
+         * connectable advertising needs a free connection object
+         * (ble_hs_conn_can_alloc()). Spam never wants a peer: drop the
+         * link immediately so the slot goes back to advertising. */
         s_advertising = false;
         if(event->connect.status == 0) {
             ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
@@ -120,7 +140,26 @@ bool ble_spam_hal_have_ram(void) {
     return heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= BLE_SPAM_MIN_FREE_INTERNAL;
 }
 
-bool ble_spam_hal_start(void) {
+/* Random static address (top two bits of the MSB set), written while
+ * advertising is stopped. ble_hs_id_set_rnd() issues HCI LE Set Random Address
+ * and returns on Command Complete, so no wait is needed after it. */
+static BleSpamHalResult ble_spam_hal_rotate_addr(void) {
+    /* NimBLE order: val[5] is the most significant octet of the address. */
+    uint8_t addr[6];
+    furi_hal_random_fill_buf(addr, 6);
+    /* Random static address: top two bits of MSB must be 11 (0xC0..0xFF). */
+    addr[5] = (addr[5] & 0x3F) | 0xC0;
+    int rc = ble_hs_id_set_rnd(addr);
+    if(rc != 0) {
+        /* Only rejected for a malformed static address (all-zero / all-one
+         * random part), which is a 1-in-2^46 event. */
+        ESP_LOGW(TAG, "ble_hs_id_set_rnd: %d", rc);
+        return BleSpamHalErrRefused;
+    }
+    return BleSpamHalOk;
+}
+
+static bool ble_spam_hal_bringup(void) {
     // Already up from a previous attack in this session: reuse it. This is what
     // keeps repeated attacks from cycling (and leaking) the controller.
     if(s_hal_started) {
@@ -186,12 +225,29 @@ bool ble_spam_hal_start(void) {
     // Set an initial random static address so that the first advertising
     // start can use BLE_OWN_ADDR_RANDOM without falling back to an invalid
     // zero address.
-    ble_spam_hal_set_random_addr();
+    ble_spam_hal_rotate_addr();
 
     s_hal_started = true;
     ESP_LOGI(TAG, "BLE spam HAL ready");
-    dolphin_deed(DolphinDeedBleSpam);
     return true;
+}
+
+bool ble_spam_hal_start(void) {
+    // Already up from a previous attack in this session: reuse it. This is what
+    // keeps repeated attacks from cycling (and leaking) the controller.
+    if(!ble_spam_hal_bringup()) return false;
+    /* Claim the deed once per app run, on the first real attack: the menu
+     * prewarm brings the radio up without it, and reusing a warm radio must
+     * not bump the counters again. */
+    if(!s_deed_claimed) {
+        s_deed_claimed = true;
+        dolphin_deed(DolphinDeedBleSpam);
+    }
+    return true;
+}
+
+bool ble_spam_hal_prewarm(void) {
+    return ble_spam_hal_bringup();
 }
 
 void ble_spam_hal_stop(void) {
@@ -208,82 +264,103 @@ void ble_spam_hal_stop(void) {
     s_hal_started = false;
     ESP_LOGI(TAG, "Stopping BLE spam HAL...");
 
-    // Stop advertising
-    if(s_advertising) {
-        ble_gap_adv_stop();
-        s_advertising = false;
-        furi_delay_ms(50);
-    }
+    // Stop advertising (synchronous: returns on the controller's Command
+    // Complete, so the stack is quiet before it is torn down).
+    ble_spam_hal_stop_adv();
 
     ble_spam_hal_radio_teardown();
 
     ESP_LOGI(TAG, "BLE spam HAL stopped, btshim restored");
 }
 
-bool ble_spam_hal_set_adv_data(const uint8_t* data, uint8_t len) {
-    if(len > 31) return false;
+BleSpamHalResult
+    ble_spam_hal_adv_cycle(const uint8_t* data, uint8_t len, bool connectable) {
+    if(!s_hal_started) return BleSpamHalErrNotStarted;
+    if(len == 0 || len > BLE_SPAM_ADV_DATA_MAX) return BleSpamHalErrAdvData;
 
-    /* NimBLE: setting the payload and starting advertising are synchronous
-     * calls (the old Bluedroid flow waited for ADV_DATA_RAW_SET_COMPLETE and
-     * started from the callback). Stop any running instance first — the
-     * controller rejects LE Set Advertising Data with Command Disallowed while
-     * advertising is enabled, and ble_gap_adv_set_data() does not guard against
-     * that itself. Trust the host's real state over the shadow flag. */
-    if(s_advertising || ble_gap_adv_active()) {
-        ble_gap_adv_stop();
-        s_advertising = false;
-    }
+    /* Stop first: the controller rejects LE Set Advertising Data with Command
+     * Disallowed while an advertising instance is enabled, and rejects LE Set
+     * Random Address while advertising, and ble_gap_adv_set_data() does not
+     * guard against that itself. Trust the host's real state over the shadow
+     * flag. */
+    ble_spam_hal_stop_adv();
+
+    BleSpamHalResult res = ble_spam_hal_rotate_addr();
+    if(res != BleSpamHalOk) return res;
 
     int rc = ble_gap_adv_set_data(data, len);
     if(rc != 0) {
-        ESP_LOGE(TAG, "ble_gap_adv_set_data: %d", rc);
-        return false;
+        ESP_LOGW(TAG, "ble_gap_adv_set_data: %d", rc);
+        return BleSpamHalErrRefused;
     }
 
     struct ble_gap_adv_params adv_params = {
-        .conn_mode = BLE_GAP_CONN_MODE_UND,   // connectable, allows pairing
-        .disc_mode = BLE_GAP_DISC_MODE_GEN,
-        .itvl_min = SPAM_ADV_ITVL_MIN,        // 20 ms
-        .itvl_max = SPAM_ADV_ITVL_MAX,        // 40 ms
-        .channel_map = BLE_GAP_ADV_DFLT_CHANNEL_MAP,
+        /* ADV_IND for the pairing prompts (Android's Fast Pair searcher only
+         * considers a connectable advertisement), ADV_NONCONN_IND for the
+         * continuity popups, which only need to be scanned: a phone cannot
+         * connect and therefore cannot take the single connection slot the
+         * spam needs. */
+        .conn_mode = connectable ? BLE_GAP_CONN_MODE_UND : BLE_GAP_CONN_MODE_NON,
+        .disc_mode = BLE_GAP_DISC_MODE_NON,
+        .itvl_min = SPAM_ADV_ITVL,
+        .itvl_max = SPAM_ADV_ITVL,
+        .channel_map = SPAM_ADV_CHANNEL_MAP,
         .filter_policy = BLE_HCI_CONN_FILT_NO_WL,
     };
-    rc = ble_gap_adv_start(BLE_OWN_ADDR_RANDOM, NULL, BLE_HS_FOREVER,
-                           &adv_params, spam_gap_event, NULL);
-    if(rc != 0) {
-        ESP_LOGW(TAG, "ble_gap_adv_start: %d", rc);
-        return false;
+
+    for(uint8_t attempt = 0; attempt < SPAM_ADV_START_ATTEMPTS; attempt++) {
+        rc = ble_gap_adv_start(
+            BLE_OWN_ADDR_RANDOM, NULL, BLE_HS_FOREVER, &adv_params, spam_gap_event, NULL);
+        if(rc == 0) {
+            s_advertising = true;
+            return BleSpamHalOk;
+        }
+        /* Only a busy connection slot is worth retrying: spam_gap_event
+         * terminates any accepted link, so the slot frees within a few
+         * milliseconds. Everything else is a real refusal and is reported. */
+        if(rc != BLE_HS_ENOMEM || attempt + 1 >= SPAM_ADV_START_ATTEMPTS) break;
+        furi_delay_ms(SPAM_ADV_RETRY_DELAY_MS);
+        ble_spam_hal_stop_adv();
     }
-    s_advertising = true;
-    return true;
+
+    ESP_LOGW(TAG, "ble_gap_adv_start: %d (connectable=%d)", rc, connectable);
+    switch(rc) {
+    case BLE_HS_ENOMEM:
+        return BleSpamHalErrNoAdvSlot;
+    case BLE_HS_EDISABLED:
+        return BleSpamHalErrStackDown;
+    default:
+        return BleSpamHalErrRefused;
+    }
 }
 
 void ble_spam_hal_stop_adv(void) {
     /* ble_gap_adv_active() is a plain read of the host's slave state, so it
      * cannot be stale the way the shadow flag can. Without this check a stale
      * flag leaves advertising on, and the next set_adv_data is refused by the
-     * controller for the rest of the session. */
+     * controller for the rest of the session. ble_gap_adv_stop() returns on
+     * the controller's Command Complete, so advertising is already off when
+     * this returns -- no delay needed. */
     if(s_advertising || ble_gap_adv_active()) {
         ble_gap_adv_stop();
         s_advertising = false;
     }
-    furi_delay_ms(2);
 }
 
-void ble_spam_hal_set_random_addr(void) {
-    /* NimBLE order: val[5] is the most significant octet of the address. */
-    uint8_t addr[6];
-    furi_hal_random_fill_buf(addr, 6);
-    // Random static address: top two bits of MSB must be 11 (0xC0..0xFF).
-    addr[5] = (addr[5] & 0x3F) | 0xC0;
-    /* ble_hs_id_set_rnd writes the HCI LE_Set_Random_Address command
-     * synchronously — no event wait needed (the old code polled for
-     * SET_STATIC_RAND_ADDR_EVT). Must not be called while advertising, but
-     * the caller already stopped it (see ble_spam_hal_set_adv_data). */
-    int rc = ble_hs_id_set_rnd(addr);
-    if(rc != 0) {
-        ESP_LOGW(TAG, "ble_hs_id_set_rnd: %d", rc);
-        return;
+const char* ble_spam_hal_result_text(BleSpamHalResult result) {
+    switch(result) {
+    case BleSpamHalOk:
+        return "ok";
+    case BleSpamHalErrNotStarted:
+        return "radio not up";
+    case BleSpamHalErrAdvData:
+        return "bad adv data";
+    case BleSpamHalErrNoAdvSlot:
+        return "no adv slot";
+    case BleSpamHalErrStackDown:
+        return "stack went down";
+    case BleSpamHalErrRefused:
+    default:
+        return "adv refused";
     }
-    furi_delay_ms(2);
 }

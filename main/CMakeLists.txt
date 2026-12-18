@@ -37,7 +37,7 @@ endif()
 idf_component_register(
     SRCS "app_main.c" "${ESP32_FAM_REGISTRY_C}"
     INCLUDE_DIRS "."
-    REQUIRES furi furi_hal input notification gui locale storage loader desktop btshim app_update momentum
+    REQUIRES furi furi_hal input notification gui locale storage loader desktop btshim app_update momentum crashlog
     LDFRAGMENTS "main.lf"
     EMBED_FILES "${ESP32_DIR}/sdcard/dolphin/firstboot.bin"
 )
@@ -45,6 +45,12 @@ idf_component_register(
 # Control Center tiles have no live caller yet. Keep I_CC_Icons and the icon
 # sections it references in flash until the Control Center port lands.
 idf_build_set_property(LINK_OPTIONS "-Wl,--undefined=I_CC_Icons" APPEND)
+
+# QEMU bring-up (main/Kconfig.projbuild): the fail-soft paths in app_main.c are
+# gated on the FLIPPER_QEMU macro, which only the QEMU sdkconfig overlay sets.
+if(CONFIG_FLIPPER_QEMU)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE FLIPPER_QEMU=1)
+endif()
 
 if(NOT CMAKE_SCRIPT_MODE_FILE)
     include("${ESP32_FAM_PORTED_CMAKE}")

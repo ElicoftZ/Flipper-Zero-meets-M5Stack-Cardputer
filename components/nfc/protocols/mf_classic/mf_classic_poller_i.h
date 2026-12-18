@@ -2,6 +2,7 @@
 
 #include "mf_classic_poller.h"
 #include <protocols/iso14443_3a/iso14443_3a_poller_i.h>
+#include <furi_hal_nfc.h>
 #include <bit_lib.h>
 #include <helpers/iso14443_crc.h>
 #include <helpers/crypto1.h>
@@ -22,6 +23,20 @@ extern "C" {
 #define MF_CLASSIC_NESTED_RETRY_MAXIMUM         (60)
 #define MF_CLASSIC_NESTED_HARD_RETRY_MAXIMUM    (3)
 #define MF_CLASSIC_NESTED_CALIBRATION_COUNT     (21)
+/* How many times one block read/re-auth is retried before the sector block is
+ * dropped. A card still on the coil usually answers the next attempt; the budget
+ * keeps the loop bounded (a block costs at most 1 + N exchanges) and the screen
+ * counts the retries. */
+/* One attempt per block by default so the crack is quick: three retries over
+ * the dictionary tripled the time for a tag that answers. The HALT wake now
+ * handles the transient miss this bound was compensating for. */
+#define MF_CLASSIC_BLOCK_RETRY_MAX              (1)
+/* How many consecutive activation misses a running attack survives before the
+ * card is reported lost. Each miss costs one full 3A wake activation (WUPA, or
+ * a field cycle on a front end without WUPA), so the budget stays small and is
+ * only touched by the activation path: a PICC that answers again gets the whole
+ * budget back, a PICC that stays silent for this many wake attempts is gone. */
+#define MF_CLASSIC_WAKE_RETRY_MAX               (3)
 #define MF_CLASSIC_NESTED_LOGS_FILE_NAME        ".nested.log"
 #define MF_CLASSIC_NESTED_SYSTEM_DICT_FILE_NAME "mf_classic_dict_nested.nfc"
 #define MF_CLASSIC_NESTED_USER_DICT_FILE_NAME   "mf_classic_dict_user_nested.nfc"
@@ -150,6 +165,9 @@ typedef struct {
     uint16_t d_min;
     uint16_t d_max;
     uint8_t attempt_count;
+    /* Consecutive failed attempts on current_block. Reset on success and on a
+     * sector change; never exceeds MF_CLASSIC_BLOCK_RETRY_MAX. */
+    uint8_t retry_count;
     KeysDict* mf_classic_system_dict;
     KeysDict* mf_classic_user_dict;
     // Hardnested
@@ -180,6 +198,17 @@ struct MfClassicPoller {
     MfClassicPollerState state;
     MfClassicAuthState auth_state;
     MfClassicCardState card_state;
+    /* This poller halted the PICC and the front end cannot wake it with a
+     * frame (see mf_classic_poller_halt()); the next Ready is the 3A poller's
+     * stale Activated state and the field has to be cycled before the phase
+     * resumes. */
+    bool card_halted;
+    /* Consecutive activation misses while the attack runs. Only the activation
+     * path changes it: the block-read retries and the per-sector progress have
+     * their own counters in the mode context, so a successful block read cannot
+     * restore the activation budget and a single miss cannot end a crack that
+     * is progressing. */
+    uint8_t wake_retry_count;
 
     MfClassicType current_type_check;
     uint8_t sectors_total;
@@ -251,6 +280,15 @@ typedef union {
 } MfClassicPollerContextData;
 
 MfClassicError mf_classic_process_error(Iso14443_3aError error);
+
+/* A PN532 front end carries the MIFARE authentication itself and hands every
+ * post-auth block exchange back in plaintext; any other front end has no native
+ * auth and this stack has to run Crypto1. The capability is a property of the
+ * backend, never of "an auth happened to succeed", so it has one definition
+ * here and is used by both the frame paths and the activation wake decision. */
+static inline bool mf_classic_poller_has_native_auth(void) {
+    return furi_hal_nfc_uses_native_mf_auth();
+}
 
 MfClassicPoller* mf_classic_poller_alloc(Iso14443_3aPoller* iso14443_3a_poller);
 

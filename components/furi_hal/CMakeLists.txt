@@ -69,6 +69,16 @@ else()
     list(APPEND FURI_HAL_SRCS "furi_hal_usb_hid_stub.c")
 endif()
 
+# QEMU-only display sink (see sdkconfig.qemu): composites panel rects into an
+# internal framebuffer and flattens each frame to a P6 PPM capture file instead
+# of pushing pixels to the ST7789 over SPI, which the emulator does not model.
+# CONFIG_FLIPPER_QEMU_DISPLAY is undefined in every real-hardware build, so the
+# if() is false, the source list is untouched and the firmware is byte-identical.
+if(CONFIG_FLIPPER_QEMU_DISPLAY)
+    list(APPEND FURI_HAL_SRCS "furi_hal_display_qemu.c")
+    list(APPEND FURI_HAL_REQUIRES esp_partition)
+endif()
+
 idf_component_register(
     SRCS ${FURI_HAL_SRCS}
     INCLUDE_DIRS "." ".." "../.." "boards"
@@ -80,7 +90,23 @@ target_compile_definitions(${COMPONENT_LIB} PUBLIC
     BOARD_INCLUDE="board_${FLIPPER_BOARD}.h"
 )
 
+# Map the sdkconfig symbol to the macro furi_hal_display.c tests with #ifdef.
+# Absent on real hardware: nothing is defined and the commit path is unchanged.
+if(CONFIG_FLIPPER_QEMU_DISPLAY)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE FLIPPER_QEMU_DISPLAY)
+endif()
+
 target_compile_options(${COMPONENT_LIB} PRIVATE
     -Wno-error=implicit-function-declaration
     -Wno-error=builtin-declaration-mismatch
 )
+
+# QEMU bring-up: main/Kconfig.projbuild defines CONFIG_FLIPPER_QEMU (set only by
+# sdkconfig.qemu), and the C sources gate the fail-soft peripheral paths on the
+# FLIPPER_QEMU macro. Mapped here, per component, because CONFIG_* is only
+# populated once project() has parsed the sdkconfig — too late for a top-level
+# add_compile_definitions() to reach the component targets.
+if(CONFIG_FLIPPER_QEMU)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE FLIPPER_QEMU=1)
+    message(STATUS "Flipper QEMU build: fail-soft peripheral init enabled")
+endif()

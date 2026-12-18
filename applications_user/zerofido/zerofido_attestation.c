@@ -17,6 +17,8 @@
 
 #include "zerofido_attestation.h"
 
+#include <string.h>
+
 #if ZF_PACKED_ATTESTATION
 #include "attestation/local.h"
 #include "zerofido_crypto.h"
@@ -39,6 +41,24 @@ static const uint8_t zf_attestation_aaguid[ZF_AAGUID_LEN] = {
 };
 static const char zf_attestation_aaguid_string[] = "b51a976a-0b02-40aa-9d8a-36c8b91bbd1a";
 static int8_t zf_attestation_consistency_cache = -1;
+static bool zf_attestation_aaguid_string_is_consistent(void) {
+    static const char hex[] = "0123456789abcdef";
+    char expected[37];
+    size_t out = 0;
+
+    for (size_t i = 0; i < ZF_AAGUID_LEN; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) {
+            expected[out++] = '-';
+        }
+        expected[out++] = hex[zf_attestation_aaguid[i] >> 4];
+        expected[out++] = hex[zf_attestation_aaguid[i] & 0x0FU];
+    }
+    expected[out] = '\0';
+
+    return out == 36U && strlen(zf_attestation_aaguid_string) == 36U &&
+           memcmp(expected, zf_attestation_aaguid_string, sizeof(expected)) == 0;
+}
+
 #if ZF_PACKED_ATTESTATION
 static size_t zf_attestation_leaf_cert_len_cache = 0;
 
@@ -76,6 +96,40 @@ static const ZfLocalAttestationProfile zf_attestation_local_profile = {
     .identity = zf_attestation_aaguid,
     .identity_len = sizeof(zf_attestation_aaguid),
 };
+
+/*
+ * Packed attestation signs authData whose AAGUID must match the AAGUID embedded
+ * in the leaf certificate's FIDO extension (OID 1.3.6.1.4.1.45724.1.1.4, encoded
+ * as OCTET STRING wrapping OCTET STRING). A drift here makes relying parties
+ * reject the attestation statement while the credential itself still works.
+ */
+static bool zf_attestation_extensions_embed_aaguid(void) {
+    static const uint8_t aaguid_oid[] = {
+        0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0xE5, 0x1C, 0x01, 0x01, 0x04,
+    };
+    const size_t oid_len = sizeof(aaguid_oid);
+    const size_t value_len = 4U + ZF_AAGUID_LEN;
+    size_t limit = 0;
+
+    if (sizeof(zf_attestation_local_extensions) < oid_len + value_len) {
+        return false;
+    }
+    limit = sizeof(zf_attestation_local_extensions) - (oid_len + value_len);
+    for (size_t i = 0; i <= limit; ++i) {
+        const uint8_t *der = NULL;
+
+        if (memcmp(&zf_attestation_local_extensions[i], aaguid_oid, oid_len) != 0) {
+            continue;
+        }
+        der = &zf_attestation_local_extensions[i + oid_len];
+        if (der[0] == 0x04U && der[1] == 0x12U && der[2] == 0x04U && der[3] == 0x10U &&
+            memcmp(&der[4], zf_attestation_aaguid, ZF_AAGUID_LEN) == 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
 #endif
 
 const uint8_t *zf_attestation_get_aaguid(void) {
@@ -111,14 +165,15 @@ bool zf_attestation_ensure_ready(void) {
     bool ok = false;
 
     if (zf_attestation_consistency_cache > 0) {
-        return zf_attestation_consistency_cache != 0;
+        return true;
     }
 
     zf_telemetry_log("attestation ensure before");
-    ok = zf_local_attestation_ensure_assets(&zf_attestation_local_profile);
+    ok = zf_attestation_validate_consistency();
     if (ok) {
         size_t cert_len = 0;
-        ok = zf_attestation_get_leaf_cert_der_len(&cert_len);
+        ok = zf_local_attestation_ensure_assets(&zf_attestation_local_profile) &&
+             zf_attestation_get_leaf_cert_der_len(&cert_len);
     }
     if (ok) {
         zf_attestation_consistency_cache = 1;
@@ -133,6 +188,7 @@ bool zf_attestation_load_leaf_cert_der(uint8_t *out, size_t out_capacity, size_t
     if (!out || !out_len) {
         return false;
     }
+    *out_len = 0;
     zf_telemetry_log("attestation cert before");
     ok = zf_local_attestation_load_cert(&zf_attestation_local_profile, out, out_capacity, out_len);
     zf_telemetry_log(ok ? "attestation cert after ok" : "attestation cert after failed");
@@ -145,9 +201,10 @@ bool zf_attestation_sign_input(const uint8_t *input, size_t input_len, uint8_t *
     uint8_t private_key[ZF_PRIVATE_KEY_LEN];
     bool ok = false;
 
-    if (!input || input_len == 0 || !out || !out_len) {
+    if (!input || input_len == 0 || !out || out_capacity == 0U || !out_len) {
         return false;
     }
+    *out_len = 0;
 
     zf_telemetry_log("attestation sign before");
     zf_crypto_sha256(input, input_len, hash);
@@ -167,9 +224,10 @@ bool zf_attestation_sign_parts(const uint8_t *first, size_t first_len, const uin
     bool ok = false;
 
     if ((!first && first_len > 0U) || (!second && second_len > 0U) ||
-        first_len + second_len == 0U || !out || !out_len) {
+        first_len + second_len == 0U || !out || out_capacity == 0U || !out_len) {
         return false;
     }
+    *out_len = 0;
 
     zf_telemetry_log("attestation sign before");
     zf_crypto_sha256_concat(first, first_len, second, second_len, hash);
@@ -230,12 +288,19 @@ bool zf_attestation_sign_parts(const uint8_t *first, size_t first_len, const uin
 #endif
 
 bool zf_attestation_validate_consistency(void) {
+    bool ok = false;
+
     if (zf_attestation_consistency_cache >= 0) {
         return zf_attestation_consistency_cache != 0;
     }
 
-    bool ok = sizeof(zf_attestation_aaguid) == ZF_AAGUID_LEN &&
-              sizeof(zf_attestation_aaguid_string) == 37;
+    ok = sizeof(zf_attestation_aaguid) == ZF_AAGUID_LEN &&
+         zf_attestation_aaguid_string_is_consistent();
+#if ZF_PACKED_ATTESTATION
+    if (ok) {
+        ok = zf_attestation_extensions_embed_aaguid();
+    }
+#endif
     zf_attestation_consistency_cache = ok ? 1 : 0;
     return ok;
 }

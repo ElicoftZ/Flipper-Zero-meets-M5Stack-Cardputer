@@ -116,6 +116,7 @@ enum {
     ZfPinMenuItemChange = 1,
     ZfPinMenuItemRemove = 2,
     ZfPinMenuItemResume = 3,
+    ZfPinMenuItemWait = 4,
 };
 
 typedef struct {
@@ -175,13 +176,14 @@ static bool zerofido_pin_status_message(uint8_t status, FuriString *error) {
     case ZF_CTAP_SUCCESS:
         return true;
     case ZF_CTAP_ERR_PIN_POLICY_VIOLATION:
-        furi_string_set(error, "PIN must be\n4-63 chars");
+        furi_string_set(error, "PIN must be\n4-63 characters");
         break;
     case ZF_CTAP_ERR_PIN_INVALID:
         furi_string_set(error, "Current PIN\nis incorrect");
         break;
     case ZF_CTAP_ERR_PIN_AUTH_BLOCKED:
-        furi_string_set(error, "PIN attempts are\nblocked");
+    case ZF_CTAP_ERR_PIN_BLOCKED:
+        furi_string_set(error, "PIN locked\nwait, then Resume");
         break;
     case ZF_CTAP_ERR_PIN_NOT_SET:
         furi_string_set(error, "PIN is not set");
@@ -196,11 +198,12 @@ static bool zerofido_pin_status_message(uint8_t status, FuriString *error) {
 static const char *zerofido_pin_status_text(uint8_t status) {
     switch (status) {
     case ZF_CTAP_ERR_PIN_POLICY_VIOLATION:
-        return "PIN must be 4-63 chars";
+        return "PIN must be 4-63 characters";
     case ZF_CTAP_ERR_PIN_INVALID:
         return "Current PIN is incorrect";
     case ZF_CTAP_ERR_PIN_AUTH_BLOCKED:
-        return "PIN attempts are blocked";
+    case ZF_CTAP_ERR_PIN_BLOCKED:
+        return "PIN locked - use Resume";
     case ZF_CTAP_ERR_PIN_NOT_SET:
         return "PIN is not set";
     default:
@@ -209,11 +212,10 @@ static const char *zerofido_pin_status_text(uint8_t status) {
 }
 
 static uint8_t zerofido_pin_length_status(const char *text) {
-    size_t pin_len = strlen(text);
-    if (pin_len < 4 || pin_len > 63) {
-        return ZF_CTAP_ERR_PIN_POLICY_VIOLATION;
+    if (zerofido_pin_policy_is_valid(text)) {
+        return ZF_CTAP_SUCCESS;
     }
-    return ZF_CTAP_SUCCESS;
+    return ZF_CTAP_ERR_PIN_POLICY_VIOLATION;
 }
 
 static ZfPinBuffers *zerofido_pin_buffers_acquire(ZerofidoApp *app) {
@@ -247,6 +249,19 @@ static void zerofido_pin_reset_buffers(ZerofidoApp *app) {
     app->pin_confirm_action = ZfPinConfirmActionNone;
 }
 
+/*
+ * Wipes the typed PIN without freeing its storage: the text input view still
+ * points at pin_buffers->input while it is being popped, so the memory has to
+ * stay valid until the view is gone.
+ */
+static void zerofido_pin_wipe_buffers_in_place(ZerofidoApp *app) {
+    if (!app || !app->pin_buffers) {
+        return;
+    }
+    zf_crypto_secure_zero(app->pin_buffers, sizeof(*app->pin_buffers));
+    app->pin_input_state = ZfPinInputNone;
+}
+
 static bool zerofido_interaction_pending(ZerofidoApp *app) {
     bool pending = false;
 
@@ -272,7 +287,10 @@ static bool zerofido_assertion_selection_pending(ZerofidoApp *app) {
 
 static void zerofido_refresh_pin_menu(ZerofidoApp *app) {
     bool pin_is_set = false;
-    bool pin_auth_blocked = false;
+    bool pin_retry_blocked = false;
+    uint8_t pin_retries = 0;
+    uint32_t pin_wait_ms = 0;
+    char header[28];
 
     if (!zerofido_ui_ensure_view(app, ZfViewPinMenu)) {
         return;
@@ -280,11 +298,27 @@ static void zerofido_refresh_pin_menu(ZerofidoApp *app) {
 
     furi_mutex_acquire(app->ui_mutex, FuriWaitForever);
     pin_is_set = zerofido_pin_is_set(&app->pin_state);
-    pin_auth_blocked = zerofido_pin_is_auth_blocked(&app->pin_state);
+    pin_retry_blocked = zerofido_pin_is_retry_blocked(&app->pin_state);
+    pin_retries = zerofido_pin_get_retries(&app->pin_state);
+    pin_wait_ms = zerofido_pin_get_retry_delay_ms(&app->pin_state);
     furi_mutex_release(app->ui_mutex);
 
+    if (!pin_is_set) {
+        snprintf(header, sizeof(header), "PIN not set");
+    } else if (pin_wait_ms > 0U) {
+        /* The growing post-failure delay is running: say how long is left. */
+        snprintf(header, sizeof(header), "PIN wait %us", (unsigned)((pin_wait_ms + 999U) / 1000U));
+    } else if (pin_retry_blocked) {
+        /* The durable counter is exhausted: only the local resume ceremony can
+         * arm another attempt. */
+        snprintf(header, sizeof(header), "PIN locked");
+    } else {
+        snprintf(header, sizeof(header), "PIN %u tr%s left", (unsigned)pin_retries,
+                 pin_retries == 1U ? "y" : "ies");
+    }
+
     submenu_reset(app->pin_menu);
-    submenu_set_header(app->pin_menu, "PIN");
+    submenu_set_header(app->pin_menu, header);
 
     if (!pin_is_set) {
         submenu_add_item(app->pin_menu, "Set PIN", ZfPinMenuItemSet, zerofido_pin_menu_callback,
@@ -294,7 +328,17 @@ static void zerofido_refresh_pin_menu(ZerofidoApp *app) {
         return;
     }
 
-    if (pin_auth_blocked) {
+    if (pin_wait_ms > 0U) {
+        /* The growing failure delay is time-based; only waiting or resuming
+         * (once the block flag is cleared) can unlock the key. */
+        submenu_add_item(app->pin_menu, "Wait it out", ZfPinMenuItemWait,
+                         zerofido_pin_menu_callback, app);
+        app->pin_menu_selected_index = ZfPinMenuItemWait;
+        submenu_set_selected_item(app->pin_menu, app->pin_menu_selected_index);
+        return;
+    }
+
+    if (pin_retry_blocked) {
         submenu_add_item(app->pin_menu, "Resume PIN attempts", ZfPinMenuItemResume,
                          zerofido_pin_menu_callback, app);
         app->pin_menu_selected_index = ZfPinMenuItemResume;
@@ -366,7 +410,7 @@ static void zerofido_open_pin_confirm(ZerofidoApp *app) {
 
 static void zerofido_open_pin_resume_confirm(ZerofidoApp *app) {
     zerofido_open_pin_confirm_dialog(app, ZfPinConfirmActionResume, ZfViewPinMenu, "Resume PIN?",
-                                     "Allow PIN retries again\nwithout power cycling", "Resume");
+                                     "Arm one PIN attempt\n(lockout wait stays)", "Resume");
 }
 
 static void zerofido_open_startup_reset_confirm(ZerofidoApp *app) {
@@ -933,6 +977,7 @@ static void zerofido_pin_input_result_callback(void *context) {
         if (!zerofido_begin_local_maintenance(app)) {
             zerofido_notify_error(app);
             zerofido_ui_set_status(app, "Busy, try again");
+            zerofido_pin_reset_buffers(app);
             zerofido_ui_switch_to_view(app, ZfViewPinMenu);
             return;
         }
@@ -952,6 +997,7 @@ static void zerofido_pin_input_result_callback(void *context) {
         if (!zerofido_begin_local_maintenance(app)) {
             zerofido_notify_error(app);
             zerofido_ui_set_status(app, "Busy, try again");
+            zerofido_pin_reset_buffers(app);
             zerofido_ui_switch_to_view(app, ZfViewPinMenu);
             return;
         }
@@ -979,6 +1025,11 @@ static void zerofido_pin_input_result_callback(void *context) {
     } else {
         zerofido_notify_error(app);
         zerofido_ui_set_status(app, zerofido_pin_status_text(status));
+        /* The typed PIN is done with, and a wrong one consumed a retry: wipe
+         * the scratch and rebuild the menu so its header shows the remaining
+         * tries (or the lockout) instead of a stale count. */
+        zerofido_pin_reset_buffers(app);
+        zerofido_refresh_pin_menu(app);
         zerofido_ui_refresh_status_line(app);
     }
 
@@ -1069,7 +1120,7 @@ static void zerofido_pin_confirm_result_callback(DialogExResult result, void *co
             } else if (action == ZfPinConfirmActionResume) {
                 zerofido_pin_reset_buffers(app);
                 zerofido_refresh_pin_menu(app);
-                zerofido_ui_set_status(app, "PIN attempts resumed");
+                zerofido_ui_set_status(app, "PIN retry unlocked");
                 zerofido_ui_refresh_status_line(app);
             } else {
                 zerofido_pin_reset_buffers(app);
@@ -1114,6 +1165,11 @@ static void zerofido_pin_menu_callback(void *context, uint32_t index) {
     case ZfPinMenuItemResume:
         zerofido_pin_reset_buffers(app);
         zerofido_open_pin_resume_confirm(app);
+        break;
+    case ZfPinMenuItemWait:
+        zerofido_notify_error(app);
+        zerofido_ui_set_status(app, "PIN locked - wait out the delay");
+        zerofido_ui_refresh_status_line(app);
         break;
     default:
         break;
@@ -1390,17 +1446,27 @@ static uint32_t zerofido_credential_detail_previous_callback(void *context) {
 }
 
 static uint32_t zerofido_pin_menu_previous_callback(void *context) {
-    UNUSED(context);
+    ZerofidoApp *app = context;
+
+    /* Leaving the PIN menu drops the scratch PIN state entirely. */
+    zerofido_pin_reset_buffers(app);
     return ZfViewSettings;
 }
 
 static uint32_t zerofido_pin_input_previous_callback(void *context) {
-    UNUSED(context);
+    ZerofidoApp *app = context;
+
+    /* Leaving the entry view abandons the PIN: wipe what was typed rather than
+     * leaving it in RAM until the next prompt is opened. */
+    zerofido_pin_wipe_buffers_in_place(app);
     return ZfViewPinMenu;
 }
 
 static uint32_t zerofido_pin_confirm_previous_callback(void *context) {
     ZerofidoApp *app = context;
+
+    /* Backing out of a confirm dialog abandons the PIN entry. */
+    zerofido_pin_wipe_buffers_in_place(app);
     return app ? app->pin_confirm_return_view : ZfViewPinMenu;
 }
 
@@ -1594,7 +1660,9 @@ static bool zerofido_navigation_callback(void *context) {
     ViewDispatcher *dispatcher = NULL;
     furi_assert(app);
 
-    if (zerofido_ui_deny_pending_interaction(app)) {
+    if (zerofido_ui_cancel_pending_interaction(app)) {
+        /* Back aborts the request like a cancel (KEEPALIVE_CANCEL) instead of
+         * reporting an explicit user denial to the relying party. */
         zerofido_ui_dispatch_custom_event(app, ZfEventHideApproval);
         return true;
     }
@@ -1625,7 +1693,10 @@ static void zerofido_tick_callback(void *context) {
     active_view = app->active_view;
     furi_mutex_release(app->ui_mutex);
     if (active_view == ZfViewStatus) {
-        zerofido_ui_status_redraw(app);
+        /* Recomputed rather than just redrawn so time-based state (a running
+         * PIN retry wait, a finished one) leaves the header without waiting
+         * for an unrelated event. */
+        zerofido_ui_refresh_status_line(app);
     } else if (active_view == ZfViewCredentialDetail && app->credential_detail_view) {
         with_view_model(app->credential_detail_view, ZfCredentialDetailModel * model,
                         { UNUSED(model); }, true);

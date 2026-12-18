@@ -23,7 +23,13 @@
 
 #include "zerofido_types.h"
 
-/* FIDO2 attestation facade backed by local per-device self-attestation assets. */
+/*
+ * FIDO2 attestation facade backed by local per-device self-attestation assets.
+ * zf_attestation_validate_consistency() checks that the AAGUID used in
+ * authenticatorData, its hyphenated string form, and the copy embedded in the
+ * leaf certificate's FIDO extension all agree; packed attestation refuses to
+ * report ready when they do not.
+ */
 const uint8_t *zf_attestation_get_aaguid(void);
 const char *zf_attestation_get_aaguid_string(void);
 

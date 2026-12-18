@@ -34,6 +34,13 @@ MfClassicError mf_classic_process_error(Iso14443_3aError error) {
     return ret;
 }
 
+/* A PN532 with native MIFARE auth carries every post-auth block exchange in
+ * plaintext: the chip owns Crypto1. Any other front end has no native auth
+ * and the stack has to run Crypto1 itself. The branch selector is the
+ * backend capability (mf_classic_poller_has_native_auth(), defined in the
+ * private header), not "an auth happened to succeed" - elsewhere that check is
+ * always false and plaintext frames land in a card that expects encrypted
+ * ones. */
 static MfClassicError mf_classic_poller_get_nt_common(
     MfClassicPoller* instance,
     uint8_t block_num,
@@ -133,10 +140,12 @@ MfClassicError mf_classic_poller_auth_common(
             instance->data->iso14443_3a_data,
             iso14443_3a_poller_get_data(instance->iso14443_3a_poller));
 
-        /* ESP32/PN532: Use native Mifare Classic authentication.
-         * The PN532 cannot do raw Crypto1 (no custom parity support).
-         * Instead, use InDataExchange which handles auth internally. */
-        if(!is_nested && !backdoor_auth && !early_ret) {
+        /* Native auth exists only on a PN532: the driver relays the MIFARE
+         * authentication to the chip, which then carries every block
+         * exchange. On any other front end this call would be a stray
+         * command on the shared bus, so the Crypto1 path below is the one
+         * that runs. */
+        if(!is_nested && !backdoor_auth && !early_ret && mf_classic_poller_has_native_auth()) {
             const Iso14443_3aData* iso_data = instance->data->iso14443_3a_data;
             FuriHalNfcError hal_err = furi_hal_nfc_pn532_mf_auth(
                 block_num,
@@ -152,20 +161,11 @@ MfClassicError mf_classic_poller_auth_common(
                 }
                 break;
             }
-            /* Chips that authenticate natively (PN532) cannot relay raw
-             * Crypto1 frames: the standard-auth fallback below can never
-             * succeed on them. In the dictionary attack this fallback ran
-             * for every wrong key - one full PN532 exchange plus WARN logs
-             * per key attempt. The failed native auth already invalidated
-             * the target cache (the card returns to IDLE after a failed
-             * auth), so the poller re-activates for the next key exactly as
-             * before. Report the failure and stop here. */
-            if(furi_hal_nfc_uses_native_mf_auth()) {
-                ret = MfClassicErrorAuth;
-                break;
-            }
-            /* If PN532 auth fails, fall through to standard auth attempt */
-            FURI_LOG_D(TAG, "PN532 native auth failed, trying standard auth");
+            /* The chip rejected the key and cannot relay raw Crypto1
+             * frames. The failed native auth already returned the card to
+             * IDLE, so the poller re-activates for the next key. */
+            ret = MfClassicErrorAuth;
+            break;
         }
 
         MfClassicNt nt = {};
@@ -260,12 +260,23 @@ MfClassicError mf_classic_poller_halt(MfClassicPoller* instance) {
     MfClassicError ret = MfClassicErrorNone;
     Iso14443_3aError error = Iso14443_3aErrorNone;
 
+    /* The PN532 relays the HLTA below as an InRelease. That really does take a
+     * selected PICC to HALT, but it also drops the cached target, and this
+     * front end cannot send the WUPA that would wake the card again: its
+     * short-frame primitive always runs an InListPassiveTarget (a REQA), which
+     * a PICC in HALT ignores. Only a field cycle brings it back, so record
+     * that instead of paying for short frames that cannot be answered. A
+     * refused key is different: the chip released the card itself, so there is
+     * nothing to wake and the next activation is a REQA that works. */
+    bool card_halted = mf_classic_poller_has_native_auth() &&
+                       furi_hal_nfc_pn532_mf_is_authed();
+
     do {
         uint8_t halt_cmd[2] = {MF_CLASSIC_CMD_HALT_MSB, MF_CLASSIC_CMD_HALT_LSB};
         bit_buffer_copy_bytes(instance->tx_plain_buffer, halt_cmd, sizeof(halt_cmd));
         iso14443_crc_append(Iso14443CrcTypeA, instance->tx_plain_buffer);
 
-        if(furi_hal_nfc_pn532_mf_is_authed()) {
+        if(mf_classic_poller_has_native_auth()) {
             /* PN532: send HALT as standard frame, deauth */
             error = iso14443_3a_poller_send_standard_frame(
                 instance->iso14443_3a_poller,
@@ -287,9 +298,14 @@ MfClassicError mf_classic_poller_halt(MfClassicPoller* instance) {
             break;
         }
         instance->auth_state = MfClassicAuthStateIdle;
-        instance->iso14443_3a_poller->state = Iso14443_3aPollerStateIdle;
+        if(!card_halted) {
+            /* Nothing was halted (or the front end released the card itself):
+             * the 3A poller has to activate from the top on the next tick. */
+            instance->iso14443_3a_poller->state = Iso14443_3aPollerStateIdle;
+        }
     } while(false);
 
+    instance->card_halted = card_halted;
     return ret;
 }
 
@@ -309,7 +325,7 @@ MfClassicError mf_classic_poller_read_block(
         iso14443_crc_append(Iso14443CrcTypeA, instance->tx_plain_buffer);
 
         /* PN532 native auth: send plaintext, PN532 handles Crypto1 internally */
-        if(furi_hal_nfc_pn532_mf_is_authed()) {
+        if(mf_classic_poller_has_native_auth()) {
             error = iso14443_3a_poller_send_standard_frame(
                 instance->iso14443_3a_poller,
                 instance->tx_plain_buffer,
@@ -330,7 +346,7 @@ MfClassicError mf_classic_poller_read_block(
             break;
         }
 
-        if(furi_hal_nfc_pn532_mf_is_authed()) {
+        if(mf_classic_poller_has_native_auth()) {
             /* PN532 path: iso14443_3a_poller_send_standard_frame() already
              * verified and stripped the CRC, so rx_plain_buffer holds exactly
              * the 16-byte block. No Crypto1 decrypt / CRC re-check needed. */
@@ -377,7 +393,7 @@ MfClassicError mf_classic_poller_write_block(
 
     MfClassicError ret = MfClassicErrorNone;
     Iso14443_3aError error = Iso14443_3aErrorNone;
-    bool pn532_auth = furi_hal_nfc_pn532_mf_is_authed();
+    bool native_auth = mf_classic_poller_has_native_auth();
 
     do {
         /* Phase 1: Send write command */
@@ -385,7 +401,7 @@ MfClassicError mf_classic_poller_write_block(
         bit_buffer_copy_bytes(instance->tx_plain_buffer, write_block_cmd, sizeof(write_block_cmd));
         iso14443_crc_append(Iso14443CrcTypeA, instance->tx_plain_buffer);
 
-        if(pn532_auth) {
+        if(native_auth) {
             error = iso14443_3a_poller_send_standard_frame(
                 instance->iso14443_3a_poller,
                 instance->tx_plain_buffer,
@@ -405,12 +421,12 @@ MfClassicError mf_classic_poller_write_block(
             break;
         }
 
-        BitBuffer* ack_buf = pn532_auth ? instance->rx_plain_buffer : instance->rx_encrypted_buffer;
+        BitBuffer* ack_buf = native_auth ? instance->rx_plain_buffer : instance->rx_encrypted_buffer;
         if(bit_buffer_get_size(ack_buf) != 4) {
             ret = MfClassicErrorProtocol;
             break;
         }
-        if(!pn532_auth) {
+        if(!native_auth) {
             crypto1_decrypt(
                 instance->crypto, instance->rx_encrypted_buffer, instance->rx_plain_buffer);
         }
@@ -424,7 +440,7 @@ MfClassicError mf_classic_poller_write_block(
         bit_buffer_copy_bytes(instance->tx_plain_buffer, data->data, sizeof(MfClassicBlock));
         iso14443_crc_append(Iso14443CrcTypeA, instance->tx_plain_buffer);
 
-        if(pn532_auth) {
+        if(native_auth) {
             error = iso14443_3a_poller_send_standard_frame(
                 instance->iso14443_3a_poller,
                 instance->tx_plain_buffer,
@@ -444,12 +460,12 @@ MfClassicError mf_classic_poller_write_block(
             break;
         }
 
-        ack_buf = pn532_auth ? instance->rx_plain_buffer : instance->rx_encrypted_buffer;
+        ack_buf = native_auth ? instance->rx_plain_buffer : instance->rx_encrypted_buffer;
         if(bit_buffer_get_size(ack_buf) != 4) {
             ret = MfClassicErrorProtocol;
             break;
         }
-        if(!pn532_auth) {
+        if(!native_auth) {
             crypto1_decrypt(
                 instance->crypto, instance->rx_encrypted_buffer, instance->rx_plain_buffer);
         }

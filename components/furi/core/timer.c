@@ -1,10 +1,13 @@
 #include "timer.h"
 #include "check.h"
 #include "kernel.h"
+#include "log.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/timers.h>
+
+#define TAG "FuriTimer"
 
 struct FuriTimer {
     StaticTimer_t container;
@@ -52,11 +55,35 @@ FuriTimer* furi_timer_alloc(FuriTimerCallback func, FuriTimerType type, void* co
     return instance;
 }
 
+/* Timer callbacks run on the FreeRTOS timer daemon, and every timer command
+ * (start/restart/stop/delete/pend/flush) is queued to that same task. A thread
+ * that waits for the daemon to drain the queue *while being* the daemon waits
+ * for itself: furi_timer_flush() queues an epilogue and then blocks until it
+ * runs, which is forever when the caller is the daemon. */
+static bool furi_timer_is_daemon_task(void) {
+    if(xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED) return false;
+
+    const TaskHandle_t daemon = xTimerGetTimerDaemonTaskHandle();
+    return daemon && (daemon == xTaskGetCurrentTaskHandle());
+}
+
 void furi_timer_free(FuriTimer* instance) {
     furi_check(!furi_kernel_is_irq_or_masked());
     furi_check(instance);
 
     TimerHandle_t hTimer = (TimerHandle_t)instance;
+
+    if(furi_timer_is_daemon_task()) {
+        /* xTimerDelete() only queues the deletion for this very task, so it
+         * still references the instance when this returns. Freeing the memory
+         * here would be a use-after-free once the queue drains, and flushing
+         * would deadlock the daemon for good -- wedging every furi_timer user
+         * (desktop clock, auto-lock, slideshow, notifications). */
+        FURI_LOG_E(TAG, "free from the timer daemon: instance leaked, not freed");
+        (void)xTimerDelete(hTimer, portMAX_DELAY);
+        return;
+    }
+
     furi_check(xTimerDelete(hTimer, portMAX_DELAY) == pdPASS);
 
     furi_timer_flush();
@@ -65,6 +92,13 @@ void furi_timer_free(FuriTimer* instance) {
 }
 
 void furi_timer_flush(void) {
+    if(furi_timer_is_daemon_task()) {
+        /* Nothing can be queued ahead of this task, and no callback can be
+         * running now: there is nothing to flush. */
+        FURI_LOG_W(TAG, "flush from the timer daemon, skipped");
+        return;
+    }
+
     StaticEventGroup_t event_container = {};
     EventGroupHandle_t hEvent = xEventGroupCreateStatic(&event_container);
     furi_check(

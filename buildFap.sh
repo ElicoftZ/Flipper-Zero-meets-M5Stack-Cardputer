@@ -358,11 +358,49 @@ build_for_target() {
         done <<< "$LIB_INFO"
     fi
 
+    # Manifest sources=[...] and cdefines=[...] (Flipper's fam format).
+    # Until now this script globbed the whole app dir and ignored the manifest,
+    # so it compiled the transport the manifest excludes
+    # (zerofido's "!nfc_*.c" dropped transport/nfc_engine.c) and failed on an
+    # include path that only the firmware's fam-driven build resolves. Globs are
+    # matched against the file name, the way Flipper's own source filter does.
+    local -a FAM_INCLUDE=() FAM_EXCLUDE=()
+    local FAM_SOURCES=0
+    if [ -f "$APP_DIR/application.fam" ]; then
+        local in_block=0
+        # cdefines=[ ... ] spans several lines (one quoted -D per line), so the
+        # flag has to survive across loop iterations; resetting it every line
+        # silently dropped every #define a multi-line block carries.
+        local in_defs=0
+        while IFS= read -r line; do
+            case "$line" in
+                *sources=\[*) in_block=1; FAM_SOURCES=1 ;;
+                *cdefines=\[*) in_defs=1 ;;
+            esac
+            if [ "$in_block" = 1 ]; then
+                while IFS= read -r glob; do
+                    case "$glob" in
+                        \!*) FAM_EXCLUDE+=("${glob#!}") ;;
+                        *)   FAM_INCLUDE+=("$glob") ;;
+                    esac
+                done < <(printf '%s\n' "$line" | grep -o '"[^"]*"' | tr -d '"')
+                case "$line" in *\]*) in_block=0 ;; esac
+            fi
+            if [ "$in_defs" = 1 ]; then
+                while IFS= read -r def; do
+                    TARGET_CFLAGS+=("-D$def")
+                done < <(printf '%s\n' "$line" | grep -o '"[^"]*"' | tr -d '"')
+                case "$line" in *\]*) in_defs=0 ;; esac
+            fi
+        done < "$APP_DIR/application.fam"
+    fi
+
     # Find source files. Priority:
     #   FAP_SOURCES        - explicit space-separated list (multi-source plugin)
     #   FAP_SINGLE_SOURCE  - one source (single-source plugin)
     #   else               - whole app dir, minus excluded private-lib dirs,
-    #                        plus the selected private-lib sources
+    #                        filtered by the manifest, plus the selected
+    #                        private-lib sources
     local -a C_SOURCES=()
     local -a CXX_SOURCES=()
     if [ -n "$FAP_SOURCES" ]; then
@@ -375,8 +413,43 @@ build_for_target() {
         for d in "${LIB_EXCLUDE_DIRS[@]}"; do
             PRUNE+=(-path "$d" -prune -o)
         done
-        C_SOURCES=($(find "$APP_DIR" "${PRUNE[@]}" -name '*.c' -type f -print))
-        CXX_SOURCES=($(find "$APP_DIR" "${PRUNE[@]}" -name '*.cpp' -type f -print))
+        local -a RAW_C=($(find "$APP_DIR" "${PRUNE[@]}" -name '*.c' -type f -print))
+        local -a RAW_CXX=($(find "$APP_DIR" "${PRUNE[@]}" -name '*.cpp' -type f -print))
+        if [ "$FAM_SOURCES" = 1 ]; then
+            case " ${FAM_INCLUDE[*]} " in
+                *" *.c "*|*" *.cpp "*) ;;
+                *) FAM_INCLUDE+=("*.c" "*.cpp") ;; # "sources=[...]" with excludes only
+            esac
+            for f in "${RAW_C[@]}"; do
+                local base="${f##*/}"
+                local keep=0
+                for g in "${FAM_INCLUDE[@]}"; do
+                    # shellcheck disable=SC2053
+                    [[ $base == $g ]] && keep=1
+                done
+                for g in "${FAM_EXCLUDE[@]}"; do
+                    # shellcheck disable=SC2053
+                    [[ $base == $g ]] && keep=0
+                done
+                [ "$keep" = 1 ] && C_SOURCES+=("$f")
+            done
+            for f in "${RAW_CXX[@]}"; do
+                local base="${f##*/}"
+                local keep=0
+                for g in "${FAM_INCLUDE[@]}"; do
+                    # shellcheck disable=SC2053
+                    [[ $base == $g ]] && keep=1
+                done
+                for g in "${FAM_EXCLUDE[@]}"; do
+                    # shellcheck disable=SC2053
+                    [[ $base == $g ]] && keep=0
+                done
+                [ "$keep" = 1 ] && CXX_SOURCES+=("$f")
+            done
+        else
+            C_SOURCES=("${RAW_C[@]}")
+            CXX_SOURCES=("${RAW_CXX[@]}")
+        fi
         # Add the selected private-lib sources back in.
         for s in "${LIB_SOURCES[@]}"; do
             case "$s" in

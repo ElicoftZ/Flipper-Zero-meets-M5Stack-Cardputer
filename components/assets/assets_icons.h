@@ -287,6 +287,7 @@ extern const Icon A_Bluetooth_14;
 extern const Icon A_Nrf24_14;
 extern const Icon A_Wardriving_14;
 extern const Icon A_Lora_14;
+extern const Icon A_Gps_14;
 extern const Icon A_Mp3_14;
 extern const Icon A_Doom_14;
 extern const Icon A_Recorder_14;

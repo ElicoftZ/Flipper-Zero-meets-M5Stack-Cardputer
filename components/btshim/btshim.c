@@ -789,6 +789,72 @@ bool bt_radio_teardown(uint32_t timeout_ms) {
     return bt_wait_radio_idle(5);
 }
 
+size_t bt_get_free_internal(void) {
+    return heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+}
+
+bool bt_app_radio_acquire(size_t min_free_internal) {
+    if(s_bt_mem_released) {
+        FURI_LOG_W(TAG, "BLE controller RAM released for WiFi; reboot to use BLE");
+        return false;
+    }
+
+    Bt* bt = furi_record_open(RECORD_BT);
+    if(!bt) {
+        FURI_LOG_E(TAG, "no BT service record to borrow the radio from");
+        return false;
+    }
+    /* Drop the service's own stack first: the controller + NimBLE host it may
+     * be holding is the RAM the borrower is about to reload. bt_stop_stack()
+     * is synchronous and already tears the radio down; the polls below are the
+     * belt-and-braces check for the state the heap gate reads. */
+    bt_stop_stack(bt);
+    furi_record_close(RECORD_BT);
+
+    bt_wait_radio_idle(500);
+    /* A failed partial start can leave the controller INITED with no host;
+     * nimble_port_init() would then fault on "already initialized" instead of
+     * returning an error, so reclaim it here. */
+    if(!bt_radio_teardown(1000)) {
+        FURI_LOG_E(TAG, "radio did not settle before handing it over");
+        bt_app_radio_release();
+        return false;
+    }
+
+    const size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    if(free_internal < min_free_internal) {
+        FURI_LOG_E(
+            TAG,
+            "borrowed radio needs %u B free internal, have %u B; refusing",
+            (unsigned)min_free_internal,
+            (unsigned)free_internal);
+        /* Put the radio back the way we found it: the service's stack was
+         * stopped above, and leaving it down would silently disable Bluetooth
+         * for the rest of the boot on a board that had it on. */
+        bt_app_radio_release();
+        return false;
+    }
+
+    FURI_LOG_I(TAG, "radio handed to app (%u B free internal)", (unsigned)free_internal);
+    return true;
+}
+
+void bt_app_radio_release(void) {
+    /* Tear down whatever the borrower left: its NimBLE host, and a controller
+     * that a failed start left half-initialised. From any state, bounded. */
+    bt_radio_teardown(1000);
+
+    Bt* bt = furi_record_open(RECORD_BT);
+    if(!bt) {
+        return;
+    }
+    /* Re-checks the setting and the heap gate: on this no-PSRAM board BT is
+     * off by default, so "restoring" stays down instead of starting a stack
+     * that was never up (which would OOM-abort inside ESP-IDF). */
+    bt_start_stack(bt);
+    furi_record_close(RECORD_BT);
+}
+
 static void bt_handle_stop_stack(Bt* bt) {
     FURI_LOG_I(TAG, "Stopping BLE stack...");
 

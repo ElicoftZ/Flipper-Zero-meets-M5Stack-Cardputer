@@ -62,6 +62,9 @@ typedef enum {
     SubGhzCustomEventViewFreqAnalOkShort,
     SubGhzCustomEventViewFreqAnalOkLong,
 
+    SubGhzCustomEventViewJammerBack,
+    SubGhzCustomEventViewLoraBack,
+
     SubGhzCustomEventByteInputDone,
     SubGhzCustomEventNumberInputDone,
     SubGhzCustomEventTpmsEditPressure,

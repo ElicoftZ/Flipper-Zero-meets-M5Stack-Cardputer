@@ -45,6 +45,17 @@ static void nfc_app_rpc_command_callback(const RpcAppSystemEvent* event, void* c
 NfcApp* nfc_app_alloc(void) {
     NfcApp* instance = malloc(sizeof(NfcApp));
 
+    /* malloc() does not zero, and every one of these handles is tested
+     * before it is first assigned: the crack scene stops whatever
+     * instance->poller holds before allocating its own, and teardown tests
+     * protocol_support. A stale value is a stop/free of a random address. */
+    instance->poller = NULL;
+    instance->scanner = NULL;
+    instance->listener = NULL;
+    instance->timer = NULL;
+    instance->protocol_support = NULL;
+    instance->clone_mode = false;
+
     instance->view_dispatcher = view_dispatcher_alloc();
     instance->scene_manager = scene_manager_alloc(&nfc_scene_handlers, instance);
     view_dispatcher_set_event_callback_context(instance->view_dispatcher, instance);

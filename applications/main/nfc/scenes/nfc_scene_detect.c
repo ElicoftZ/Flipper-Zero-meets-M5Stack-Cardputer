@@ -1,6 +1,7 @@
 #include "../nfc_app_i.h"
 #include "../chameleon/chameleon.h"
 #include "../chameleon/chameleon_nfc.h"
+#include "../helpers/nfc_diag.h"
 #include <dolphin/dolphin.h>
 
 /* The "Read" screen. Default behaviour is unchanged: nfc_scanner (PN532)
@@ -18,6 +19,12 @@ typedef struct {
 } NfcSceneDetectChameleon;
 
 static NfcSceneDetectChameleon s_cham;
+
+/* Deepest activation stage answered by the probe taken on Read entry. The scan
+ * itself keeps sweeping in the worker, so this is a measurement, not a status:
+ * it only drives the wording of the screen under the "Scanning" header. */
+static NfcDiagStage s_probe_stage = NfcDiagStageSelect;
+static bool s_probe_valid = false;
 
 static int32_t nfc_scene_detect_chameleon_worker(void* context) {
     NfcApp* instance = context;
@@ -78,11 +85,23 @@ static void nfc_scene_detect_build_view(NfcApp* instance) {
     const bool connected = chameleon_is_connected();
 
     nfc_scan_view_set_mode(instance->scan_view, NfcScanModeScanning);
-    nfc_scan_view_set_text(
-        instance->scan_view,
-        connected ? "Chameleon" : "Scanning",
-        connected ? "place card\nat the\nChameleon" : "hold card\nnext to\nthe device",
-        connected ? "OK: disconnect" : "OK: Chameleon");
+    if(connected) {
+        nfc_scan_view_set_text(
+            instance->scan_view,
+            "Chameleon",
+            "place card\nat the\nChameleon",
+            "OK: disconnect");
+    } else {
+        /* Name the stage that is still unanswered instead of a permanent
+         * "hold card": with no tag on the coil the REQA gets no ATQA, and that
+         * is what the probe measured on entry. The poller keeps sweeping
+         * underneath, so a tag placed later still advances the flow. */
+        nfc_scan_view_set_text(
+            instance->scan_view,
+            "Scanning",
+            s_probe_valid ? nfc_diag_stage_hint(s_probe_stage) : "hold card\nnext to\nthe device",
+            "OK: Chameleon");
+    }
     nfc_scan_view_set_center_callback(
         instance->scan_view, nfc_scene_detect_center_callback, instance);
 
@@ -98,6 +117,13 @@ void nfc_scene_detect_scan_callback(NfcScannerEvent event, void* context) {
         nfc_detected_protocols_set(
             instance->detected_protocols, event.data.protocols, event.data.protocol_num);
         view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventWorkerExit);
+    } else if(event.type == NfcScannerEventTypeNoReader) {
+        /* No amount of scanning can find a card while the front-end is gone.
+         * The worker keeps retrying, so a re-plugged unit resumes the scan on
+         * its own, exactly like the start scene's lock. */
+        view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventNoReader);
+    } else if(event.type == NfcScannerEventTypeReaderRestored) {
+        view_dispatcher_send_custom_event(instance->view_dispatcher, NfcCustomEventReaderRestored);
     }
 }
 
@@ -109,6 +135,18 @@ void nfc_scene_detect_on_enter(void* context) {
     nfc_show_loading_popup(instance, false);
 
     nfc_detected_protocols_reset(instance->detected_protocols);
+
+    /* One bounded activation pass before the poller starts: the diag ring gets
+     * the exact frame bytes, the exact result and the microseconds for field
+     * on, REQA, anticollision and SELECT, and the screen gets the stage that
+     * did not answer. Skipped for the Chameleon backend, which does not drive
+     * this front-end at all. */
+    s_probe_valid = false;
+    if(!chameleon_is_connected() && furi_hal_nfc_is_hal_ready() == FuriHalNfcErrorNone) {
+        s_probe_stage = nfc_diag_probe(NULL);
+        s_probe_valid = true;
+    }
+
     nfc_scene_detect_build_view(instance);
 
     if(chameleon_is_connected()) {
@@ -136,6 +174,22 @@ bool nfc_scene_detect_on_event(void* context, SceneManagerEvent event) {
             } else {
                 scene_manager_next_scene(instance->scene_manager, NfcSceneRead);
             }
+            consumed = true;
+        } else if(event.event == NfcCustomEventNoReader) {
+            /* Same wording as the start scene's lock: the Grove unit is what is
+             * missing, and Back is the only way out while it stays away. */
+            nfc_scan_view_set_mode(instance->scan_view, NfcScanModeIdle);
+            nfc_scan_view_set_text(
+                instance->scan_view,
+                "NFC",
+                "not attached\nplug the unit\ninto Grove",
+                furi_hal_nfc_get_backend_name());
+            consumed = true;
+        } else if(event.event == NfcCustomEventReaderRestored) {
+            /* The entry probe ran while the unit was away, so the stage it
+             * named is stale; the generic wording is the honest one here. */
+            s_probe_valid = false;
+            nfc_scene_detect_build_view(instance);
             consumed = true;
         } else if(event.event == NfcCustomEventChameleonButton) {
             if(chameleon_is_connected()) {

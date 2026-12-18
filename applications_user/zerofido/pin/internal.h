@@ -72,6 +72,9 @@ void zf_pin_set_token_permissions(ZfClientPinState *state, uint64_t permissions,
                                   const char *rp_id);
 bool zf_pin_token_is_expired(const ZfClientPinState *state);
 void zf_pin_clear_auth_block_state(ZfClientPinState *state);
+/* Runtime retry pacing: growing delay after a burst, cleared on success/reset. */
+void zf_pin_clear_retry_delay(ZfClientPinState *state);
+void zf_pin_note_retry_failure(ZfClientPinState *state);
 bool zf_pin_persist_state(Storage *storage, const ZfClientPinState *state);
 uint8_t zf_pin_note_pin_auth_mismatch(Storage *storage, ZfClientPinState *state);
 bool zf_pin_validate_plaintext_block(const uint8_t *data, size_t size, size_t *out_len);

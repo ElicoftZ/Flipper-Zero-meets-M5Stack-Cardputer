@@ -26,7 +26,9 @@ typedef struct ZerofidoApp ZerofidoApp;
 
 /*
  * Transport-facing CTAP2 entry point. It consumes the command byte plus payload
- * and writes the CTAP status byte followed by any CBOR response.
+ * and writes the CTAP status byte followed by any CBOR response. Request bodies
+ * for makeCredential/getAssertion/clientPIN are validated for canonical CBOR
+ * before dispatch, and failed responses carry no body bytes.
  */
 size_t zerofido_handle_ctap2(ZerofidoApp *app, ZfTransportSessionId session_id,
                              const uint8_t *request, size_t request_len, uint8_t *response,

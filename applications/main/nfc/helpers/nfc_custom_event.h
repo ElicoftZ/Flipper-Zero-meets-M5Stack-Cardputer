@@ -44,4 +44,9 @@ typedef enum {
     // Repeating presence poll while the start scene waits for the Grove module
     // to be attached (the app no longer exits when it is missing).
     NfcCustomEventModuleCheck,
+
+    // The scan worker lost the Grove front-end, then got it back. The detect
+    // scene reports it instead of scanning for a card that cannot be seen.
+    NfcCustomEventNoReader,
+    NfcCustomEventReaderRestored,
 } NfcCustomEvent;

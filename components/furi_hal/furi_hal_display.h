@@ -34,20 +34,44 @@ void furi_hal_display_commit(const uint8_t* data, uint32_t size);
  */
 void furi_hal_display_set_backlight(uint8_t brightness);
 
-/** Put the display panel into sleep mode (ST7789 SLPIN + display off).
+/** Put the display panel into sleep mode (ST7789 DISPOFF + SLPIN).
  *
- * Intended for the power-off / deep-sleep path: the panel keeps drawing
- * ~10-15 mA while idle otherwise. Safe to call without holding the SPI bus
- * lock — it grabs the lock internally.
+ * Drains the stripe that may still be in flight *before* the panel is told to
+ * sleep, so the CPU can be halted with no esp_lcd transaction outstanding.
+ * Safe to call without holding the SPI bus lock — it grabs the lock internally.
+ *
+ * @return true when the panel is asleep (all stripes reaped); false when the
+ *         in-flight stripe's completion did not arrive in time, in which case
+ *         the panel is left awake and the caller must NOT halt the CPU.
  */
-void furi_hal_display_sleep(void);
+bool furi_hal_display_sleep(void);
 
-/** Wake the display panel from sleep (ST7789 SLPOUT + display on).
+/** Wake the display panel from sleep and repaint it.
  *
- * Reverses furi_hal_display_sleep() — used on the light-sleep wake path. Safe to
+ * Reverses furi_hal_display_sleep(): SLPIN drops every ST7789 register, so
+ * this re-runs the panel init (SLPOUT + MADCTL + COLMOD + invert/swap/mirror/
+ * gap + NORON + DISPON), waits out the SLPOUT settle time, repaints the whole
+ * panel from the retained frame and restores the last backlight level. Safe to
  * call without holding the SPI bus lock; it grabs the lock internally.
  */
 void furi_hal_display_wake(void);
+
+/** Reap the LCD stripe that is still in flight, with a bound.
+ *
+ * Call with the SPI bus lock held (that is what makes the result conclusive:
+ * furi_hal_display_commit() keeps the lock for a whole frame, so no new stripe
+ * can be queued behind the drain). Must be called from task context.
+ *
+ * @param      timeout_ms  How long to wait for the completion
+ * @return     true when nothing is outstanding, false when the completion did
+ *             not arrive (the panel's esp_lcd transaction slot is stranded and
+ *             no further draw may be issued)
+ */
+bool furi_hal_display_drain(uint32_t timeout_ms);
+
+/** Last backlight level requested through furi_hal_display_set_backlight(),
+ * after the readable-floor clamp. */
+uint8_t furi_hal_display_get_backlight(void);
 
 /** Set the UI foreground color (the tint that fills the "ink" of every
  * monochrome u8g2 frame on this color port). Stored as RGB565, byte-swapped

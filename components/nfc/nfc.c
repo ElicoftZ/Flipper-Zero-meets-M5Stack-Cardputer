@@ -104,6 +104,14 @@ static NfcError nfc_process_hal_error(FuriHalNfcError error) {
     case FuriHalNfcErrorCommunicationTimeout:
         ret = NfcErrorTimeout;
         break;
+    case FuriHalNfcErrorCommunication:
+    case FuriHalNfcErrorBusy:
+    case FuriHalNfcErrorOscillator:
+    case FuriHalNfcErrorBufferOverflow:
+        /* The front-end, not the card: keep it separate so a dead or NACKing
+         * unit is not reported as "no tag on the coil". */
+        ret = NfcErrorCommunication;
+        break;
 
     default:
         ret = NfcErrorInternal;
@@ -201,7 +209,19 @@ static void nfc_poller_wait_block_tx_expired(void) {
 }
 
 bool nfc_worker_poller_start_handler(Nfc* instance) {
-    furi_hal_nfc_poller_field_on();
+    /* Field-on is the step that makes any poll possible, and its result used to
+     * be dropped: a front-end that NACKs the field command then spends the
+     * whole sweep on frames that never leave the antenna. One retry covers a
+     * transient NACK; after that the sweep proceeds and each frame fails fast
+     * instead of the poller retrying the field forever. */
+    FuriHalNfcError field_error = furi_hal_nfc_poller_field_on();
+    if(field_error != FuriHalNfcErrorNone) {
+        FURI_LOG_W(TAG, "Field on failed (%d), retrying", (int)field_error);
+        field_error = furi_hal_nfc_poller_field_on();
+        if(field_error != FuriHalNfcErrorNone) {
+            FURI_LOG_E(TAG, "Field on failed (%d), no poll possible", (int)field_error);
+        }
+    }
     if(instance->guard_time_us) {
         furi_hal_nfc_timer_block_tx_start_us(instance->guard_time_us);
         /* Bounded: do not furi_assert on the flag - a stale or missed timer
@@ -466,6 +486,28 @@ NfcError nfc_listener_tx(Nfc* instance, const BitBuffer* tx_buffer) {
     return ret;
 }
 
+/* Upper bound on one poller exchange, in milliseconds, when the caller asks
+ * for no particular frame wait time. */
+#define NFC_TRX_DEADLINE_MIN_MS (100u)
+/* Slack added on top of the requested FWT for the event plumbing itself. */
+#define NFC_TRX_DEADLINE_MARGIN_MS (50u)
+/* Absolute cap: a front-end that stops answering parks the worker for at most
+ * this long, whatever FWT the protocol layer asked for. */
+#define NFC_TRX_DEADLINE_MAX_MS (6000u)
+
+/* The FWT is expressed in carrier cycles (fc), 13.56 MHz. A type 4 block
+ * exchange may legitimately wait up to (4096 x 2^14)/fc = 4.95 s (ISO/IEC
+ * 14443-4 7.1, FWI = 14), and the 4A layer passes exactly that value here.
+ * A fixed 100 ms deadline turned every one of those waits into a timeout, so
+ * the deadline is derived from the wait that was actually requested. */
+static uint32_t nfc_trx_deadline_ms(uint32_t fwt_fc) {
+    uint64_t us = ((uint64_t)fwt_fc * 1000ULL) / 13560ULL;
+    uint64_t ms = us / 1000ULL + NFC_TRX_DEADLINE_MARGIN_MS;
+    if(ms < NFC_TRX_DEADLINE_MIN_MS) ms = NFC_TRX_DEADLINE_MIN_MS;
+    if(ms > NFC_TRX_DEADLINE_MAX_MS) ms = NFC_TRX_DEADLINE_MAX_MS;
+    return (uint32_t)ms;
+}
+
 static NfcError nfc_poller_trx_state_machine(Nfc* instance, uint32_t fwt_fc) {
     FuriHalNfcEvent event = 0;
     NfcError error = NfcErrorNone;
@@ -473,9 +515,10 @@ static NfcError nfc_poller_trx_state_machine(Nfc* instance, uint32_t fwt_fc) {
     /* Bounded: the state machine used to wait FOREVER for RxStart/RxEnd. A
      * single lost or unexpected event flag (esp_timer task racing the worker,
      * chip in an unexpected state) then parked the poller forever and the app
-     * sat on the read popup for good. Cap the whole exchange at 100 ms - any
-     * real response arrives within one FWT (a few ms) - and time out cleanly. */
-    const uint32_t deadline = furi_get_tick() + 100;
+     * sat on the read popup for good. Cap the whole exchange at the FWT that
+     * was requested - any real response arrives within it - and time out
+     * cleanly. */
+    const uint32_t deadline = furi_get_tick() + nfc_trx_deadline_ms(fwt_fc);
 
     while(true) {
         event = furi_hal_nfc_poller_wait_event(50);

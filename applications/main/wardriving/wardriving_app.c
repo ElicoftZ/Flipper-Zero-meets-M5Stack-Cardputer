@@ -281,13 +281,12 @@ static void wd_session_stop(WardrivingApp* app) {
     furi_hal_gps_deinit();
 }
 
-/* Only the Cap LoRa carries the ATGM336H. On any other board the receiver
- * pins are the CC1101 CSN/GDO0 or the U219 band switch, and a UART on them
- * would take those lines away from the Sub-GHz radio. */
+/* The receiver is fitted either on the Cap LoRa (ATGM336H on G15/G13) or on the
+ * Grove port (a UART GNSS unit on GPIO2/GPIO1). The receiver belongs to no
+ * radio slice, so it starts unconditionally: with nothing wired, init fails
+ * cleanly after a one-second probe and the rows just have no position. */
 static void wd_gps_start(void) {
-    if(furi_hal_subghz_is_lora()) {
-        furi_hal_gps_init();
-    }
+    furi_hal_gps_init();
 }
 
 /* All mode rotates Wi-Fi -> BLE -> Sub-GHz. The three never run together:

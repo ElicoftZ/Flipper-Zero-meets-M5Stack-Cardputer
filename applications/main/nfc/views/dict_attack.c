@@ -36,11 +36,34 @@ typedef struct {
     // Common
     size_t dict_keys_total;
     size_t dict_keys_current;
+
+    // Start/retry witness: the load is what the user waits for, the pass and
+    // retry counters say why the crack did not stop.
+    uint32_t load_ms;
+    bool starting;
+    uint8_t crack_pass;
+    uint8_t crack_pass_max;
+    uint8_t retry_count;
+    uint8_t retry_max;
 } DictAttackViewModel;
 
 static void dict_attack_draw_mf_classic(Canvas* canvas, DictAttackViewModel* m) {
     char draw_str[32] = {};
     canvas_set_font(canvas, FontSecondary);
+
+    if(m->starting) {
+        /* The dictionary is read from the card while this screen is up. It used
+         * to be read inside on_enter, behind the previous screen, so the press
+         * looked like it did nothing for the whole load. */
+        furi_string_set(m->header, "Starting");
+        canvas_draw_str_aligned(canvas, 0, 0, AlignLeft, AlignTop, furi_string_get_cstr(m->header));
+        canvas_draw_str_aligned(canvas, 0, 10, AlignLeft, AlignTop, "Loading dictionary");
+        if(m->load_ms > 0) {
+            snprintf(draw_str, sizeof(draw_str), "load %dms", (int)m->load_ms);
+            canvas_draw_str_aligned(canvas, 0, 53, AlignLeft, AlignTop, draw_str);
+        }
+        return;
+    }
 
     switch(m->nested_phase) {
     case MfClassicNestedPhaseAnalyzePRNG:
@@ -75,7 +98,17 @@ static void dict_attack_draw_mf_classic(Canvas* canvas, DictAttackViewModel* m) 
     }
 
     canvas_draw_str_aligned(canvas, 0, 0, AlignLeft, AlignTop, furi_string_get_cstr(m->header));
-    if(m->nested_phase == MfClassicNestedPhaseCollectNtEnc) {
+    if(m->retry_count > 0) {
+        /* A transient miss is being retried on this very block: say so
+         * instead of showing a sector that has not moved. */
+        snprintf(
+            draw_str,
+            sizeof(draw_str),
+            "Sector %d retry %d/%d",
+            m->current_sector,
+            m->retry_count,
+            m->retry_max ? m->retry_max : 1);
+    } else if(m->nested_phase == MfClassicNestedPhaseCollectNtEnc) {
         uint8_t nonce_sector =
             m->nested_target_key / (m->prng_type == MfClassicPrngTypeWeak ? 4 : 2);
         snprintf(draw_str, sizeof(draw_str), "Collecting from sector: %d", nonce_sector);
@@ -146,6 +179,15 @@ static void dict_attack_draw_mf_classic(Canvas* canvas, DictAttackViewModel* m) 
     canvas_draw_str_aligned(canvas, 0, 33, AlignLeft, AlignTop, draw_str);
     snprintf(draw_str, sizeof(draw_str), "Sectors Read: %d/%d", m->sectors_read, m->sectors_total);
     canvas_draw_str_aligned(canvas, 0, 43, AlignLeft, AlignTop, draw_str);
+
+    /* The measured start cost, and the pass counter when a transient miss made
+     * the dictionary phase run again with the tag still on the coil. */
+    if((m->crack_pass_max > 1) && (m->crack_pass > 1)) {
+        snprintf(draw_str, sizeof(draw_str), "Pass %d/%d", m->crack_pass, m->crack_pass_max);
+    } else {
+        snprintf(draw_str, sizeof(draw_str), "load %dms", (int)m->load_ms);
+    }
+    canvas_draw_str_aligned(canvas, 0, 53, AlignLeft, AlignTop, draw_str);
 }
 
 static void dict_attack_draw_mf_ultralight_c(Canvas* canvas, DictAttackViewModel* m) {
@@ -269,6 +311,12 @@ void dict_attack_reset(DictAttack* instance) {
             // Common fields
             model->dict_keys_total = 0;
             model->dict_keys_current = 0;
+            model->load_ms = 0;
+            model->starting = false;
+            model->crack_pass = 1;
+            model->crack_pass_max = 1;
+            model->retry_count = 0;
+            model->retry_max = 0;
             furi_string_reset(model->header);
         },
         false);
@@ -357,6 +405,46 @@ void dict_attack_set_current_dict_key(DictAttack* instance, size_t cur_key_num) 
         instance->view,
         DictAttackViewModel * model,
         { model->dict_keys_current = cur_key_num; },
+        true);
+}
+
+void dict_attack_set_starting(DictAttack* instance, bool starting) {
+    furi_assert(instance);
+
+    with_view_model(
+        instance->view, DictAttackViewModel * model, { model->starting = starting; }, true);
+}
+
+void dict_attack_set_load_time(DictAttack* instance, uint32_t load_ms) {
+    furi_assert(instance);
+
+    with_view_model(
+        instance->view, DictAttackViewModel * model, { model->load_ms = load_ms; }, true);
+}
+
+void dict_attack_set_pass(DictAttack* instance, uint8_t pass, uint8_t pass_max) {
+    furi_assert(instance);
+
+    with_view_model(
+        instance->view,
+        DictAttackViewModel * model,
+        {
+            model->crack_pass = pass;
+            model->crack_pass_max = pass_max;
+        },
+        true);
+}
+
+void dict_attack_set_retry(DictAttack* instance, uint8_t count, uint8_t max) {
+    furi_assert(instance);
+
+    with_view_model(
+        instance->view,
+        DictAttackViewModel * model,
+        {
+            model->retry_count = count;
+            model->retry_max = max;
+        },
         true);
 }
 

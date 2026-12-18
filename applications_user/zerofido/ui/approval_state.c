@@ -195,11 +195,13 @@ bool zerofido_ui_request_assertion_selection(ZerofidoApp *app, const char *rp_id
 
 void zerofido_ui_show_interaction(ZerofidoApp *app) {
     char body[160];
+    char header[32];
     ZfInteractionKind kind = ZfInteractionKindApproval;
 
     furi_mutex_acquire(app->ui_mutex, FuriWaitForever);
     kind = app->approval.kind;
     if (kind == ZfInteractionKindApproval) {
+        snprintf(header, sizeof(header), "%s", app->approval.details.approval.operation);
         zf_ui_format_approval_body(body, sizeof(body), app->approval.details.approval.protocol,
                                    app->approval.target_id,
                                    app->approval.details.approval.user_text);
@@ -208,14 +210,23 @@ void zerofido_ui_show_interaction(ZerofidoApp *app) {
 
     if (kind == ZfInteractionKindApproval) {
         if (!zerofido_ui_ensure_view(app, ZfViewApproval)) {
+            /*
+             * The prompt could not be built (out of memory). Cancel now and say
+             * so: leaving the request pending would park the CTAP command in the
+             * full user-presence timeout with nothing on screen to explain it.
+             * The cancel already notifies the transport about the change.
+             */
+            (void)zerofido_ui_cancel_pending_interaction(app);
+            zerofido_ui_switch_to_view(app, ZfViewStatus);
+            zerofido_ui_set_status(app, "Approval UI unavailable");
+            zerofido_notify_error(app);
             return;
         }
         dialog_ex_reset(app->approval_view);
         dialog_ex_set_context(app->approval_view, app);
         dialog_ex_set_result_callback(app->approval_view, zerofido_dialog_result_callback);
-        dialog_ex_set_header(app->approval_view, app->approval.details.approval.operation, 64, 0,
-                             AlignCenter, AlignTop);
-        dialog_ex_set_text(app->approval_view, body, 64, 28, AlignCenter, AlignCenter);
+        dialog_ex_set_header(app->approval_view, header, 64, 0, AlignCenter, AlignTop);
+        dialog_ex_set_text(app->approval_view, body, 64, 30, AlignCenter, AlignCenter);
         dialog_ex_set_left_button_text(app->approval_view, "Deny");
         dialog_ex_set_center_button_text(app->approval_view, NULL);
         dialog_ex_set_right_button_text(app->approval_view, "Approve");
@@ -255,6 +266,11 @@ void zerofido_ui_hide_interaction(ZerofidoApp *app) {
         zerofido_ui_set_status(app, "Request denied");
         zerofido_notify_error(app);
     } else {
+        if (approval_state == ZfApprovalApproved) {
+            /* A completed request retires any stale error text so the home
+             * screen cannot keep reporting the previous failure forever. */
+            zerofido_ui_set_status(app, NULL);
+        }
         zerofido_ui_refresh_status(app);
         zerofido_notify_reset(app);
     }

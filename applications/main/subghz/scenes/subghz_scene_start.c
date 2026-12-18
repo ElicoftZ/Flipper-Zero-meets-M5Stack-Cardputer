@@ -37,6 +37,12 @@ void subghz_scene_start_on_enter(void* context) {
         subghz);
     submenu_add_item(
         subghz->submenu,
+        "LoRa",
+        SubmenuIndexLora,
+        subghz_scene_start_submenu_callback,
+        subghz);
+    submenu_add_item(
+        subghz->submenu,
         "Bruteforce",
         SubmenuIndexBruteforce,
         subghz_scene_start_submenu_callback,
@@ -102,6 +108,11 @@ bool subghz_scene_start_on_event(void* context, SceneManagerEvent event) {
             scene_manager_set_scene_state(
                 subghz->scene_manager, SubGhzSceneStart, SubmenuIndexJammer);
             scene_manager_next_scene(subghz->scene_manager, SubGhzSceneJammer);
+            return true;
+        } else if(event.event == SubmenuIndexLora) {
+            scene_manager_set_scene_state(
+                subghz->scene_manager, SubGhzSceneStart, SubmenuIndexLora);
+            scene_manager_next_scene(subghz->scene_manager, SubGhzSceneLora);
             return true;
         } else if(event.event == SubmenuIndexBruteforce) {
             scene_manager_set_scene_state(

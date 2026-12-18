@@ -136,11 +136,75 @@ void zf_ui_format_approval_header(char *out, size_t out_size, ZfUiProtocol proto
     snprintf(out, out_size, "U2F %s", operation ? operation : "Request");
 }
 
+/*
+ * One prompt line is ~20 glyphs at the 6 px advance of the dialog font on a
+ * 128 px canvas, and dialog_ex clips instead of wrapping. Oversized text is
+ * shortened with three dots so the screen never shows a silently chopped
+ * string; a website keeps its tail (the meaningful part), an account keeps its
+ * head.
+ */
+#define ZF_UI_APPROVAL_LINE_CHARS 20U
+
+static void zf_ui_format_short(char *out, size_t out_size, const char *text, bool keep_tail) {
+    size_t len = 0U;
+    size_t budget = 0U;
+    size_t keep = 0U;
+    size_t start = 0U;
+
+    if (!out || out_size == 0U) {
+        return;
+    }
+    out[0] = '\0';
+    if (!text) {
+        return;
+    }
+
+    len = strlen(text);
+    budget = out_size - 1U;
+    if (len <= budget) {
+        memcpy(out, text, len);
+        out[len] = '\0';
+        return;
+    }
+    if (budget <= 3U) {
+        memcpy(out, "...", budget);
+        out[budget] = '\0';
+        return;
+    }
+
+    keep = budget - 3U;
+    if (keep_tail) {
+        start = len - keep;
+        /* Never start a line in the middle of a UTF-8 sequence. */
+        while (start < len && (((uint8_t)text[start]) & 0xC0U) == 0x80U) {
+            start++;
+        }
+        memcpy(out, "...", 3U);
+        memcpy(out + 3U, text + start, len - start);
+        out[3U + (len - start)] = '\0';
+        return;
+    }
+
+    memcpy(out, text, keep);
+    memcpy(out + keep, "...", 3U);
+    out[keep + 3U] = '\0';
+}
+
 void zf_ui_format_approval_body(char *out, size_t out_size, ZfUiProtocol protocol,
                                 const char *target_id, const char *user_text) {
-    snprintf(out, out_size, "%s: %.60s\n%.40s", protocol == ZfUiProtocolU2f ? "App" : "Website",
-             (target_id && target_id[0]) ? target_id : "(unknown)",
-             (user_text && user_text[0]) ? user_text : "User: (not provided)");
+    char target[ZF_UI_APPROVAL_LINE_CHARS + 1U];
+    char user[ZF_UI_APPROVAL_LINE_CHARS + 1U];
+
+    if (!out || out_size == 0U) {
+        return;
+    }
+
+    zf_ui_format_short(target, sizeof(target),
+                       (target_id && target_id[0]) ? target_id : "(unknown website)", true);
+    zf_ui_format_short(user, sizeof(user),
+                       (user_text && user_text[0]) ? user_text : "(no account name)", false);
+    snprintf(out, out_size, "%s\n%s", target, user);
+    (void)protocol;
 }
 
 void zf_ui_format_assertion_selection_index_label(const ZfCredentialIndexEntry *entry, char *out,

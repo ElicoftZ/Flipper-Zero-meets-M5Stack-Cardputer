@@ -1,0 +1,28 @@
+menu "Flipper QEMU bring-up"
+
+    config FLIPPER_QEMU
+        bool "QEMU build (no real peripherals)"
+        default n
+        help
+            Build the firmware for qemu-system-xtensa instead of the real board.
+            QEMU models the CPU, RAM, flash and UART only, so every peripheral
+            init that needs an unmodelled device (ST7789 over SPI2, the TCA8418
+            keyboard over I2C0, SD over SPI3, I2S, LEDC/RMT, the ADC, the
+            WS1850S NFC and the CC1101/SX1262 radio) is skipped and its
+            accessors return a neutral value instead of touching a register block
+            that the machine does not map.
+
+            Set by sdkconfig.qemu, which is an overlay on top of the board's
+            defaults, and mapped to the FLIPPER_QEMU C macro by the CMakeLists
+            of the components whose sources are gated on it.
+
+    config FLIPPER_QEMU_DISPLAY
+        bool "QEMU display capture hook"
+        default n
+        depends on FLIPPER_QEMU
+        help
+            Replace the ST7789 SPI commit path in furi_hal_display.c with a
+            framebuffer sink a host-side capture can read. Set by the display
+            work, which owns that file.
+
+endmenu

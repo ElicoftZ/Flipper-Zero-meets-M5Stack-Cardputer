@@ -8,11 +8,47 @@
 #
 # NOTE: QEMU (Espressif fork) emulates the CPU, RAM, flash and UART — but NOT
 # the ST7789 LCD, keyboard, SD, WiFi or BLE. The firmware will boot and start
-# initializing Furi services, then likely stall at the first access to an
-# unmodeled peripheral (SPI display DMA or the BLE controller). The log shows
-# how far it gets; it cannot render the GUI.
+# initializing Furi services, then stall at the first access to an unmodeled
+# peripheral (the esp_lcd SPI command path in furi_hal_display_init()). The log
+# shows how far it gets.
+#
+# GUI capture: CONFIG_FLIPPER_QEMU_DISPLAY swaps the esp_lcd pixel pushes for an
+# internal RGB565 framebuffer that is flattened to a P6 PPM file — on the SD
+# card when one is mounted, otherwise mirrored into the "spiffs" data
+# partition, which for the QEMU run is a window into the -drive flash image the
+# host already has on disk. See components/furi_hal/furi_hal_display_qemu.c.
 # =============================================================================
 CONFIG_ESP_CONSOLE_UART_NONE=n
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=n
 CONFIG_ESP_CONSOLE_UART_DEFAULT=y
 CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+
+# The board defaults set QIO for the ST7789V2-era hardware. Espressif's QEMU
+# esp32s3 machine models the SPI flash with a 25-series part whose status
+# register is read-only, so it can never report the QE bit set.
+# spi_flash_common_set_io_mode() therefore returns ESP_ERR_FLASH_NO_RESPONSE,
+# which esp_flash_init() only tolerates for non-quad modes, and the app dies in
+# assert(flash_ret == ESP_OK) before Furi starts. The bootloader just logs
+# "Failed to set QIE bit, not enabling QIO mode" and carries on -- the app does
+# not. DIO needs no QE bit, so it initialises cleanly under the emulator.
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=n
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_FLASHMODE_QIO=n
+CONFIG_FLASHMODE_DIO=y
+
+# QEMU build: fail-soft peripheral init (FLIPPER_QEMU macro) and the display
+# capture sink. Both symbols are declared in main/Kconfig.projbuild; the sink
+# additionally depends on FLIPPER_QEMU, so this file must set both.
+CONFIG_FLIPPER_QEMU=y
+CONFIG_FLIPPER_QEMU_DISPLAY=y
+
+# -----------------------------------------------------------------------------
+# Boot diagnostics. The board defaults build the 2nd stage bootloader at log
+# level NONE, which compiles out every message the bootloader would print when
+# it rejects an image — under QEMU that turns a diagnosable failure into a
+# silent reset loop. Keep INFO here; it costs a few hundred bytes of IRAM and
+# only affects the emulator build.
+# -----------------------------------------------------------------------------
+CONFIG_BOOTLOADER_LOG_LEVEL_NONE=n
+CONFIG_BOOTLOADER_LOG_LEVEL_INFO=y
+CONFIG_BOOTLOADER_LOG_LEVEL=3

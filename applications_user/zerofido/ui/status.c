@@ -40,6 +40,8 @@ typedef struct {
 typedef enum {
     ZfHomeStatusReady = 0,
     ZfHomeStatusConnected,
+    ZfHomeStatusApproval,
+    ZfHomeStatusPinLocked,
     ZfHomeStatusWaiting,
     ZfHomeStatusError,
 } ZfHomeStatus;
@@ -47,6 +49,7 @@ typedef enum {
 typedef struct {
     ZfHomeStatus status;
     ZfTransportMode transport_mode;
+    bool pin_set;
     size_t item_count;
     size_t selected_item;
     size_t visible_start;
@@ -71,9 +74,13 @@ static bool zf_status_text_is_error(const char *text) {
 static const char *zf_home_status_label(ZfHomeStatus status) {
     switch (status) {
     case ZfHomeStatusConnected:
-        return "Connected";
+        return "Linked";
+    case ZfHomeStatusApproval:
+        return "Approve";
+    case ZfHomeStatusPinLocked:
+        return "PIN !";
     case ZfHomeStatusWaiting:
-        return "Waiting";
+        return "Busy";
     case ZfHomeStatusError:
         return "Error";
     case ZfHomeStatusReady:
@@ -122,10 +129,14 @@ static bool zf_status_refresh_model(ZerofidoApp *app, bool redraw, bool reload_c
     memset(entries, 0, sizeof(entries));
     furi_mutex_acquire(app->ui_mutex, FuriWaitForever);
     snapshot.transport_mode = app->runtime_config.transport_mode;
-    if (zf_status_text_is_error(app->status_text)) {
+    snapshot.pin_set = zerofido_pin_is_set(&app->pin_state);
+    if (zerofido_pin_is_retry_blocked(&app->pin_state)) {
+        snapshot.status = ZfHomeStatusPinLocked;
+    } else if (app->approval.state == ZfApprovalPending) {
+        snapshot.status = ZfHomeStatusApproval;
+    } else if (zf_status_text_is_error(app->status_text)) {
         snapshot.status = ZfHomeStatusError;
-    } else if (app->approval.state == ZfApprovalPending || app->status_text[0] != '\0' ||
-               !app->startup_complete || !app->worker_thread) {
+    } else if (app->status_text[0] != '\0' || !app->startup_complete || !app->worker_thread) {
         snapshot.status = ZfHomeStatusWaiting;
     } else if (app->transport_connected) {
         snapshot.status = ZfHomeStatusConnected;
@@ -139,6 +150,7 @@ static bool zf_status_refresh_model(ZerofidoApp *app, bool redraw, bool reload_c
             {
                 model->status = snapshot.status;
                 model->transport_mode = snapshot.transport_mode;
+                model->pin_set = snapshot.pin_set;
             },
             redraw);
         return true;
@@ -233,6 +245,20 @@ static void zf_status_draw_scrollable_line(Canvas *canvas, FuriString *line, int
                                   !scroll);
 }
 
+/*
+ * A padlock in the last 8 px of the header: filled body = PIN set, hollow body
+ * = no PIN. It is drawn instead of a text label so the status word keeps its
+ * whole 42 px budget on a 128 px line.
+ */
+static void zf_status_draw_pin_lock(Canvas *canvas, int32_t x, int32_t y, bool pin_is_set) {
+    canvas_draw_frame(canvas, x + 2, y, 4, 3);
+    if (pin_is_set) {
+        canvas_draw_box(canvas, x, y + 3, 8, 5);
+    } else {
+        canvas_draw_frame(canvas, x, y + 3, 8, 5);
+    }
+}
+
 static void zf_status_draw_callback(Canvas *canvas, void *model) {
     ZfStatusModel *status = model;
     const char *transport_title = NULL;
@@ -252,11 +278,13 @@ static void zf_status_draw_callback(Canvas *canvas, void *model) {
     canvas_draw_str(canvas, 48, 10, transport_title);
     canvas_draw_str(canvas, 49, 10, transport_title);
     canvas_draw_str(canvas, 74, 10, zf_home_status_label(status->status));
+    zf_status_draw_pin_lock(canvas, 118, 2, status->pin_set);
     canvas_draw_line(canvas, 0, 13, 127, 13);
 
     if (status->item_count == 0) {
-        canvas_draw_str(canvas, 14, 30, "No passkeys saved");
-        canvas_draw_str(canvas, 14, 42, "Create one in a browser");
+        /* 17 and 20 glyphs at the 6 px advance: centred inside 128 px. */
+        canvas_draw_str(canvas, 11, 30, "No passkeys saved");
+        canvas_draw_str(canvas, 4, 42, "Add one in a browser");
     } else {
         scroll_line = furi_string_alloc();
         for (size_t row = 0; row < status->visible_count; ++row) {

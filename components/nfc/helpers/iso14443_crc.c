@@ -7,7 +7,7 @@
 
 static uint16_t
     iso14443_crc_calculate(Iso14443CrcType type, const uint8_t* data, size_t data_size) {
-    uint16_t crc;
+    uint16_t crc = 0;
 
     if(type == Iso14443CrcTypeA) {
         crc = ISO14443_3A_CRC_INIT;

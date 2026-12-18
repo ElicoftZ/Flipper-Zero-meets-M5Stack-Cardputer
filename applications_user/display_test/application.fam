@@ -1,0 +1,15 @@
+App(
+    appid="display_test",
+    name="Display Test",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="display_test_app",
+    cdefines=["APP_DISPLAY_TEST"],
+    requires=[
+        "gui",
+    ],
+    stack_size=2 * 1024,
+    order=40,
+    fap_icon="icon_10px.png",
+    fap_category="Tools",
+    fap_description="128x64 scaler test patterns for the ST7789V2 panel",
+)

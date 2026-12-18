@@ -550,6 +550,15 @@ static void sd_release_host(void) {
 }
 
 static bool sd_prepare_card(void) {
+#ifdef FLIPPER_QEMU
+    /* SPI3 and the SD SPI transport are not modelled: spi_bus_initialize() on
+     * that host would touch an unmapped block and the CMD0 exchange would wait
+     * on a DMA completion that never arrives. Failing here is what the mount
+     * path already does for a board with no card, so storage reports "no SD"
+     * and the GUI paints its missing-card state instead of stalling. */
+    ESP_LOGW(TAG, "QEMU: SD init skipped (no SPI3 host in the machine)");
+    return false;
+#endif
     if(sd_initialized && sd_card != NULL) {
         return true;
     }
@@ -665,6 +674,11 @@ void furi_hal_sd_presence_init(void) {
 }
 
 bool furi_hal_sd_is_present(void) {
+#ifdef FLIPPER_QEMU
+    /* Reporting "present" would make the storage service retry the mount
+     * max_mount_retry_count() times per poll, each one a failed card probe. */
+    return false;
+#endif
     if(sd_host_conflicts_with(&furi_hal_spi_bus_external) ||
        sd_host_conflicts_with(&furi_hal_spi_bus_subghz)) {
         return false;

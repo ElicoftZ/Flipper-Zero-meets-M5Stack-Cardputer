@@ -82,7 +82,16 @@ Iso14443_4aError iso14443_4a_poller_send_block(
         }
 
         if(bit_buffer_starts_with_byte(instance->rx_buffer, ISO14443_4A_SWTX)) {
+            /* A tag that keeps asking for more time must not spin the read
+             * forever: bound the WTX exchange the same way the pwt path
+             * bounds its retries. */
+            uint8_t wtx_left = ISO14443_4A_SEND_BLOCK_MAX_ATTEMPTS;
             do {
+                if(wtx_left-- == 0) {
+                    FURI_LOG_E(TAG, "WTX retry limit reached");
+                    return Iso14443_4aErrorProtocol;
+                }
+
                 uint8_t wtxm = bit_buffer_get_byte(instance->rx_buffer, 1) & ISO14443_4A_WTXM_MASK;
                 if(wtxm > ISO14443_4A_WTXM_MAX) {
                     return Iso14443_4aErrorProtocol;

@@ -111,6 +111,9 @@ static BleSpamApp* ble_spam_app_alloc(void) {
     app->current_index = 0;
     app->current_device[0] = '\0';
     app->custom_pair_name[0] = '\0';
+    app->adv_error = BleSpamHalOk;
+    app->start_ms = 0;
+    app->hal_prewarmed = false;
 
     return app;
 }

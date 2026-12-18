@@ -4,20 +4,24 @@
 
 #ifdef BOARD_HAS_GPS
 
+#include <math.h>
 #include <string.h>
 #include <time.h>
 
 #include <esp_log.h>
+#include <driver/gpio.h>
 #include <driver/uart.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
 #include <furi.h>
 #include <furi_hal_rtc.h>
+#include <furi_hal_subghz.h>
 
 #define TAG "FuriHalGps"
 
-#define GPS_UART ((uart_port_t)1)
+/* The board header picks the UART number; both receivers use the same one. */
+#define GPS_UART ((uart_port_t)BOARD_PIN_GPS_UART)
 #define GPS_RX_BUFFER 512
 /* 82 characters is the NMEA maximum; 96 leaves room for a CRLF plus noise. */
 #define GPS_LINE_SIZE 96
@@ -29,11 +33,25 @@
 /* A receiver that is absent reads nothing, but the UART still wakes us; this
  * throttles the "no data" log to one line a minute. */
 #define GPS_ABSENT_LOG_MS 60000
+/* Bounded wait for the first sentence before the worker starts. AGNSS module
+ * emits NMEA continuously once it is powered, so silence over this window means
+ * nothing is wired; the wait happens on the caller's thread (an app entry),
+ * never at boot. */
+#define GPS_PROBE_MS 1000
+#define GPS_PROBE_POLL_MS 50
+
+typedef struct {
+    uint16_t rx;
+    uint16_t tx;
+    uint32_t baud;
+    bool grove; /* pins are the Grove port, not the Cap LoRa pair */
+} GpsPins;
 
 typedef struct {
     FuriMutex* mutex;
     FuriThread* worker;
     FuriHalGpsFix fix;
+    GpsPins pins;
     volatile bool present;
     volatile bool running;
 } GpsState;
@@ -41,6 +59,10 @@ typedef struct {
 static GpsState gps;
 
 /* ---- NMEA ---------------------------------------------------------------- */
+
+static bool gps_is_hex_digit(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+}
 
 static bool gps_checksum_ok(const char* line) {
     const char* star = strchr(line, '*');
@@ -51,29 +73,44 @@ static bool gps_checksum_ok(const char* line) {
         sum ^= (uint8_t)*p;
     }
 
-    char expected[3] = {0};
-    expected[0] = star[1];
-    expected[1] = star[2];
-    if(expected[0] == 0 || expected[1] == 0) return false;
+    /* Check both characters before reading them: the probe runs this over
+     * arbitrary garbage, and the '*' may be the last byte before the NUL. */
+    const char hi = star[1];
+    if(!gps_is_hex_digit(hi)) return false;
+    const char lo = star[2];
+    if(!gps_is_hex_digit(lo)) return false;
 
+    char expected[3] = {hi, lo, 0};
     char* end = NULL;
     const unsigned long value = strtoul(expected, &end, 16);
     return end && *end == 0 && (uint8_t)value == sum;
 }
 
-/* ddmm.mmmm / dddmm.mmmm to decimal degrees, hemisphere applied. */
+/* ddmm.mmmm / dddmm.mmmm to decimal degrees, hemisphere applied. Rejects
+ * malformed values, NaN/inf and coordinates outside the valid range. */
 static bool gps_parse_coord(const char* value, const char* hemi, double* out) {
     if(!value || !hemi || !*value || !*hemi) return false;
+    const char h = hemi[0];
+    if(h != 'N' && h != 'S' && h != 'E' && h != 'W') return false;
 
     char* end = NULL;
     const double raw = strtod(value, &end);
-    if(end == value || raw == 0.0) return false;
+    if(end == value || !isfinite(raw) || raw < 0.0) return false;
+    if(*end != 0 && *end != ' ') return false;
 
     const double degrees = (double)((int)(raw / 100.0));
     const double minutes = raw - degrees * 100.0;
-    double result = degrees + minutes / 60.0;
+    if(minutes >= 60.0) return false;
 
-    if(hemi[0] == 'S' || hemi[0] == 'W') result = -result;
+    double result = degrees + minutes / 60.0;
+    if(h == 'S' || h == 'W') result = -result;
+
+    if(h == 'N' || h == 'S') {
+        if(result < -90.0 || result > 90.0) return false;
+    } else {
+        if(result < -180.0 || result > 180.0) return false;
+    }
+
     *out = result;
     return true;
 }
@@ -118,14 +155,10 @@ static void gps_publish(const FuriHalGpsFix* fix) {
     furi_mutex_release(gps.mutex);
 }
 
-/* Splits in place; returns field `index` or NULL past the end. */
-static char* gps_field(char** cursor, int index) {
+/* Splits in place and returns the next field in NMEA order, advancing the
+ * cursor past it and its comma. Each call consumes exactly one field. */
+static char* gps_field(char** cursor) {
     char* p = *cursor;
-    for(int i = 0; i < index; i++) {
-        p = strchr(p, ',');
-        if(!p) return NULL;
-        p++;
-    }
     char* comma = strchr(p, ',');
     if(comma) {
         *comma = 0;
@@ -138,27 +171,33 @@ static char* gps_field(char** cursor, int index) {
 
 static void gps_handle_rmc(char* body) {
     char* cursor = body;
-    gps_field(&cursor, 0); /* sentence id */
-    char* time_field = gps_field(&cursor, 1);
-    char* status = gps_field(&cursor, 2);
-    char* lat = gps_field(&cursor, 3);
-    char* ns = gps_field(&cursor, 4);
-    char* lon = gps_field(&cursor, 5);
-    char* ew = gps_field(&cursor, 6);
-    char* speed_knots = gps_field(&cursor, 7);
-    char* course = gps_field(&cursor, 8);
-    char* date = gps_field(&cursor, 9);
+    gps_field(&cursor); /* sentence id */
+    char* time_field = gps_field(&cursor);
+    char* status = gps_field(&cursor);
+    char* lat = gps_field(&cursor);
+    char* ns = gps_field(&cursor);
+    char* lon = gps_field(&cursor);
+    char* ew = gps_field(&cursor);
+    char* speed_knots = gps_field(&cursor);
+    char* course = gps_field(&cursor);
+    char* date = gps_field(&cursor);
+    (void)gps_field(&cursor); /* magnetic variation: not in the fix */
 
     if(!status || (status[0] != 'A' && status[0] != 'a')) return;
+
+    double latitude = 0.0;
+    double longitude = 0.0;
+    if(!gps_parse_coord(lat, ns, &latitude)) return;
+    if(!gps_parse_coord(lon, ew, &longitude)) return;
 
     FuriHalGpsFix fix;
     furi_mutex_acquire(gps.mutex, FuriWaitForever);
     fix = gps.fix;
-    fix.valid = true;
     furi_mutex_release(gps.mutex);
 
-    if(!gps_parse_coord(lat, ns, &fix.latitude)) return;
-    if(!gps_parse_coord(lon, ew, &fix.longitude)) return;
+    fix.valid = true;
+    fix.latitude = latitude;
+    fix.longitude = longitude;
 
     if(speed_knots && *speed_knots) {
         /* One knot is 1.852 km/h. */
@@ -181,25 +220,41 @@ static void gps_handle_rmc(char* body) {
 
 static void gps_handle_gga(char* body) {
     char* cursor = body;
-    gps_field(&cursor, 0);
-    gps_field(&cursor, 1); /* time */
-    gps_field(&cursor, 2); /* lat */
-    gps_field(&cursor, 3);
-    gps_field(&cursor, 4); /* lon */
-    gps_field(&cursor, 5);
-    char* quality = gps_field(&cursor, 6);
-    char* satellites = gps_field(&cursor, 7);
-    char* hdop = gps_field(&cursor, 8);
-    char* altitude = gps_field(&cursor, 9);
+    gps_field(&cursor); /* sentence id */
+    gps_field(&cursor); /* time */
+    char* lat = gps_field(&cursor);
+    char* ns = gps_field(&cursor);
+    char* lon = gps_field(&cursor);
+    char* ew = gps_field(&cursor);
+    char* quality = gps_field(&cursor);
+    char* satellites = gps_field(&cursor);
+    char* hdop = gps_field(&cursor);
+    char* altitude = gps_field(&cursor);
 
-    if(!quality || quality[0] == '0') return;
+    if(!quality || !quality[0] || quality[0] == '0') return;
+
+    double latitude = 0.0;
+    double longitude = 0.0;
+    const bool gga_has_coords =
+        gps_parse_coord(lat, ns, &latitude) && gps_parse_coord(lon, ew, &longitude);
 
     FuriHalGpsFix fix;
     furi_mutex_acquire(gps.mutex, FuriWaitForever);
     fix = gps.fix;
     furi_mutex_release(gps.mutex);
 
-    fix.valid = true;
+    if(gga_has_coords) {
+        /* GGA may arrive before the first RMC: publish its coordinates so the
+         * screen has a position immediately. */
+        fix.latitude = latitude;
+        fix.longitude = longitude;
+        fix.valid = true;
+    } else if(!fix.valid) {
+        /* Neither GGA nor an earlier RMC has coordinates: do not mark an
+         * empty snapshot as a fix. */
+        return;
+    }
+
     if(satellites && *satellites) fix.satellites = (uint8_t)strtoul(satellites, NULL, 10);
     if(hdop && *hdop) fix.hdop = (float)strtod(hdop, NULL);
     if(altitude && *altitude) fix.altitude_m = (float)strtod(altitude, NULL);
@@ -268,6 +323,95 @@ static int32_t gps_worker(void* context) {
     return 0;
 }
 
+/* ---- pin selection -------------------------------------------------------- */
+
+/* Two receivers share the UART and only one is ever fitted:
+ *   Cap LoRa    ATGM336H on G15/G13 at 115200 — detected by the SX1262 probe.
+ *   Grove port  a UART GNSS unit on GPIO2/GPIO1 at 9600 — the fallback.
+ * The SX1262 probe is the only way to tell a LoRa cap from a bare EXT header,
+ * so it decides; the Grove unit is what is left when it answers nothing. */
+static GpsPins gps_select_pins(void) {
+#ifdef BOARD_HAS_GPS_GROVE
+    if(!furi_hal_subghz_is_lora()) {
+        return (GpsPins){
+            .rx = BOARD_PIN_GPS_GROVE_RX,
+            .tx = BOARD_PIN_GPS_GROVE_TX,
+            .baud = BOARD_PIN_GPS_GROVE_BAUD,
+            .grove = true,
+        };
+    }
+#endif
+    return (GpsPins){
+        .rx = BOARD_PIN_GPS_RX,
+        .tx = BOARD_PIN_GPS_TX,
+        .baud = BOARD_PIN_GPS_BAUD,
+        .grove = false,
+    };
+}
+
+/* The Grove UART borrows IR RX (GPIO1) and the Grove I2C SCL (GPIO2); park
+ * them as inputs on release so the next owner can claim them. The Cap LoRa pins
+ * belong to the Sub-GHz radio and must not be touched here. */
+static void gps_release_pins(const GpsPins* pins) {
+    if(!pins->grove) return;
+    gpio_reset_pin((gpio_num_t)pins->rx);
+    gpio_reset_pin((gpio_num_t)pins->tx);
+}
+
+static bool gps_talker_known(const char* talker) {
+    static const char* const talkers[] = {"GP", "GN", "GL", "GA", "GB", "BD", "GQ"};
+    for(size_t i = 0; i < sizeof(talkers) / sizeof(talkers[0]); i++) {
+        if(strncmp(talker, talkers[i], 2) == 0) return true;
+    }
+    return false;
+}
+
+/* A complete line that the worker would accept as RMC or GGA: starts with
+ * '$', carries a matching checksum and a known talker. Garbage at the wrong
+ * baud does not satisfy this. */
+static bool gps_sentence_detectable(const char* line) {
+    if(!line || line[0] != '$') return false;
+    if(strlen(line) < 9) return false;
+    if(!gps_checksum_ok(line)) return false;
+
+    const char* body = line + 1;
+    if(!gps_talker_known(body)) return false;
+    return strncmp(body + 2, "RMC", 3) == 0 || strncmp(body + 2, "GGA", 3) == 0;
+}
+
+/* One bounded probe: accumulate bytes into lines and require at least one
+ * complete, checksum-valid RMC/GGA sentence from a known talker. Bytes are
+ * discarded here; the worker decodes the next sentence, so a probe never
+ * publishes a half-parsed fix. */
+static bool gps_probe_receiver(void) {
+    uint8_t chunk[32];
+    char line[GPS_LINE_SIZE];
+    size_t used = 0;
+    const uint32_t deadline = furi_get_tick() + furi_ms_to_ticks(GPS_PROBE_MS);
+
+    while((int32_t)(deadline - furi_get_tick()) > 0) {
+        const int read = uart_read_bytes(GPS_UART, chunk, sizeof(chunk), pdMS_TO_TICKS(GPS_PROBE_POLL_MS));
+        if(read <= 0) continue;
+
+        for(int i = 0; i < read; i++) {
+            const char c = (char)chunk[i];
+            if(c == '\r') continue;
+            if(c == '\n') {
+                line[used] = 0;
+                used = 0;
+                if(gps_sentence_detectable(line)) return true;
+                continue;
+            }
+            if(used < sizeof(line) - 1) {
+                line[used++] = c;
+            } else {
+                used = 0;
+            }
+        }
+    }
+    return false;
+}
+
 /* ---- API ----------------------------------------------------------------- */
 
 bool furi_hal_gps_init(void) {
@@ -275,8 +419,11 @@ bool furi_hal_gps_init(void) {
 
     if(!gps.mutex) gps.mutex = furi_mutex_alloc(FuriMutexTypeNormal);
 
+    const GpsPins pins = gps_select_pins();
+    gps.pins = pins;
+
     const uart_config_t config = {
-        .baud_rate = BOARD_PIN_GPS_BAUD,
+        .baud_rate = pins.baud,
         .data_bits = UART_DATA_8_BITS,
         .parity = UART_PARITY_DISABLE,
         .stop_bits = UART_STOP_BITS_1,
@@ -291,20 +438,71 @@ bool furi_hal_gps_init(void) {
     }
     err = uart_param_config(GPS_UART, &config);
     if(err == ESP_OK) {
-        err = uart_set_pin(
-            GPS_UART, BOARD_PIN_GPS_TX, BOARD_PIN_GPS_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+        err = uart_set_pin(GPS_UART, pins.tx, pins.rx, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
     }
     if(err != ESP_OK) {
         ESP_LOGW(TAG, "uart config failed: %s", esp_err_to_name(err));
         uart_driver_delete(GPS_UART);
+        gps_release_pins(&pins);
         return false;
     }
+
+    uint32_t active_baud = pins.baud;
+    bool detected = gps_probe_receiver();
+    if(!detected) {
+        /* Wrong-baud garbage would otherwise count as a present receiver; try
+         * the other supported rate once (Grove 9600 / Cap LoRa 115200). */
+        const uint32_t alt_baud = (pins.baud == 9600) ? 115200 : 9600;
+        ESP_LOGW(
+            TAG,
+            "no valid NMEA on %s (uart%u rx=%u tx=%u baud=%u), retrying at baud=%u",
+            pins.grove ? "Grove" : "Cap LoRa",
+            (unsigned)GPS_UART,
+            (unsigned)pins.rx,
+            (unsigned)pins.tx,
+            (unsigned)pins.baud,
+            (unsigned)alt_baud);
+        err = uart_set_baudrate(GPS_UART, alt_baud);
+        if(err == ESP_OK) {
+            uart_flush_input(GPS_UART);
+            if(gps_probe_receiver()) {
+                active_baud = alt_baud;
+                detected = true;
+            }
+        }
+    }
+
+    if(!detected) {
+        /* Expected with nothing on the port: fail here instead of leaving a
+         * worker that waits forever on a silent line. */
+        ESP_LOGW(
+            TAG,
+            "no NMEA from %s (uart%u rx=%u tx=%u baud=%u or %u), receiver absent",
+            pins.grove ? "Grove" : "Cap LoRa",
+            (unsigned)GPS_UART,
+            (unsigned)pins.rx,
+            (unsigned)pins.tx,
+            (unsigned)pins.baud,
+            (unsigned)((pins.baud == 9600) ? 115200 : 9600));
+        uart_driver_delete(GPS_UART);
+        gps_release_pins(&pins);
+        return false;
+    }
+
+    gps.pins.baud = active_baud;
 
     gps.running = true;
     gps.worker = furi_thread_alloc_ex("GpsWorker", GPS_WORKER_STACK, gps_worker, NULL);
     furi_thread_set_priority(gps.worker, GPS_WORKER_PRIO);
     furi_thread_start(gps.worker);
-    ESP_LOGI(TAG, "receiver started on UART1 (rx=%u tx=%u baud=%u)", (unsigned)BOARD_PIN_GPS_RX, (unsigned)BOARD_PIN_GPS_TX, (unsigned)BOARD_PIN_GPS_BAUD);
+    ESP_LOGI(
+        TAG,
+        "receiver started on uart%u (rx=%u tx=%u baud=%u) from %s",
+        (unsigned)GPS_UART,
+        (unsigned)pins.rx,
+        (unsigned)pins.tx,
+        (unsigned)active_baud,
+        pins.grove ? "Grove" : "Cap LoRa");
     return true;
 }
 
@@ -317,6 +515,7 @@ void furi_hal_gps_deinit(void) {
     gps.worker = NULL;
 
     uart_driver_delete(GPS_UART);
+    gps_release_pins(&gps.pins);
     gps.present = false;
     furi_mutex_acquire(gps.mutex, FuriWaitForever);
     memset(&gps.fix, 0, sizeof(gps.fix));
@@ -338,6 +537,10 @@ bool furi_hal_gps_get_fix(FuriHalGpsFix* fix) {
 }
 
 #else /* !BOARD_HAS_GPS */
+
+/* UNUSED() lives in furi/core/core_defines.h, pulled in by furi.h above —
+ * that include sits inside the BOARD_HAS_GPS branch, so the stubs need it too. */
+#include <furi.h>
 
 bool furi_hal_gps_init(void) {
     return false;

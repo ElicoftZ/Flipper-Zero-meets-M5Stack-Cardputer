@@ -202,13 +202,27 @@ static void subghz_scene_receiver_config_set_frequency(VariableItem* item) {
     }
 }
 
+/* The Cap LoRa has no OOK modulator: an AM/OOK preset can only become a
+ * narrow FSK link on that radio. Say so on the row instead of letting the
+ * preset name promise a waveform this hardware cannot produce. */
+static void subghz_scene_receiver_config_preset_value_text(
+    VariableItem* item,
+    const char* preset_name) {
+    const bool ook = !strcmp(preset_name, "AM270") || !strcmp(preset_name, "AM650");
+    if(furi_hal_subghz_is_lora() && ook) {
+        variable_item_set_current_value_text(item, "unsupported on Cap LoRa");
+    } else {
+        variable_item_set_current_value_text(item, preset_name);
+    }
+}
+
 static void subghz_scene_receiver_config_set_preset(VariableItem* item) {
     SubGhz* subghz = variable_item_get_context(item);
     uint8_t index = variable_item_get_current_value_index(item);
     SubGhzSetting* setting = subghz_txrx_get_setting(subghz->txrx);
 
     const char* preset_name = subghz_setting_get_preset_name(setting, index);
-    variable_item_set_current_value_text(item, preset_name);
+    subghz_scene_receiver_config_preset_value_text(item, preset_name);
     //subghz->last_settings->preset = index;
     SubGhzRadioPreset preset = subghz_txrx_get_preset(subghz->txrx);
     uint8_t* preset_data = subghz_setting_get_preset_data(setting, index);
@@ -416,7 +430,7 @@ void subghz_scene_receiver_config_on_enter(void* context) {
     value_index =
         subghz_scene_receiver_config_next_preset(furi_string_get_cstr(preset.name), subghz);
     variable_item_set_current_value_index(item, value_index);
-    variable_item_set_current_value_text(
+    subghz_scene_receiver_config_preset_value_text(
         item, subghz_setting_get_preset_name(setting, value_index));
 
     if(scene_manager_get_scene_state(subghz->scene_manager, SubGhzSceneReadRAW) !=

@@ -5,6 +5,7 @@
 #include <loader/loader.h>
 #include <momentum/momentum.h>
 #include <btshim.h>
+#include <crashlog.h>
 
 #include <esp_log.h>
 #include <esp_rom_uart.h>
@@ -121,6 +122,20 @@ static void furi_log_esp_callback(const uint8_t* data, size_t size, void* contex
 void app_main(void) {
     ESP_LOGI(TAG, "Starting Furi Core on ESP32...");
 
+    /* Arm the persistent crash record before anything else can panic: from here
+     * on a fault leaves its reason + backtrace in the `crashlog` partition
+     * instead of vanishing with the reset. The boot screen for it is raised at
+     * the end of this function (crashlog_boot_check). */
+    crashlog_init();
+
+#ifdef FLIPPER_QEMU
+    /* No ST7789, TCA8418, SD, I2S, LEDC/RMT, ADC, NFC or radio in the machine:
+     * furi_hal_init() skips their init and every accessor returns a neutral
+     * value. Key events come from the replay script compiled in next to
+     * targets/m5stack_cardputer_adv/target_input.c. */
+    ESP_LOGW(TAG, "QEMU build: peripherals fail-soft, input replayed from qemu_input.txt");
+#endif
+
     // ESP-IDF: Scheduler is already running!
     furi_init();
 
@@ -164,7 +179,10 @@ void app_main(void) {
 
     ESP_LOGI(TAG, "All services started, entering background...");
 
-
+    /* GUI and storage are up: if the previous boot panicked, mirror the record
+     * to /ext/crashlog.txt, put one line in the diag ring and show the boot
+     * screen (OK clears, ESC keeps). Runs in its own thread. */
+    crashlog_boot_check();
 
     /* No BtOff thread any more: btshim already forces bt_settings.enabled off
      * at boot on no-PSRAM boards, so a 4 KB thread that slept 6 s only to write

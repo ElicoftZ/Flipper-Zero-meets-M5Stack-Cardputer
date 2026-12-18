@@ -1,25 +1,37 @@
 #pragma once
 
 #include <gui/view.h>
-#include <lib/subghz/subghz_setting.h>
-#include "../helpers/subghz_types.h"
-#include "../helpers/subghz_custom_event.h"
+#include <stdbool.h>
+#include <stdint.h>
 
-typedef struct SubGhzJammer SubGhzJammer;
+/* Jammer view model. The engine thread owns the runtime fields and publishes
+ * them every ~120 ms; the view input callback only changes the config through
+ * the engine API, never the model directly. */
+typedef struct {
+    char band_label[12]; /* "300-348" / "387-464" / "779-928" / "300-928" */
+    char strategy_label[8]; /* "CW" / "FLOOD" / "SWEEP" */
+    char power_label[8]; /* actual PA: "+14dBm" / "7dBm" */
+    char reach_label[12]; /* estimate: "1.5km est" / "185m est" */
+    char notice[24]; /* refusal text, empty when fine */
 
-typedef void (*SubGhzJammerCallback)(SubGhzCustomEvent event, void* context);
+    uint32_t frequency; /* current channel, Hz */
+    uint32_t hops; /* channels driven since the plan was built */
+    uint32_t sweeps; /* completed passes over the plan */
+    uint32_t elapsed_ms;
+    uint16_t hops_per_sec;
+    uint16_t step; /* 0-based index into the plan */
+    uint16_t steps; /* plan length */
 
-void subghz_jammer_set_callback(
-    SubGhzJammer* instance,
-    SubGhzJammerCallback callback,
-    void* context);
+    uint8_t band; /* SubGhzJammerBand */
+    uint8_t strategy; /* SubGhzJammerStrategy */
+    uint8_t power; /* SubGhzJammerPower */
 
-void subghz_jammer_set_setting(SubGhzJammer* instance, SubGhzSetting* setting);
+    bool running; /* the worker is actually transmitting */
+    bool radio_ok; /* a radio answered and accepted the plan */
+    bool strategy_ok; /* the selected strategy works on this radio */
+    bool request_running; /* the user asked to run (ok button) */
+    bool dirty; /* config changed: worker rebuilds plan/preset */
+} SubGhzJammerModel;
 
-SubGhzJammer* subghz_jammer_alloc(void);
-void subghz_jammer_free(SubGhzJammer* instance);
-
-View* subghz_jammer_get_view(SubGhzJammer* instance);
-
-void subghz_jammer_start(SubGhzJammer* instance);
-void subghz_jammer_stop(SubGhzJammer* instance);
+View* subghz_jammer_view_alloc(void);
+void subghz_jammer_view_free(View* view);

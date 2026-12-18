@@ -18,6 +18,8 @@ static Iso14443_3bPoller* iso14443_3b_poller_alloc(Nfc* nfc) {
 
     Iso14443_3bPoller* instance = malloc(sizeof(Iso14443_3bPoller));
     instance->nfc = nfc;
+    /* run() and detect() branch on this before the first activation happens. */
+    instance->state = Iso14443_3bPollerStateIdle;
     instance->tx_buffer = bit_buffer_alloc(ISO14443_3B_POLLER_MAX_BUFFER_SIZE);
     instance->rx_buffer = bit_buffer_alloc(ISO14443_3B_POLLER_MAX_BUFFER_SIZE);
 

@@ -37,6 +37,8 @@ ZfPinInitResult zerofido_pin_init_with_result(Storage *storage, ZfClientPinState
     memset(state, 0, sizeof(*state));
     zf_pin_state_store_cleanup_temp(storage);
     state->pin_retries = ZF_PIN_RETRIES_MAX;
+    zf_pin_clear_retry_delay(state);
+    state->pin_retry_window_used = false;
     load_status =
         zf_pin_state_store_load(storage, state->pin_hash, &state->pin_retries,
                                 &state->pin_consecutive_mismatches, &state->pin_auth_blocked);
@@ -49,8 +51,12 @@ ZfPinInitResult zerofido_pin_init_with_result(Storage *storage, ZfClientPinState
         /*
          * CTAP2 PIN_AUTH_BLOCKED is a temporary throttle that must clear when the authenticator
          * restarts, while the durable retry counter continues from persisted storage.
+         * The restart also clears the growing delay and re-arms one retry attempt if the
+         * durable counter is already exhausted.
          */
         zf_pin_clear_auth_block_state(state);
+        zf_pin_clear_retry_delay(state);
+        state->pin_retry_window_used = false;
     }
     if (!zf_pin_refresh_runtime_secrets(state->pin_token, &state->key_agreement)) {
         return ZfPinInitStorageError;
@@ -92,6 +98,8 @@ bool zerofido_pin_clear(Storage *storage, ZfClientPinState *state) {
     state->pin_set = false;
     state->pin_retries = ZF_PIN_RETRIES_MAX;
     zf_pin_clear_auth_block_state(state);
+    zf_pin_clear_retry_delay(state);
+    state->pin_retry_window_used = false;
     zf_pin_invalidate_token_state(state);
     memcpy(state->pin_token, next_pin_token, sizeof(state->pin_token));
     state->key_agreement = next_key_agreement;

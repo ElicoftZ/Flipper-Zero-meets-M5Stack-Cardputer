@@ -187,3 +187,21 @@ CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=n
 CONFIG_ESP_INT_WDT=y
 CONFIG_ESP_INT_WDT_TIMEOUT_MS=800
 CONFIG_ESP_INT_WDT_CHECK_CPU1=n
+
+# =============================================================================
+# Crash evidence
+# =============================================================================
+# Same 8 MB flash and the same partitions_singleapp_large.csv as the ADV, so a
+# panic keeps its core dump (0x610000) and its crashlog record (0x620000) instead
+# of leaving the console silence Olivia hit on the ADV.
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
+CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y
+CONFIG_ESP_COREDUMP_CHECK_BOOT=y
+CONFIG_ESP_COREDUMP_USE_STACK_SIZE=y
+CONFIG_ESP_COREDUMP_STACK_SIZE=1792
+CONFIG_ESP_COREDUMP_LOGS=n
+CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y
+CONFIG_ESP_SYSTEM_PANIC_SILENT_REBOOT=n
+CONFIG_ESP_SYSTEM_PANIC_GDBSTUB=n
+CONFIG_ESP_SYSTEM_PANIC_REBOOT_DELAY_SECONDS=0

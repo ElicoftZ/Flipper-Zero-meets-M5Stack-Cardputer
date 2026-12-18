@@ -185,6 +185,11 @@ void zf_runtime_config_load(Storage *storage, ZfRuntimeConfig *config) {
 #else
     config->auto_accept_requests = false;
 #endif
+    /*
+     * CTAP2 is compiled in and GetInfo cannot advertise a FIDO2-less version
+     * list, so the flag stays true: a cleared bit would leave a key that looks
+     * like a FIDO2 authenticator and then rejects every CTAP2 command.
+     */
     config->fido2_enabled = true;
 }
 

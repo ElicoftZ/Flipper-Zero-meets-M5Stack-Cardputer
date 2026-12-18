@@ -32,6 +32,50 @@ static bool zf_pin_refresh_key_agreement(ZfP256KeyAgreementKey *key_agreement) {
     return zf_crypto_generate_key_agreement_key(key_agreement);
 }
 
+/*
+ * Growing delay after consecutive PIN failures. The first three attempts of a
+ * burst are free (the CTAP 3-try budget), then every further failure doubles
+ * the wait until it caps at a minute. The delay is runtime-only: a restart
+ * clears it, and each restart still earns only the single attempt below.
+ */
+static uint32_t zf_pin_retry_delay_for_stage(uint8_t stage) {
+    if (stage <= 3U) {
+        return 0U;
+    }
+    if (stage == 4U) {
+        return 5000U;
+    }
+    if (stage == 5U) {
+        return 15000U;
+    }
+    if (stage == 6U) {
+        return 30000U;
+    }
+    return 60000U;
+}
+
+void zf_pin_clear_retry_delay(ZfClientPinState *state) {
+    state->pin_retry_delay_until = 0U;
+    state->pin_retry_backoff_stage = 0U;
+}
+
+static bool zf_pin_retry_delay_is_active(const ZfClientPinState *state) {
+    if (!state || state->pin_retry_delay_until == 0U) {
+        return false;
+    }
+    return (int32_t)(furi_get_tick() - state->pin_retry_delay_until) < 0;
+}
+
+void zf_pin_note_retry_failure(ZfClientPinState *state) {
+    uint32_t delay_ms = 0U;
+
+    if (state->pin_retry_backoff_stage < UINT8_MAX) {
+        state->pin_retry_backoff_stage++;
+    }
+    delay_ms = zf_pin_retry_delay_for_stage(state->pin_retry_backoff_stage);
+    state->pin_retry_delay_until = delay_ms ? furi_get_tick() + delay_ms : 0U;
+}
+
 void zf_pin_clear_auth_block_state(ZfClientPinState *state) {
     state->pin_consecutive_mismatches = 0;
     state->pin_auth_blocked = false;
@@ -93,6 +137,7 @@ uint8_t zf_pin_auth_failure(Storage *storage, ZfClientPinState *state) {
     if (state->pin_consecutive_mismatches >= 3) {
         state->pin_auth_blocked = true;
     }
+    zf_pin_note_retry_failure(state);
 
     /*
      * Preserve the stricter in-memory retry, block, and key-agreement state even if persistence
@@ -112,9 +157,14 @@ uint8_t zf_pin_auth_success(Storage *storage, ZfClientPinState *state) {
     uint8_t previous_pin_retries = state->pin_retries;
     uint8_t previous_pin_consecutive_mismatches = state->pin_consecutive_mismatches;
     bool previous_pin_auth_blocked = state->pin_auth_blocked;
+    uint32_t previous_pin_retry_delay_until = state->pin_retry_delay_until;
+    uint8_t previous_pin_retry_backoff_stage = state->pin_retry_backoff_stage;
+    bool previous_pin_retry_window_used = state->pin_retry_window_used;
 
     state->pin_retries = ZF_PIN_RETRIES_MAX;
     zf_pin_clear_auth_block_state(state);
+    zf_pin_clear_retry_delay(state);
+    state->pin_retry_window_used = false;
     if (zf_pin_persist_state(storage, state)) {
         return ZF_CTAP_SUCCESS;
     }
@@ -122,7 +172,33 @@ uint8_t zf_pin_auth_success(Storage *storage, ZfClientPinState *state) {
     state->pin_retries = previous_pin_retries;
     state->pin_consecutive_mismatches = previous_pin_consecutive_mismatches;
     state->pin_auth_blocked = previous_pin_auth_blocked;
+    state->pin_retry_delay_until = previous_pin_retry_delay_until;
+    state->pin_retry_backoff_stage = previous_pin_retry_backoff_stage;
+    state->pin_retry_window_used = previous_pin_retry_window_used;
     return ZF_CTAP_ERR_OTHER;
+}
+
+bool zerofido_pin_is_retry_blocked(const ZfClientPinState *state) {
+    if (!state || !state->pin_set) {
+        return false;
+    }
+    if (state->pin_auth_blocked) {
+        return true;
+    }
+    if (zf_pin_retry_delay_is_active(state)) {
+        return true;
+    }
+    return state->pin_retries == 0U && state->pin_retry_window_used;
+}
+
+uint32_t zerofido_pin_get_retry_delay_ms(const ZfClientPinState *state) {
+    int32_t remaining = 0;
+
+    if (!state || state->pin_retry_delay_until == 0U) {
+        return 0U;
+    }
+    remaining = (int32_t)(state->pin_retry_delay_until - furi_get_tick());
+    return remaining > 0 ? (uint32_t)remaining : 0U;
 }
 
 uint8_t zf_pin_verify_hash(Storage *storage, ZfClientPinState *state,
@@ -133,8 +209,20 @@ uint8_t zf_pin_verify_hash(Storage *storage, ZfClientPinState *state,
     if (state->pin_auth_blocked) {
         return ZF_CTAP_ERR_PIN_AUTH_BLOCKED;
     }
+    if (zf_pin_retry_delay_is_active(state)) {
+        return ZF_CTAP_ERR_PIN_AUTH_BLOCKED;
+    }
     if (state->pin_retries == 0) {
-        return ZF_CTAP_ERR_PIN_BLOCKED;
+        /*
+         * The durable retry counter stays exhausted; one attempt per restart or
+         * explicit local resume keeps a mistyped PIN from destroying the key.
+         * The window is consumed before the comparison so a retry pump cannot
+         * get more than one attempt out of a single restart.
+         */
+        if (state->pin_retry_window_used) {
+            return ZF_CTAP_ERR_PIN_BLOCKED;
+        }
+        state->pin_retry_window_used = true;
     }
     if (!zf_crypto_constant_time_equal(pin_hash, state->pin_hash, ZF_PIN_HASH_LEN)) {
         return zf_pin_auth_failure(storage, state);
@@ -146,11 +234,13 @@ uint8_t zf_pin_verify_hash(Storage *storage, ZfClientPinState *state,
 bool zerofido_pin_resume_auth_attempts(Storage *storage, ZfClientPinState *state) {
     uint8_t previous_pin_consecutive_mismatches = state->pin_consecutive_mismatches;
     bool previous_pin_auth_blocked = state->pin_auth_blocked;
+    bool previous_pin_retry_window_used = state->pin_retry_window_used;
 
     if (!state->pin_set) {
         return false;
     }
-    if (!state->pin_auth_blocked && state->pin_consecutive_mismatches == 0) {
+    if (!state->pin_auth_blocked && state->pin_consecutive_mismatches == 0 &&
+        !(state->pin_retries == 0U && state->pin_retry_window_used)) {
         return true;
     }
 
@@ -159,13 +249,20 @@ bool zerofido_pin_resume_auth_attempts(Storage *storage, ZfClientPinState *state
      * ZeroFIDO therefore persists PIN_AUTH_BLOCKED and clears it only through this
      * explicit local unblock ceremony instead of depending on fragile hidden firmware
      * state. This is deliberate, even though it is not literal CTAP power-cycle semantics.
+     *
+     * The same ceremony re-arms one attempt when the durable retry counter is
+     * exhausted. The growing failure delay is kept: the ceremony clears the
+     * block flag, not the wait, so a local operator still cannot use it for a
+     * fast brute force.
      */
     zf_pin_clear_auth_block_state(state);
+    state->pin_retry_window_used = false;
     if (zf_pin_persist_state(storage, state)) {
         return true;
     }
 
     state->pin_consecutive_mismatches = previous_pin_consecutive_mismatches;
     state->pin_auth_blocked = previous_pin_auth_blocked;
+    state->pin_retry_window_used = previous_pin_retry_window_used;
     return false;
 }

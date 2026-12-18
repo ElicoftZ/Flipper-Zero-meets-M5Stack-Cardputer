@@ -28,6 +28,8 @@ static FelicaPoller* felica_poller_alloc(Nfc* nfc) {
 
     FelicaPoller* instance = malloc(sizeof(FelicaPoller));
     instance->nfc = nfc;
+    /* run() and detect() branch on this before the first activation happens. */
+    instance->state = FelicaPollerStateIdle;
     instance->tx_buffer = bit_buffer_alloc(FELICA_POLLER_MAX_BUFFER_SIZE);
     instance->rx_buffer = bit_buffer_alloc(FELICA_POLLER_MAX_BUFFER_SIZE);
 

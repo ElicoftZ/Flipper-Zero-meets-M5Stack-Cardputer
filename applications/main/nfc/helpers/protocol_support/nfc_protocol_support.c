@@ -551,6 +551,13 @@ static bool nfc_protocol_support_scene_read_on_event(NfcApp* instance, SceneMana
             fw_diag_log("RD ok t=%lu", (unsigned long)s_read_elapsed_ms);
             nfc_poller_stop(instance->poller);
             nfc_poller_free(instance->poller);
+            /* The handle has to die with the object. The read result screen
+             * and the MIFARE Classic "Crack" scene both run after this free
+             * with the read scene still on the stack, and the crack scene
+             * stops whatever handle it finds before allocating its own. A
+             * stale pointer there is a stop + free of freed memory. */
+            instance->poller = NULL;
+            s_chrd.pn532_started = false;
             notification_message(instance->notifications, &sequence_success);
             scene_manager_next_scene(instance->scene_manager, NfcSceneReadSuccess);
             dolphin_deed(DolphinDeedNfcReadSuccess);
@@ -558,6 +565,10 @@ static bool nfc_protocol_support_scene_read_on_event(NfcApp* instance, SceneMana
         } else if(event.event == NfcCustomEventPollerIncomplete) {
             nfc_poller_stop(instance->poller);
             nfc_poller_free(instance->poller);
+            /* Same as above, and this path goes straight to the DictAttack
+             * scene, which reads instance->poller on entry. */
+            instance->poller = NULL;
+            s_chrd.pn532_started = false;
             /* Skip nfc_supported_cards_read — it starts new pollers which can
              * deadlock on ESP32 due to synchronous event dispatch. Forward the
              * event to the protocol-specific handler so e.g. MIFARE Classic can
@@ -642,6 +653,9 @@ static bool nfc_protocol_support_scene_read_on_event(NfcApp* instance, SceneMana
                     /* Nothing came back: do not leave the user stranded on a
                      * dead popup. Drop the poller and return to Detect to try
                      * again. */
+                    fw_diag_log(
+                        "RD timeout t=%lu",
+                        (unsigned long)(s_read_elapsed_ms / 1000u));
                     nfc_protocol_support_read_timer_stop();
                     if(s_chrd.pn532_started && instance->poller) {
                         nfc_poller_stop(instance->poller);
