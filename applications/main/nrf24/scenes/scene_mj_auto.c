@@ -181,9 +181,7 @@ static int32_t mj_auto_worker(void* context) {
     nrf24_hw_release();
 
     while(!ctx->stop && !mj_script_done(ctx->script)) {
-        nrf24_hw_acquire();
         bool more = mj_script_step(ctx->script, target, &ctx->stop);
-        nrf24_hw_release();
 
         with_view_model(
             app->mj_attack_view,

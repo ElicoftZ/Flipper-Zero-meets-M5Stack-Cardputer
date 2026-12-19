@@ -614,7 +614,7 @@ const char* furi_hal_gps_error(void) {
 }
 
 bool furi_hal_gps_get_fix(FuriHalGpsFix* fix) {
-    UNUSED(fix);
+    (void)fix;
     return false;
 }
 

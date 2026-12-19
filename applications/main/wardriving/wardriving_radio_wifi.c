@@ -236,7 +236,10 @@ static void wd_wifi_hw_down(WardrivingApp* app) {
     app->wifi_up = false;
     if(app->netif_inited) {
         if(app->netif_ours && app->netif_sta) {
-            esp_netif_destroy(app->netif_sta);
+            // Match the create_default_wifi_sta() allocator: plain
+            // esp_netif_destroy() leaves esp_wifi_default.c's STA slot and
+            // handler flag stale, breaking later default AP netif creation.
+            esp_netif_destroy_default_wifi(app->netif_sta);
             app->netif_ours = false;
         }
         app->netif_sta = NULL;
@@ -257,6 +260,7 @@ static bool wd_wifi_hw_up(WardrivingApp* app) {
     }
 
     if(!app->netif_inited) {
+        furi_hal_rtc_boot_sync_abort();
         /* Remember ownership so teardown hands the loop/netif back instead of
          * leaking them for the rest of the boot (mirrors wlan_hal). */
         esp_err_t loop_err = esp_event_loop_create_default();

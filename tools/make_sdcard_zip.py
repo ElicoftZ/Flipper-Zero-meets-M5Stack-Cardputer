@@ -4,7 +4,7 @@
 Content is assembled from the two checked-in sources so a release never needs a
 manual copy step:
 
-  sd_card_build/          -> /            (stale Manifest/files.txt/version.txt dropped)
+  sd_card_build/          -> /            (stale files.txt dropped)
   sdcard/asset_packs/     -> /asset_packs (Cardputer Night animations)
 
 Entry timestamps are fixed and ordering is stable, so the same sources produce
@@ -16,7 +16,7 @@ import os
 import sys
 import zipfile
 
-STALE_ROOT_FILES = {"Manifest", "files.txt", "version.txt"}
+STALE_ROOT_FILES = {"files.txt"} # Manifest and version.txt are still using and referenced by the Flipper Zero firmware, so they are not stale.
 IGNORED_NAMES = {".DS_Store", "Thumbs.db"}
 FIXED_DATE = (2025, 1, 1, 0, 0, 0)
 

@@ -148,6 +148,25 @@ static void subghz_toolkit_popup_callback(void *context)
     view_dispatcher_switch_to_view(app->view_dispatcher, SubGhzToolkitViewSubmenu);
 }
 
+static void subghz_toolkit_u64_to_dec(uint64_t val, char *out, size_t out_len)
+{
+    if (!out || out_len == 0)
+        return;
+    char tmp[21];
+    size_t n = 0;
+    do
+    {
+        tmp[n++] = (char)('0' + (val % 10ULL));
+        val /= 10ULL;
+    } while (val > 0ULL && n < sizeof(tmp));
+    size_t i = 0;
+    while (n > 0 && i + 1 < out_len)
+    {
+        out[i++] = tmp[--n];
+    }
+    out[i] = '\0';
+}
+
 static bool subghz_toolkit_export_keeloq_keys(SubGhzToolkitApp *app)
 {
     UNUSED(app);
@@ -184,23 +203,26 @@ static bool subghz_toolkit_export_keeloq_keys(SubGhzToolkitApp *app)
         SubGhzKeyArray_t *keys = subghz_keystore_get_data(keystore);
         size_t key_count = SubGhzKeyArray_size(*keys);
 
-        stream_write_format(stream, "Total Keys: %zu\n\n", key_count);
+        stream_write_format(stream, "Total Keys: %u\n\n", (unsigned)key_count);
 
         size_t exported = 0;
         for (size_t i = 0; i < key_count; i++)
         {
             const SubGhzKey *key = SubGhzKeyArray_get(*keys, i);
+            char dec_buf[24];
+            subghz_toolkit_u64_to_dec(key->key, dec_buf, sizeof(dec_buf));
 
             stream_write_format(stream,
                                 "Manufacturer: %s\n"
-                                "Key (Hex):    %016llX\n"
-                                "Key (Dec):    %llu\n"
-                                "Type:         %hu\n"
+                                "Key (Hex):    %08lX%08lX\n"
+                                "Key (Dec):    %s\n"
+                                "Type:         %u\n"
                                 "------------------------------------\n\n",
                                 furi_string_get_cstr(key->name),
-                                key->key,
-                                key->key,
-                                key->type);
+                                (unsigned long)(key->key >> 32),
+                                (unsigned long)(key->key & 0xFFFFFFFFULL),
+                                dec_buf,
+                                (unsigned)key->type);
 
             exported++;
         }
@@ -339,7 +361,7 @@ static void subghz_toolkit_export_all_protocol_info(SubGhzToolkitApp *app)
                             version_get_target(ver));
 
         size_t protocol_count = subghz_protocol_registry_count(app->protocol_registry);
-        stream_write_format(stream, "Total Protocols: %zu\n\n", protocol_count);
+        stream_write_format(stream, "Total Protocols: %u\n\n", (unsigned)protocol_count);
 
         for (size_t i = 0; i < protocol_count; i++)
         {
@@ -434,19 +456,12 @@ static void subghz_toolkit_deep_protocol_analysis(Stream *stream, const SubGhzPr
     {
         stream_write_format(stream, "\n  Decoder Structure Analysis:\n");
         stream_write_format(stream, "    Decoder Ptr: %p\n", protocol->decoder);
-        stream_write_format(stream, "    Size: %zu bytes\n", sizeof(*protocol->decoder));
+        stream_write_format(stream, "    Size: %u bytes\n", (unsigned)sizeof(*protocol->decoder));
 
         stream_write_format(stream, "\n    Function Entry Points:\n");
         if (protocol->decoder->alloc)
         {
-            stream_write_format(stream, "      Alloc @ %p", protocol->decoder->alloc);
-            uint8_t *func_bytes = (uint8_t *)protocol->decoder->alloc;
-            stream_write_format(stream, " [");
-            for (int i = 0; i < 8; i++)
-            {
-                stream_write_format(stream, "%02X ", func_bytes[i]);
-            }
-            stream_write_format(stream, "...]\n");
+            stream_write_format(stream, "      Alloc @ %p\n", protocol->decoder->alloc);
         }
 
         if (protocol->decoder->alloc && env)
@@ -477,19 +492,12 @@ static void subghz_toolkit_deep_protocol_analysis(Stream *stream, const SubGhzPr
     {
         stream_write_format(stream, "\n  Encoder Structure Analysis:\n");
         stream_write_format(stream, "    Encoder Ptr: %p\n", protocol->encoder);
-        stream_write_format(stream, "    Size: %zu bytes\n", sizeof(*protocol->encoder));
+        stream_write_format(stream, "    Size: %u bytes\n", (unsigned)sizeof(*protocol->encoder));
 
         stream_write_format(stream, "\n    Function Entry Points:\n");
         if (protocol->encoder->alloc)
         {
-            stream_write_format(stream, "      Alloc @ %p", protocol->encoder->alloc);
-            uint8_t *func_bytes = (uint8_t *)protocol->encoder->alloc;
-            stream_write_format(stream, " [");
-            for (int i = 0; i < 8; i++)
-            {
-                stream_write_format(stream, "%02X ", func_bytes[i]);
-            }
-            stream_write_format(stream, "...]\n");
+            stream_write_format(stream, "      Alloc @ %p\n", protocol->encoder->alloc);
         }
     }
 
@@ -554,7 +562,7 @@ static void subghz_toolkit_advanced_analysis(SubGhzToolkitApp *app)
 
         stream_write_format(stream, "Protocol Registry Analysis:\n");
         stream_write_format(stream, "  Registry Ptr: %p\n", app->protocol_registry);
-        stream_write_format(stream, "  Protocol Count: %zu\n", subghz_protocol_registry_count(app->protocol_registry));
+        stream_write_format(stream, "  Protocol Count: %u\n", (unsigned)subghz_protocol_registry_count(app->protocol_registry));
         stream_write_format(stream, "  Registry Symbol: subghz_protocol_registry @ %p\n\n", &subghz_protocol_registry);
 
         stream_write_format(stream, "SubGhz Environment Analysis:\n");
@@ -571,7 +579,7 @@ static void subghz_toolkit_advanced_analysis(SubGhzToolkitApp *app)
                 continue;
 
             stream_write_format(stream, "\n████████████████████████████████████████████████████████████\n");
-            stream_write_format(stream, "Protocol #%zu: %s\n", i, protocol->name);
+            stream_write_format(stream, "Protocol #%u: %s\n", (unsigned)i, protocol->name);
             stream_write_format(stream, "████████████████████████████████████████████████████████████\n");
 
             stream_write_format(stream, "\nBasic Information:\n");
@@ -687,8 +695,8 @@ static void subghz_toolkit_advanced_analysis(SubGhzToolkitApp *app)
 static void subghz_toolkit_show_protocols_list(SubGhzToolkitApp *app)
 {
     furi_string_reset(app->text_buffer);
-    furi_string_cat_printf(app->text_buffer, "SubGhz Protocols Found: %zu\n\n",
-                           subghz_protocol_registry_count(app->protocol_registry));
+    furi_string_cat_printf(app->text_buffer, "SubGhz Protocols Found: %u\n\n",
+                           (unsigned)subghz_protocol_registry_count(app->protocol_registry));
 
     submenu_reset(app->submenu);
 
@@ -733,7 +741,7 @@ static void subghz_toolkit_show_protocols_list(SubGhzToolkitApp *app)
         const SubGhzProtocol *protocol = subghz_protocol_registry_get_by_index(app->protocol_registry, i);
         if (protocol && protocol->name)
         {
-            furi_string_cat_printf(app->text_buffer, "%zu. %s", i + 1, protocol->name);
+            furi_string_cat_printf(app->text_buffer, "%u. %s", (unsigned)(i + 1), protocol->name);
             if (protocol->type == SubGhzProtocolTypeStatic)
             {
                 furi_string_cat_str(app->text_buffer, " [Static]");
@@ -799,7 +807,7 @@ static void subghz_toolkit_show_intro_popup(SubGhzToolkitApp *app)
 
 static SubGhzToolkitApp *subghz_toolkit_app_alloc()
 {
-    SubGhzToolkitApp *app = malloc(sizeof(SubGhzToolkitApp));
+    SubGhzToolkitApp *app = calloc(1, sizeof(SubGhzToolkitApp));
 
     app->view_dispatcher = view_dispatcher_alloc();
     app->gui = furi_record_open(RECORD_GUI);
@@ -813,15 +821,11 @@ static SubGhzToolkitApp *subghz_toolkit_app_alloc()
     app->loading = loading_alloc();
 
     app->text_buffer = furi_string_alloc();
-    furi_string_reserve(app->text_buffer, TEXT_BUFFER_SIZE);
 
     app->environment = subghz_environment_alloc();
-    subghz_environment_load_keystore(app->environment, EXT_PATH("subghz/assets/keeloq_mfcodes"));
-    subghz_environment_load_keystore(app->environment, EXT_PATH("subghz/assets/keeloq_mfcodes_user"));
     subghz_environment_set_protocol_registry(app->environment, (void *)&subghz_protocol_registry);
 
     app->protocol_registry = subghz_environment_get_protocol_registry(app->environment);
-    app->receiver = subghz_receiver_alloc_init(app->environment);
     app->setting = subghz_setting_alloc();
     subghz_setting_load(app->setting, EXT_PATH("subghz/assets/setting_user"));
 
@@ -896,7 +900,7 @@ static void subghz_toolkit_app_free(SubGhzToolkitApp *app)
     text_box_free(app->text_box);
     loading_free(app->loading);
 
-    subghz_receiver_free(app->receiver);
+    if(app->receiver) subghz_receiver_free(app->receiver);
     subghz_environment_free(app->environment);
     subghz_setting_free(app->setting);
 

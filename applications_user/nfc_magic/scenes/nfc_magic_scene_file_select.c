@@ -94,6 +94,8 @@ void nfc_magic_scene_file_select_on_enter(void* context) {
         } else if(nfc_magic_scene_file_select_is_uid_len_mismatch(instance)) {
             instance->source_uid_mismatch = true;
             scene_manager_next_scene(instance->scene_manager, NfcMagicSceneWrongCard);
+        } else if(instance->cuid_std_mode) {
+            scene_manager_next_scene(instance->scene_manager, NfcMagicSceneWrite);
         } else if(
             instance->protocol == NfcMagicProtocolClassic ||
             instance->protocol == NfcMagicProtocolGen2) {

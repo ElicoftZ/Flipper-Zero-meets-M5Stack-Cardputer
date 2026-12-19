@@ -330,8 +330,11 @@ void wlan_app_scene_evil_portal_on_enter(void* context) {
     wlan_app_portal_views_free(app);
 
     if(!wlan_hal_evil_portal_start(&cfg)) {
+        const char* why = wlan_hal_evil_portal_last_error();
+        char msg[24];
+        snprintf(msg, sizeof(msg), "Fail: %s", why ? why : "start");
         wlan_evil_portal_view_set_busy(
-            app->evil_portal_view_obj, true, "Start failed");
+            app->evil_portal_view_obj, true, msg);
         wlan_app_portal_views_restore(app); // undo — portal never came up
         return;
     }

@@ -33,3 +33,8 @@ target_compile_options(${COMPONENT_LIB} PRIVATE
     -Wno-error=implicit-function-declaration
     -Wno-error=builtin-declaration-mismatch
 )
+
+target_link_libraries(${COMPONENT_LIB} INTERFACE
+    "-Wl,--wrap=_write_r"
+    "-Wl,--wrap=_read_r"
+)

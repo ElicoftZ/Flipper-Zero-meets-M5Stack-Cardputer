@@ -17,6 +17,8 @@
 #include <stdint.h>
 #include <freertos/task.h>
 #include <esp_rom_sys.h>
+#include <reent.h>
+#include <unistd.h>
 
 #define TAG "FuriThread"
 
@@ -912,4 +914,28 @@ bool furi_thread_is_suspended(FuriThreadId thread_id) {
     furi_check(thread_id);
     TaskHandle_t hTask = (TaskHandle_t)thread_id;
     return eTaskGetState(hTask) == eSuspended;
+}
+
+extern _ssize_t __real__write_r(struct _reent* r, int fd, const void* ptr, size_t len);
+extern _ssize_t __real__read_r(struct _reent* r, int fd, void* ptr, size_t len);
+
+_ssize_t __wrap__write_r(struct _reent* r, int fd, const void* ptr, size_t len) {
+    if(fd == STDOUT_FILENO && ptr && len > 0) {
+        FuriThread* thread = furi_thread_get_current();
+        if(thread && thread->output.write_callback) {
+            thread->output.write_callback((const char*)ptr, len, thread->output.context);
+            return (_ssize_t)len;
+        }
+    }
+    return __real__write_r(r, fd, ptr, len);
+}
+
+_ssize_t __wrap__read_r(struct _reent* r, int fd, void* ptr, size_t len) {
+    if(fd == STDIN_FILENO && ptr && len > 0) {
+        FuriThread* thread = furi_thread_get_current();
+        if(thread && thread->input.read_callback) {
+            return (_ssize_t)furi_thread_stdin_read((char*)ptr, len, FuriWaitForever);
+        }
+    }
+    return __real__read_r(r, fd, ptr, len);
 }

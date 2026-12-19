@@ -198,7 +198,7 @@ static Loader* loader_alloc(void) {
     Loader* loader = malloc(sizeof(Loader));
     memset(loader, 0, sizeof(Loader));
     loader->pubsub = furi_pubsub_alloc();
-    loader->queue = furi_message_queue_alloc(1, sizeof(LoaderMessage));
+    loader->queue = furi_message_queue_alloc(8, sizeof(LoaderMessage));
     loader->gui = furi_record_open(RECORD_GUI);
     loader->view_holder = view_holder_alloc();
     loader->loading = loading_alloc();

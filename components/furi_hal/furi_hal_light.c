@@ -27,8 +27,11 @@
 #define BACKLIGHT_LEDC_TIMER    LEDC_TIMER_0
 #define BACKLIGHT_LEDC_CHANNEL  LEDC_CHANNEL_0
 #define BACKLIGHT_LEDC_SPEED    LEDC_LOW_SPEED_MODE
-#define BACKLIGHT_LEDC_FREQ     5000
+/* 256 Hz PWM with 8-bit resolution (0-255) and offset 16 gives a dim
+ * Flipper-Zero-style standby glow without turning off. For Cardputer. */
+#define BACKLIGHT_LEDC_FREQ     256
 #define BACKLIGHT_LEDC_DUTY_RES LEDC_TIMER_8_BIT
+#define BACKLIGHT_DUTY_OFFSET   16
 
 static const char* TAG = "FuriHalLight";
 
@@ -42,11 +45,16 @@ static uint8_t led_r = 0, led_g = 0, led_b = 0;
 #endif
 
 static uint32_t furi_hal_light_backlight_duty_from_value(uint8_t value) {
+    uint32_t mapped = 0;
+    if(value > 0) {
+        mapped = BACKLIGHT_DUTY_OFFSET +
+                 ((uint32_t)value * (255u - BACKLIGHT_DUTY_OFFSET)) / 255u;
+    }
 #if BOARD_LCD_BL_ACTIVE_LOW
     /* Active-low backlight (e.g. P-channel high-side switch) */
-    return UINT8_MAX - value;
+    return UINT8_MAX - mapped;
 #else
-    return value;
+    return mapped;
 #endif
 }
 

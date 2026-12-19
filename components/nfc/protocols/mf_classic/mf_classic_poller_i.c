@@ -394,6 +394,14 @@ MfClassicError mf_classic_poller_write_block(
     MfClassicError ret = MfClassicErrorNone;
     Iso14443_3aError error = Iso14443_3aErrorNone;
     bool native_auth = mf_classic_poller_has_native_auth();
+    bool pn532_auth = native_auth && furi_hal_nfc_pn532_mf_is_authed();
+
+    /* PN532 native auth: the chip owns Crypto1, so hand it the WRITE as a
+     * single InDataExchange command. This is the path CUID/Gen2 writes use. */
+    if(pn532_auth) {
+        FuriHalNfcError hal_err = furi_hal_nfc_pn532_mf_write(block_num, data->data);
+        return (hal_err == FuriHalNfcErrorNone) ? MfClassicErrorNone : MfClassicErrorProtocol;
+    }
 
     do {
         /* Phase 1: Send write command */

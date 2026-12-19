@@ -1,4 +1,5 @@
 #include "nrf24_mj_ducky.h"
+#include "../nrf24_hw.h"
 
 #include <furi.h>
 #include <storage/storage.h>
@@ -202,17 +203,21 @@ bool mj_script_step(MjScript* s, const MjTarget* target, volatile bool* abort) {
 
     /* STRINGLN */
     if((arg = match_directive(line, "STRINGLN"))) {
+        nrf24_hw_acquire();
         mj_inject_string(target, arg, abort);
         if(!(abort && *abort)) {
             mj_inject_keystroke(target, MJ_MOD_NONE, MJ_KEY_ENTER);
         }
+        nrf24_hw_release();
         if(s->default_delay_ms) wait_with_abort(s->default_delay_ms, abort);
         return true;
     }
 
     /* STRING */
     if((arg = match_directive(line, "STRING"))) {
+        nrf24_hw_acquire();
         mj_inject_string(target, arg, abort);
+        nrf24_hw_release();
         if(s->default_delay_ms) wait_with_abort(s->default_delay_ms, abort);
         return true;
     }
@@ -233,7 +238,9 @@ bool mj_script_step(MjScript* s, const MjTarget* target, volatile bool* abort) {
     uint8_t mod, key;
     if(parse_combo(line, &mod, &key)) {
         if(mod || key) {
+            nrf24_hw_acquire();
             mj_inject_keystroke(target, mod, key);
+            nrf24_hw_release();
             furi_delay_ms(MJ_DUCKY_INTER_KEY_MS);
         }
         if(s->default_delay_ms) wait_with_abort(s->default_delay_ms, abort);
