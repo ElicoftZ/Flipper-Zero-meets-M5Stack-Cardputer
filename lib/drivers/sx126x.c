@@ -355,7 +355,17 @@ bool sx126x_reset(Sx126x* dev) {
 static uint8_t sx126x_pick_tcxo(Sx126x* dev) {
     /* XOSC_START_ERR says the crystal never started: that is exactly what a
      * module with an unpowered TCXO looks like. Try the common rail voltages,
-     * then fall back to the internal oscillator. */
+     * then fall back to the crystal/internal oscillator (candidate 0x00 means
+     * "no DIO3 TCXO control" -- this is the normal, successful path for a
+     * module like the M5Stack Cap LoRa-1262 that has no TCXO fitted at all).
+     *
+     * Bug fixed here: this used to return the winning `candidates[i]` value
+     * directly, and the no-TCXO candidate is 0x00 -- identical to the sentinel
+     * this function returned on total failure. A module with no TCXO (the
+     * common case) would succeed on that last candidate, return 0, and the
+     * caller's `if(!sx126x_pick_tcxo(dev))` read that as "nothing worked" and
+     * aborted init on a live, correctly-answering chip. Success/failure now
+     * has its own channel; dev->tcxo_voltage still carries the winning code. */
     static const uint8_t candidates[] = {
         SX126X_TCXO_1_7,
         SX126X_TCXO_2_4,
@@ -377,13 +387,13 @@ static uint8_t sx126x_pick_tcxo(Sx126x* dev) {
         const uint8_t mode = sx126x_get_chip_mode(dev);
         if(!(errors & (SX126X_ERR_XOSC_START | SX126X_ERR_PLL_LOCK)) && mode == 0x04) {
             sx126x_set_standby(dev, false);
-            return candidates[i];
+            return true;
         }
         sx126x_set_standby(dev, false);
     }
 
     dev->tcxo_voltage = 0;
-    return 0;
+    return false;
 }
 
 bool sx126x_init(
