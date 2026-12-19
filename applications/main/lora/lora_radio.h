@@ -7,10 +7,7 @@
 
 typedef struct LoraRadio LoraRadio;
 
-/* One received frame, handed to the app from the radio worker.
- *
- * For a valid packet the payload pointer aliases the worker's RX buffer and is
- * only valid for the duration of the callback: copy anything you keep. */
+/* One received frame, handed to the app from the radio worker. */
 typedef struct {
     bool valid;
     LoraPacket packet;
@@ -18,6 +15,11 @@ typedef struct {
     int8_t snr;
     uint8_t raw_len;
     uint8_t raw[12];
+    /* Set when a routing ACK/NAK (or a relayed copy of one of our frames)
+     * matched an outstanding packet of ours. */
+    bool ack;
+    uint32_t ack_id;
+    uint8_t ack_error;
 } LoraRxEvent;
 
 typedef void (*LoraRadioRxCallback)(const LoraRxEvent* event, void* context);
@@ -35,7 +37,7 @@ typedef struct {
     uint32_t last_rx_tick;
     uint32_t last_src;
     uint32_t last_id;
-    uint8_t last_type;
+    uint32_t last_portnum;
     uint8_t last_len;
     uint8_t last_raw[8];
     LoraSettings settings;
@@ -47,17 +49,36 @@ LoraRadio* lora_radio_alloc(
     void* context);
 void lora_radio_free(LoraRadio* radio);
 
-/** Bring the SX1262 up with the stored PHY settings and start the worker. */
+/** Bring the SX1262 up with the LongFast PHY (SF11/BW250/CR4/5, preamble 16,
+ * sync 0x2B) and start the worker. */
 bool lora_radio_start(LoraRadio* radio);
 void lora_radio_stop(LoraRadio* radio);
 bool lora_radio_is_active(LoraRadio* radio);
 
-/** Queue one framed packet. Fails when no radio is running or the queue is full. */
-bool lora_radio_send(
+/** Queue one broadcast text message. Fails when no radio is running or the
+ * queue is full. Stores the packet id in *out_id when non-NULL so the caller
+ * can match the ACK or routing error against it. */
+bool lora_radio_send_text(
     LoraRadio* radio,
-    uint8_t type,
-    uint32_t dst,
-    const uint8_t* payload,
-    uint8_t len);
+    const char* text,
+    uint8_t len,
+    uint32_t* out_id);
+
+/** Queue one text message to a destination (LORA_MT_BROADCAST for broadcast).
+ * Unicast messages ask for an ACK. Stores the packet id in *out_id when
+ * non-NULL. */
+bool lora_radio_send_text_to(
+    LoraRadio* radio,
+    uint32_t to,
+    const char* text,
+    uint8_t len,
+    uint32_t* out_id);
+
+/** Queue one broadcast NodeInfo. Fails when no radio is running or the queue
+ * is full. Stores the packet id in *out_id when non-NULL. */
+bool lora_radio_send_nodeinfo(
+    LoraRadio* radio,
+    const LoraNodeInfo* info,
+    uint32_t* out_id);
 
 void lora_radio_get_status(LoraRadio* radio, LoraRadioStatus* status);

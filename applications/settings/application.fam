@@ -10,5 +10,6 @@ App(
         "bt_settings",
         "power_settings",
         "about",
+        "firmware_update",
     ],
 )

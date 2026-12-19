@@ -51,6 +51,7 @@ bool furi_hal_version_do_i_belong_here(void);
 
 const char* furi_hal_version_get_model_name(void);
 const char* furi_hal_version_get_model_code(void);
+const char* furi_hal_version_get_board_name(void);
 const char* furi_hal_version_get_fcc_id(void);
 const char* furi_hal_version_get_ic_id(void);
 const char* furi_hal_version_get_mic_id(void);

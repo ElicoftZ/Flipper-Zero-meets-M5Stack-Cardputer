@@ -40,6 +40,11 @@ bool wlan_hal_bt_mem_released(void);
  *  Idempotent. */
 bool wlan_hal_ensure_worker(void);
 
+/** Stop the WiFi worker task and give its stack back to the heap. Call after
+ *  wlan_hal_stop() when WiFi will not be needed again soon (the boot release
+ *  check); the next wlan_hal_start() creates the worker again. Idempotent. */
+void wlan_hal_worker_release(void);
+
 /** Synchroner aktiver Scan auf allen Channels. Allokiert *out_records via
  *  malloc; Caller frees. Bei *out_count == 0 ist *out_records NULL. */
 void wlan_hal_scan(wifi_ap_record_t** out_records, uint16_t* out_count, uint16_t max_count);

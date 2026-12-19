@@ -57,6 +57,14 @@ void loader_menu_free(LoaderMenu* loader_menu);
  */
 void loader_menu_reload(LoaderMenu* loader_menu);
 
+/** Rebuild the Settings submenu so state-dependent row labels (the
+ *  available-update mark) follow the live state. Safe to call from any
+ *  thread, may be NULL or not yet built.
+ *
+ * @param      loader_menu  menu instance, may be NULL
+ */
+void loader_menu_refresh(LoaderMenu* loader_menu);
+
 /** Read a FAP's manifest name and icon.
  *
  * On success @p name holds the manifest name and @p icon a heap-allocated Icon

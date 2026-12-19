@@ -217,8 +217,13 @@ carries menu style, lockscreen, battery icon, show clock, left-handed, time form
 and device name, so the copies were removed from the app-level settings:
 
 - `desktop_settings` no longer shows Battery View, Show Clock or Change Flipper
-  Name. PIN Setup, auto-lock, USB disarm, Happy Mode, Hold OK, Control Center and
-  the favorite/DummyMode key rows stay.
+  Name. PIN Setup, auto-lock, USB disarm, Happy Mode, Hold OK, Control Center,
+  Edit Control Center (the six Momentum tile slots replaced/reordered in a
+  working copy, with a live tile-grid preview where OK cycles the selected
+  slot; Save commits it to `DesktopSettings.control_center_custom` /
+  `control_center_layout` and Cancel restores the previous layout; the Control
+  Center loads the saved layout instead of the fixed tile list) and the
+  favorite/DummyMode key rows stay.
 - `system_settings` no longer shows Time Format, Hand Orient or Language. Units,
   Date Format, log options, Debug, Heap Trace, Sleep Method and File Naming stay.
 - `interface_settings` is parked as `EXTERNAL` (still compiled, not listed) —

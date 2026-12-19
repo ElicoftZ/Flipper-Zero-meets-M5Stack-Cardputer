@@ -496,6 +496,27 @@ bool wlan_hal_ensure_worker(void) {
     return wlan_ensure_worker();
 }
 
+void wlan_hal_worker_release(void) {
+    if(!s_worker_task || !s_cmd_queue) return;
+
+    volatile bool done = false;
+    WlanCmd cmd = {.type = WCMD_QUIT, .done = &done};
+    xQueueSend(s_cmd_queue, &cmd, portMAX_DELAY);
+    while(!done) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    /* The worker deletes itself right after setting done; give the idle task
+     * a tick to finish the deletion before handing its stack back. */
+    vTaskDelay(pdMS_TO_TICKS(50));
+
+    heap_caps_free(s_worker_stack);
+    s_worker_stack = NULL;
+    vQueueDelete(s_cmd_queue);
+    s_cmd_queue = NULL;
+    s_worker_task = NULL;
+    ESP_LOGI(TAG, "Worker released");
+}
+
 static void wlan_send_cmd_sync(WlanCmd* cmd) {
     volatile bool done = false;
     cmd->done = &done;

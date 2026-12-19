@@ -1,0 +1,8 @@
+# Build-time layout for the updater binary. Only the app image is flashed
+# into the real table's `updater` slot at 0x630000, but this 500 KB `ota_0`
+# slot makes the IDF build choose ota_0 as its app partition.
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,  0x6000,
+otadata,  data, ota,     0xf000,  0x2000,
+phy_init, data, phy,     0x11000, 0x1000,
+ota_0,    app,  ota_0,   0x20000, 0x80000,

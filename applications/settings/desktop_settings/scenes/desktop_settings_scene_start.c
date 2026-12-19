@@ -13,6 +13,7 @@ typedef enum {
     DesktopSettingsHappyMode,
     DesktopSettingsHoldOk,
     DesktopSettingsControlCenterStyle,
+    DesktopSettingsControlCenterEditor,
     DesktopSettingsFavoriteLeftShort,
     DesktopSettingsFavoriteLeftLong,
     DesktopSettingsFavoriteRightShort,
@@ -164,6 +165,8 @@ void desktop_settings_scene_start_on_enter(void* context) {
     variable_item_set_current_value_index(item, value_index);
     variable_item_set_current_value_text(item, control_center_style_text[value_index]);
 
+    variable_item_list_add(variable_item_list, "Edit Control Center", 1, NULL, NULL);
+
     variable_item_list_add(variable_item_list, "Favorite App - Left Short", 1, NULL, NULL);
     variable_item_list_add(variable_item_list, "Favorite App - Left Long", 1, NULL, NULL);
     variable_item_list_add(variable_item_list, "Favorite App - Right Short", 1, NULL, NULL);
@@ -198,6 +201,10 @@ bool desktop_settings_scene_start_on_event(void* context, SceneManagerEvent even
 
             // case DesktopSettingsAutoLockDelay:
             // Proces in default
+
+        case DesktopSettingsControlCenterEditor:
+            scene_manager_next_scene(app->scene_manager, DesktopSettingsAppSceneControlCenter);
+            break;
 
         case DesktopSettingsFavoriteLeftShort:
             scene_manager_set_scene_state(

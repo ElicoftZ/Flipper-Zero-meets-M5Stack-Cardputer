@@ -206,6 +206,15 @@ static void set_stream_line(uint32_t baud, const char* sentence) {
     gps_shim_set_stream(baud, b);
 }
 
+static void set_stream_line_on(uint32_t baud, int rx, int tx, const char* sentence) {
+    static char bufs[8][GPS_LINE_SIZE];
+    static int next = 0;
+    char* b = bufs[next];
+    next = (next + 1) % 8;
+    snprintf(b, GPS_LINE_SIZE, "%s\r\n", sentence);
+    gps_shim_set_stream_on(baud, rx, tx, b);
+}
+
 static int test_probe_and_baud(void) {
     /* Wrong-baud garbage must not count as a receiver: no valid NMEA at either
      * rate, so init fails after retrying the other rate once. */
@@ -217,6 +226,7 @@ static int test_probe_and_baud(void) {
     CHECK(strstr(gps_shim_log_text(), "uart1 rx=2 tx=1 baud=9600") != NULL);
     CHECK(strstr(gps_shim_log_text(), "retrying at baud=115200") != NULL);
     CHECK(strstr(gps_shim_log_text(), "receiver absent") != NULL);
+    CHECK(strstr(furi_hal_gps_error(), "no NMEA on Cap/Grove") != NULL);
 
     /* Valid checksum but unknown talker, or RMC/GGA with a bad checksum: still
      * rejected by the probe. */
@@ -266,6 +276,56 @@ static int test_probe_and_baud(void) {
     return 0;
 }
 
+/* Cap LoRa GNSS on the header pins must be found even when the SX1262 probe
+ * did not answer (some caps' GNSS is on the header alone). */
+static int test_runtime_header_fallback(void) {
+    reset_fix();
+    gps_shim_reset_uart();
+    gps_shim_lora = false;
+    set_stream_line_on(115200, 15, 13, GGA_FIX);
+    CHECK(furi_hal_gps_init());
+    CHECK(!gps.pins.grove);
+    CHECK(gps.pins.rx == 15);
+    CHECK(gps.pins.tx == 13);
+    CHECK(gps.pins.baud == 115200);
+    CHECK(gps_shim_rx == 15);
+    CHECK(gps_shim_tx == 13);
+    CHECK(strstr(gps_shim_log_text(), "receiver started on uart1 (rx=15 tx=13 baud=115200) from Cap LoRa") != NULL);
+    furi_hal_gps_deinit();
+    return 0;
+}
+
+/* A Grove GNSS unit plugged in beside the LoRa cap must be found after the
+ * header pair answers nothing (the two receivers share one UART). */
+static int test_runtime_grove_with_lora_cap(void) {
+    reset_fix();
+    gps_shim_reset_uart();
+    gps_shim_lora = true;
+    set_stream_line_on(9600, 2, 1, GGA_FIX);
+    CHECK(furi_hal_gps_init());
+    CHECK(gps.pins.grove);
+    CHECK(gps.pins.rx == 2);
+    CHECK(gps.pins.tx == 1);
+    CHECK(gps.pins.baud == 9600);
+    CHECK(gps_shim_rx == 2);
+    CHECK(gps_shim_tx == 1);
+    CHECK(strstr(gps_shim_log_text(), "receiver started on uart1 (rx=2 tx=1 baud=9600) from Grove") != NULL);
+    furi_hal_gps_deinit();
+
+    /* Custom Grove module at 115200 with the LoRa cap still fitted. */
+    reset_fix();
+    gps_shim_reset_uart();
+    gps_shim_lora = true;
+    set_stream_line_on(115200, 2, 1, GGA_FIX);
+    CHECK(furi_hal_gps_init());
+    CHECK(gps.pins.grove);
+    CHECK(gps.pins.baud == 115200);
+    CHECK(strstr(gps_shim_log_text(), "receiver started on uart1 (rx=2 tx=1 baud=115200) from Grove") != NULL);
+    furi_hal_gps_deinit();
+    gps_shim_lora = false;
+    return 0;
+}
+
 int main(void) {
     int failed = 0;
     if(test_rmc_fix()) failed = 1;
@@ -274,6 +334,8 @@ int main(void) {
     if(test_rmc_void_and_checksum()) failed = 1;
     if(test_gga_quality_and_range()) failed = 1;
     if(test_probe_and_baud()) failed = 1;
+    if(test_runtime_header_fallback()) failed = 1;
+    if(test_runtime_grove_with_lora_cap()) failed = 1;
 
     if(failed) {
         printf("FAIL (%d checks)\n", checks);

@@ -38,6 +38,11 @@ bool furi_hal_gps_is_present(void);
 /** Copy the current fix. Returns false when there is no fix yet. */
 bool furi_hal_gps_get_fix(FuriHalGpsFix* fix);
 
+/** Why the last bring-up failed, never NULL. Empty while a receiver is
+ * running; otherwise a short reason for the screen (for example when no
+ * NMEA answered on either the Cap LoRa header pins or the Grove port). */
+const char* furi_hal_gps_error(void);
+
 #ifdef __cplusplus
 }
 #endif

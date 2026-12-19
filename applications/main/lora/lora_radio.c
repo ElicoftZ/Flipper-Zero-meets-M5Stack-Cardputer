@@ -12,12 +12,23 @@
 #include <esp_random.h>
 #include <string.h>
 
-#define TAG "LoraRadio"
+#define TAG "MeshtasicRadio"
 
-#define LORA_TX_QUEUE_DEPTH 4
-#define LORA_SEEN_COUNT     32
-#define LORA_SEEN_TTL_MS    60000u
-#define LORA_THREAD_STACK   6144
+#define LORA_TX_QUEUE_DEPTH   4
+#define LORA_SEEN_COUNT       32
+#define LORA_SEEN_TTL_MS      60000u
+#define LORA_PENDING_COUNT    8
+#define LORA_PENDING_TTL_MS   60000u
+#define LORA_THREAD_STACK     6144
+
+/* Fixed Meshtastic LongFast PHY: SF11 / BW250 / CR 4/5, 16-symbol preamble,
+ * sync word 0x2B, 22 dBm. */
+#define LORA_PHY_SF       11
+#define LORA_PHY_BW       Sx126xLoraBw250
+#define LORA_PHY_CR       1
+#define LORA_PHY_PREAMBLE 16
+#define LORA_PHY_SYNC     0x2B
+#define LORA_PHY_POWER    22
 
 typedef struct {
     uint8_t size;
@@ -29,6 +40,15 @@ typedef struct {
     uint32_t packet_id;
     uint32_t tick;
 } LoraSeen;
+
+/* One of our own sent messages awaiting an ACK, NAK or implicit ACK (a
+ * rebroadcast of our frame heard back from a neighbour). */
+typedef struct {
+    bool used;
+    uint32_t id;
+    uint32_t to;
+    uint32_t tick;
+} LoraPending;
 
 struct LoraRadio {
     LoraSettings settings;
@@ -47,6 +67,8 @@ struct LoraRadio {
     LoraRadioStatus status;
     LoraSeen seen[LORA_SEEN_COUNT];
     uint8_t seen_next;
+    LoraPending pending[LORA_PENDING_COUNT];
+    uint8_t pending_next;
 };
 
 static void lora_radio_status_reset(LoraRadio* radio) {
@@ -68,16 +90,16 @@ static void lora_radio_status_push(LoraRadio* radio, const LoraRxEvent* event, b
         status->rssi = event->rssi;
         status->snr = event->snr;
         status->last_rx_tick = furi_get_tick();
-        status->last_src = event->packet.src;
-        status->last_id = event->packet.packet_id;
-        status->last_type = event->packet.type;
+        status->last_src = event->packet.from;
+        status->last_id = event->packet.id;
+        status->last_portnum = event->packet.portnum;
         status->last_len = event->packet.payload_len;
     } else {
         status->foreign_count++;
         status->rssi = event->rssi;
         status->snr = event->snr;
         status->last_rx_tick = furi_get_tick();
-        status->last_type = 0;
+        status->last_portnum = 0;
         status->last_len = event->raw_len;
     }
     if(!event->valid && event->raw_len) {
@@ -105,25 +127,130 @@ static bool lora_seen_check(LoraRadio* radio, uint32_t src, uint32_t packet_id) 
     return false;
 }
 
-static void lora_radio_relay(LoraRadio* radio, const LoraPacket* packet) {
-    if(radio->settings.mesh_relay == false) return;
-    if(packet->ttl <= 1) return;
+static uint32_t lora_radio_next_id(LoraRadio* radio) {
+    furi_mutex_acquire(radio->mutex, FuriWaitForever);
+    uint32_t id = radio->next_packet_id++;
+    if(id == 0) id = radio->next_packet_id++;
+    furi_mutex_release(radio->mutex);
+    return id;
+}
 
+static void lora_radio_pending_add(LoraRadio* radio, uint32_t id, uint32_t to) {
+    if(!radio || id == 0) return;
+    furi_mutex_acquire(radio->mutex, FuriWaitForever);
+
+    const uint32_t now = furi_get_tick();
+    LoraPending* slot = NULL;
+    for(uint8_t i = 0; i < LORA_PENDING_COUNT; i++) {
+        LoraPending* item = &radio->pending[i];
+        if(item->used && (now - item->tick) > LORA_PENDING_TTL_MS) item->used = false;
+        if(!slot && !item->used) slot = item;
+    }
+    if(!slot) {
+        slot = &radio->pending[radio->pending_next];
+        radio->pending_next =
+            (uint8_t)((radio->pending_next + 1) % LORA_PENDING_COUNT);
+    }
+    slot->used = true;
+    slot->id = id;
+    slot->to = to;
+    slot->tick = now ? now : 1;
+
+    furi_mutex_release(radio->mutex);
+}
+
+/* Mark a pending message answered. any_peer accepts a reply from any node
+ * (an implicit ACK heard back as a rebroadcast of our own frame); otherwise
+ * the reply must come from the addressed node or the message was broadcast. */
+static bool lora_radio_pending_take(
+    LoraRadio* radio,
+    uint32_t id,
+    uint32_t from,
+    bool any_peer) {
+    if(!radio || id == 0) return false;
+
+    bool found = false;
+    furi_mutex_acquire(radio->mutex, FuriWaitForever);
+    const uint32_t now = furi_get_tick();
+    for(uint8_t i = 0; i < LORA_PENDING_COUNT; i++) {
+        LoraPending* item = &radio->pending[i];
+        if(!item->used) continue;
+        if((now - item->tick) > LORA_PENDING_TTL_MS) {
+            item->used = false;
+            continue;
+        }
+        if(item->id != id) continue;
+        if(!any_peer && item->to != LORA_MT_BROADCAST && item->to != from) continue;
+        item->used = false;
+        found = true;
+        break;
+    }
+    furi_mutex_release(radio->mutex);
+    return found;
+}
+
+static void lora_radio_pending_clear(LoraRadio* radio) {
+    if(!radio) return;
+    furi_mutex_acquire(radio->mutex, FuriWaitForever);
+    memset(radio->pending, 0, sizeof(radio->pending));
+    radio->pending_next = 0;
+    furi_mutex_release(radio->mutex);
+}
+
+/* Same answer stock firmware gives: direct replies need at most two extra
+ * hops, and a sender that asked for zero hops gets a zero-hop reply. */
+static uint8_t lora_radio_reply_hop_limit(const LoraPacket* packet) {
+    if(packet->hop_start == 0) return 0;
+    const uint8_t hops = packet->hop_start >= packet->hop_limit ?
+                             (uint8_t)(packet->hop_start - packet->hop_limit) :
+                             0;
+    uint8_t limit = (uint8_t)(hops + 2);
+    if(limit > LORA_MT_HOP_LIMIT) limit = LORA_MT_HOP_LIMIT;
+    return limit;
+}
+
+static bool lora_radio_queue_frame(
+    LoraRadio* radio,
+    const uint8_t* data,
+    uint8_t size);
+
+static bool lora_radio_send_routing(
+    LoraRadio* radio,
+    uint32_t to,
+    uint32_t request_id,
+    uint8_t error,
+    uint8_t hop_limit) {
+    if(!radio || !radio->active || to == 0 || request_id == 0) return false;
+
+    uint8_t buffer[SX126X_MAX_PAYLOAD];
+    const uint32_t id = lora_radio_next_id(radio);
+    const uint8_t size = lora_proto_encode_routing(
+        buffer,
+        sizeof(buffer),
+        radio->settings.node_id,
+        id,
+        to,
+        request_id,
+        radio->settings.channel,
+        error,
+        hop_limit);
+    return lora_radio_queue_frame(radio, buffer, size);
+}
+
+static void lora_radio_relay(LoraRadio* radio, const uint8_t* frame, uint8_t size, uint32_t packet_id) {
     /* Deterministic jitter derived from the packet id: two relays that heard
      * the same frame do not answer in the same slot, and a retry of the same
      * frame keeps the same delay. */
-    furi_delay_ms(40 + (packet->packet_id % 160));
+    furi_delay_ms(40 + (packet_id % 160));
 
     uint8_t buffer[SX126X_MAX_PAYLOAD];
-    LoraPacket relay = *packet;
-    relay.flags |= 0x01;
-    relay.ttl = (uint8_t)(packet->ttl - 1);
-    const uint8_t size = lora_proto_encode(buffer, sizeof(buffer), &relay);
-    if(size == 0) return;
+    const uint8_t relayed = lora_proto_relay_frame(
+        buffer, sizeof(buffer), frame, size, radio->settings.node_id);
+    if(relayed == 0) return;
 
     LoraTxItem item;
-    item.size = size;
-    memcpy(item.data, buffer, size);
+    item.size = relayed;
+    memcpy(item.data, buffer, relayed);
     if(furi_message_queue_put(radio->queue, &item, 0) == FuriStatusOk) {
         furi_mutex_acquire(radio->mutex, FuriWaitForever);
         radio->status.relay_count++;
@@ -144,29 +271,98 @@ static void lora_radio_handle_frame(
     };
 
     LoraPacket packet;
-    if(lora_proto_decode(data, size, &packet)) {
+    if(lora_proto_decode(data, size, radio->settings.channel, &packet)) {
         event.valid = true;
         event.packet = packet;
 
         lora_radio_status_push(radio, &event, false);
 
-        /* Our own frame echoed by a relay: not an inbound message. */
-        if(packet.src == radio->settings.node_id) return;
+        /* Our own frame heard back from a neighbour (a relay repeated it):
+         * that is an implicit ACK for a message we sent. Never an inbound
+         * message, never relayed again. */
+        if(packet.from == radio->settings.node_id) {
+            if(lora_radio_pending_take(radio, packet.id, packet.from, true)) {
+                LoraRxEvent ack = {
+                    .valid = true,
+                    .packet = packet,
+                    .rssi = rssi,
+                    .snr = snr,
+                    .ack = true,
+                    .ack_id = packet.id,
+                    .ack_error = LORA_MT_ROUTING_NONE,
+                };
+                if(radio->callback) radio->callback(&ack, radio->context);
+            }
+            return;
+        }
+
+        /* A retransmission means our ACK got lost, so ACK a want_ack packet
+         * addressed to us before the duplicate gate (stock does the same). */
+        if(packet.to == radio->settings.node_id && packet.want_ack) {
+            lora_radio_send_routing(
+                radio,
+                packet.from,
+                packet.id,
+                LORA_MT_ROUTING_NONE,
+                lora_radio_reply_hop_limit(&packet));
+        }
 
         /* A flooding mesh hears the same frame from every neighbour. The first
-         * copy is what the app displays; the rest are dropped here so a chat
-         * message is never printed twice just because two relays repeated it. */
-        if(lora_seen_check(radio, packet.src, packet.packet_id)) return;
+         * copy is what the app displays and relays; the rest are dropped here
+         * so a message is never printed or relayed twice. */
+        if(lora_seen_check(radio, packet.from, packet.id)) return;
 
-        const bool for_us =
-            packet.dst == radio->settings.node_id || packet.dst == LORA_PROTO_BROADCAST;
+        /* Explicit routing ACK or routing error for one of our messages. */
+        if(packet.to == radio->settings.node_id &&
+           packet.portnum == LORA_MT_PORT_ROUTING) {
+            uint8_t routing_error = LORA_MT_ROUTING_NONE;
+            if(lora_proto_decode_routing(
+                   packet.payload, packet.payload_len, &routing_error) &&
+               lora_radio_pending_take(radio, packet.request_id, packet.from, false)) {
+                event.ack = true;
+                event.ack_id = packet.request_id;
+                event.ack_error = routing_error;
+            }
+        }
+
+        /* A want_response request to us that we have no app-layer reply for
+         * gets a NO_RESPONSE routing error. NodeInfo requests are answered
+         * with our NodeInfo by the app instead. */
+        if(packet.to == radio->settings.node_id && packet.want_response &&
+           packet.portnum != LORA_MT_PORT_ROUTING &&
+           packet.portnum != LORA_MT_PORT_NODEINFO) {
+            lora_radio_send_routing(
+                radio,
+                packet.from,
+                packet.id,
+                LORA_MT_ROUTING_NO_RESPONSE,
+                lora_radio_reply_hop_limit(&packet));
+        }
 
         if(radio->callback) radio->callback(&event, radio->context);
 
-        if(!for_us && packet.ttl > 1) {
-            lora_radio_relay(radio, &packet);
+        /* Packets addressed to other nodes (or broadcast) are flooded on with
+         * hop_limit - 1 and our relay byte; our own packets never get here. */
+        if(radio->settings.mesh_relay && packet.to != radio->settings.node_id &&
+           packet.hop_limit > 0) {
+            lora_radio_relay(radio, data, size, packet.id);
         }
         return;
+    }
+
+    /* Undecodable frame: if it was a want_ack request addressed to us, tell
+     * the sender there was no matching channel instead of dropping it. */
+    LoraPacket header;
+    if(lora_proto_parse_header(data, size, &header)) {
+        if(header.to == radio->settings.node_id &&
+           header.from != radio->settings.node_id && header.want_ack) {
+            lora_radio_send_routing(
+                radio,
+                header.from,
+                header.id,
+                LORA_MT_ROUTING_NO_CHANNEL,
+                lora_radio_reply_hop_limit(&header));
+        }
     }
 
     event.raw_len = size > sizeof(event.raw) ? sizeof(event.raw) : size;
@@ -175,9 +371,9 @@ static void lora_radio_handle_frame(
     if(radio->callback) radio->callback(&event, radio->context);
 }
 
-static void lora_radio_tx(LoraRadio* radio) {
+static bool lora_radio_tx(LoraRadio* radio) {
     LoraTxItem item;
-    if(furi_message_queue_get(radio->queue, &item, 25) != FuriStatusOk) return;
+    if(furi_message_queue_get(radio->queue, &item, 25) != FuriStatusOk) return true;
 
     const bool ok = sx126x_transmit(&radio->dev, item.data, item.size);
     /* transmit() parks the chip in standby; every path back into the loop must
@@ -191,6 +387,7 @@ static void lora_radio_tx(LoraRadio* radio) {
         radio->status.tx_fail++;
     }
     furi_mutex_release(radio->mutex);
+    return true;
 }
 
 static int32_t lora_radio_thread(void* context) {
@@ -198,7 +395,7 @@ static int32_t lora_radio_thread(void* context) {
     uint8_t data[SX126X_MAX_PAYLOAD];
 
     while(radio->running) {
-        lora_radio_tx(radio);
+        if(!lora_radio_tx(radio)) continue;
         if(!radio->running) break;
 
         if(!sx126x_packet_ready(&radio->dev)) continue;
@@ -241,14 +438,14 @@ static bool lora_radio_hw_start(LoraRadio* radio) {
 
     const Sx126xLoraConfig config = {
         .frequency = radio->settings.frequency,
-        .spreading_factor = radio->settings.sf,
-        .bandwidth = radio->settings.bw,
-        .coding_rate = radio->settings.cr,
-        .preamble_length = radio->settings.preamble,
-        .sync_word = radio->settings.sync_word,
-        .crc = radio->settings.crc,
+        .spreading_factor = LORA_PHY_SF,
+        .bandwidth = LORA_PHY_BW,
+        .coding_rate = LORA_PHY_CR,
+        .preamble_length = LORA_PHY_PREAMBLE,
+        .sync_word = LORA_PHY_SYNC,
+        .crc = true,
         .invert_iq = false,
-        .power_dbm = radio->settings.power,
+        .power_dbm = LORA_PHY_POWER,
     };
 
     if(!sx126x_configure_lora(&radio->dev, &config)) {
@@ -277,12 +474,19 @@ LoraRadio* lora_radio_alloc(
     furi_check(settings);
 
     LoraRadio* radio = malloc(sizeof(LoraRadio));
+    if(!radio) return NULL;
     memset(radio, 0, sizeof(LoraRadio));
     radio->settings = *settings;
     radio->callback = callback;
     radio->context = context;
     radio->queue = furi_message_queue_alloc(LORA_TX_QUEUE_DEPTH, sizeof(LoraTxItem));
     radio->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
+    if(!radio->queue || !radio->mutex) {
+        if(radio->queue) furi_message_queue_free(radio->queue);
+        if(radio->mutex) furi_mutex_free(radio->mutex);
+        free(radio);
+        return NULL;
+    }
     radio->next_packet_id = esp_random() | 1u;
     radio->status.rssi = -127;
     radio->status.settings = *settings;
@@ -296,6 +500,7 @@ bool lora_radio_start(LoraRadio* radio) {
     furi_message_queue_reset(radio->queue);
     memset(radio->seen, 0, sizeof(radio->seen));
     radio->seen_next = 0;
+    lora_radio_pending_clear(radio);
 
     if(!lora_radio_hw_start(radio)) {
         furi_mutex_acquire(radio->mutex, FuriWaitForever);
@@ -306,7 +511,13 @@ bool lora_radio_start(LoraRadio* radio) {
 
     lora_radio_status_reset(radio);
 
-    radio->thread = furi_thread_alloc_ex("LoraRadio", LORA_THREAD_STACK, lora_radio_thread, radio);
+    radio->thread = furi_thread_alloc_ex("MeshtasicRadio", LORA_THREAD_STACK, lora_radio_thread, radio);
+    if(!radio->thread) {
+        /* Stack allocation failed: the caller frees the radio, which deinits
+         * the chip and leaves the status inactive. */
+        radio->active = false;
+        return false;
+    }
     radio->active = true;
     radio->running = true;
     furi_thread_start(radio->thread);
@@ -333,6 +544,7 @@ void lora_radio_stop(LoraRadio* radio) {
 #endif
 
     radio->active = false;
+    lora_radio_pending_clear(radio);
     furi_mutex_acquire(radio->mutex, FuriWaitForever);
     radio->status.active = false;
     furi_mutex_release(radio->mutex);
@@ -342,35 +554,72 @@ bool lora_radio_is_active(LoraRadio* radio) {
     return radio && radio->active;
 }
 
-bool lora_radio_send(
-    LoraRadio* radio,
-    uint8_t type,
-    uint32_t dst,
-    const uint8_t* payload,
-    uint8_t len) {
-    if(!radio || !radio->active || len > LORA_PROTO_MAX_PAYLOAD) return false;
-    if(len && !payload) return false;
-
-    uint8_t buffer[SX126X_MAX_PAYLOAD];
-    const LoraPacket packet = {
-        .version = LORA_PROTO_VERSION,
-        .type = type,
-        .flags = 0,
-        .ttl = LORA_PROTO_DEFAULT_TTL,
-        .src = radio->settings.node_id,
-        .dst = dst,
-        .packet_id = radio->next_packet_id++,
-        .payload = payload,
-        .payload_len = len,
-    };
-
-    const uint8_t size = lora_proto_encode(buffer, sizeof(buffer), &packet);
+static bool lora_radio_queue_frame(LoraRadio* radio, const uint8_t* data, uint8_t size) {
     if(size == 0) return false;
-
     LoraTxItem item;
     item.size = size;
-    memcpy(item.data, buffer, size);
+    memcpy(item.data, data, size);
     return furi_message_queue_put(radio->queue, &item, 0) == FuriStatusOk;
+}
+
+bool lora_radio_send_text_to(
+    LoraRadio* radio,
+    uint32_t to,
+    const char* text,
+    uint8_t len,
+    uint32_t* out_id) {
+    if(out_id) *out_id = 0;
+    if(!radio || !radio->active || !text) return false;
+    if(len > LORA_TEXT_MAX) len = LORA_TEXT_MAX;
+    if(to == 0) to = LORA_MT_BROADCAST;
+
+    uint8_t buffer[SX126X_MAX_PAYLOAD];
+    const uint32_t id = lora_radio_next_id(radio);
+    const bool want_ack = to != LORA_MT_BROADCAST;
+    const uint8_t size = lora_proto_encode_text_to(
+        buffer,
+        sizeof(buffer),
+        to,
+        radio->settings.node_id,
+        id,
+        radio->settings.channel,
+        text,
+        len,
+        want_ack);
+    if(!lora_radio_queue_frame(radio, buffer, size)) return false;
+    lora_radio_pending_add(radio, id, to);
+    if(out_id) *out_id = id;
+    return true;
+}
+
+bool lora_radio_send_text(
+    LoraRadio* radio,
+    const char* text,
+    uint8_t len,
+    uint32_t* out_id) {
+    return lora_radio_send_text_to(radio, LORA_MT_BROADCAST, text, len, out_id);
+}
+
+bool lora_radio_send_nodeinfo(
+    LoraRadio* radio,
+    const LoraNodeInfo* info,
+    uint32_t* out_id) {
+    if(out_id) *out_id = 0;
+    if(!radio || !radio->active || !info) return false;
+
+    uint8_t buffer[SX126X_MAX_PAYLOAD];
+    const uint32_t id = lora_radio_next_id(radio);
+    const uint8_t size = lora_proto_encode_nodeinfo(
+        buffer,
+        sizeof(buffer),
+        radio->settings.node_id,
+        id,
+        radio->settings.channel,
+        info);
+    if(!lora_radio_queue_frame(radio, buffer, size)) return false;
+    lora_radio_pending_add(radio, id, LORA_MT_BROADCAST);
+    if(out_id) *out_id = id;
+    return true;
 }
 
 void lora_radio_get_status(LoraRadio* radio, LoraRadioStatus* status) {

@@ -124,34 +124,122 @@ ends the run with `radio not answering` (`:684`), an empty plan with
 
 ---
 
-## 3. LoRa app (mesh chat, beacon, monitor)
+## 3. Meshtasic (Meshtastic node, colour UI)
 
-**Path:** `Main menu → LoRa` — `applications/main/lora/application.fam` (appid
-`lora`, own glyph `A_Lora_14`).
+**Path:** `Main menu → Meshtasic` — `applications/main/lora/application.fam`
+(appid `meshtasic`, entry `meshtastic_app`, own glyph `A_Lora_14`).
 
-**Menu** (`lora_app.c:568-580`): `Chat`, `Beacon`, `Monitor`, `Settings`,
-`About`; the `Chat`/`Beacon`/`Monitor` rows start the radio first
-(`:408-437`).
+**Colour screen** (`lora_ui.c`, `lora_gfx.c`). Meshtasic is the only app that
+paints the 240x135 ST7789 directly: it takes the panel through
+`gui_direct_draw_acquire()` (the 128x64 Flipper canvas stays suspended while
+the app runs), paints each frame as 16-row RGB565 stripes in one DMA buffer
+(`lora_ui_draw()`) and pushes each stripe with `esp_lcd_panel_draw_bitmap()`
+under `furi_hal_spi_bus_lock()`. `lora_gfx.c` holds the 5x7 pixel font,
+boxes, bubbles and clipped text helpers; the green-accent palette lives in
+`lora_gfx.h`. Every screen has an 18 px header (title, battery shell +
+percentage from `furi_hal_power_get_pct()`, `+` while charging) and a 12 px
+key-hint footer.
 
-**Settings** (`lora_app.c:600-620`) are persisted to
-`/ext/apps_data/lora/config.txt` (`lora_settings.c:16`, `:292-336`): five
-presets (`lora_settings.c:55-61`), frequency list (`:63-73`), SF/BW/CR, power,
-preamble, sync word, CRC, node id and callsign (`:303-326`). Defaults are
-`US 906.875 SF11/BW250/CR4/5/+22 dBm/16 preamble/sync 0x2B` — the documented
-Meshtastic LONG_FAST PHY (`lora_settings.c:52-61`, `:75-91`).
+**Screens** (`lora_ui.c`). Menu: `Chat`, `Node info`, `Monitor`, `Settings`,
+`About`; the radio-starting rows show `No LoRa radio` if the SX1262 probe
+fails. Chat: frequency/channel strip, own bubbles in the accent colour with
+`ack` / `nak N` once answered, and received bubbles with sender name, hops
+(`hop_start - hop_limit`), RSSI/SNR and word-wrapped text; Up/Down scroll back
+through the log, Enter or any typed letter opens the text field. Node info:
+own NodeInfo card (long name, short name, node id, TX count) and the
+heard-nodes list with name, hops, RSSI/SNR and age
+(`lora_app_peer_snapshot()`); OK sends now, and NodeInfo is broadcast every
+30 s (`LORA_BEACON_MS`) while the radio is up. Monitor: radio state, big
+RSSI/SNR, signal bar, RX/TX/RLY/FRN/CRC/FAIL counters and the last packet
+port/length. Settings: node name, short name, region, channel, mesh relay and
+Phone BLE (toggles the Meshtastic Phone API transport on and off while the app
+is open). About shows the version card.
 
-**What it does.** Native SX1262 mesh: a 30 s auto-beacon on the Beacon screen
-(`LORA_BEACON_MS 30000` at `lora_app.h:19`, timer at `lora_app.c:530-540`),
-chat to broadcast (`lora_app.c:227-251`), and a monitor that logs peers with
-RSSI/SNR. Frames carry version 1, a packet id, a TTL of 3 and a relay flag
-(`lora_proto.h:13-33`); mesh relay is a setting (`lora_app.c:472-473`) and
-relays jitter deterministically from the packet id (`lora_radio.c:108-132`).
-Payload ceiling is 200 bytes (`lora_proto.h:31`).
+**Keys** (`lora_ui_input()`, subscribed to `RECORD_INPUT_EVENTS`). The
+Cardputer arrows (`InputKeyUp/Down/Left/Right`), Enter (`InputKeyOk`) and
+Back/Del (`InputKeyBack`) drive every screen; printable characters arrive as
+`InputTypeText` with the ASCII code in `InputEvent.key`. In the text field a
+character appends, Back/Del deletes, hold Back cancels and Enter sends the
+chat message or saves the setting.
 
-**Limits.** One SX1262 owner: `lora_radio_start()` fails when the probe does not
-answer (`lora_radio.c:228-271`), and the app reports `No LoRa radio` instead of
-pretending. Chat is broadcast-only (`LORA_PROTO_BROADCAST`, `lora_proto.h:32`) and the
-header is unencrypted by design (`lora_proto.h:21-23`).
+**Settings** (`lora_app.c`, `lora_settings.c`) are persisted to
+`/ext/apps_data/meshtasic/config.txt`: `name`, `short`, `region` (US/EU),
+`freq` (US 906.875 MHz / EU 869.525 MHz), `channel` (LongFast), `mesh` (relay),
+`ble` (Phone BLE) and `node` (node id). The LongFast PHY is fixed: SF11/BW250/
+CR4/5, preamble 16, sync 0x2B, 22 dBm (`lora_radio.c`).
+
+**What it does.** Meshtastic wire format from meshtastic/firmware: the
+16-byte unencrypted PacketHeader (to, from, id, flags with hop limit/ACK/MQTT/
+hop start, channel hash, next hop, relay node) followed by the AES-128-CTR
+Data protobuf with the default LongFast PSK (`AQ==`, `lora_proto.c`). Decodes
+text messages (`TEXT_MESSAGE_APP`, portnum 1), NodeInfo (`NODEINFO_APP`, 4),
+Position (`POSITION_APP`, 3, lat/lon) and Routing (`ROUTING_APP`, 5), and
+sends our own text and NodeInfo broadcasts with node id, long/short names
+and hardware model (112 on Cardputer ADV, 42 otherwise). The node database
+keeps every heard node's id, long/short names, last heard, hops, RSSI/SNR and
+position (`lora_app_remember_node()`, capped by `LORA_PEER_COUNT`). Mesh relay
+is a setting: heard frames addressed to others are rebroadcast with
+`hop_limit - 1`, our relay byte and a deterministic jitter, skipping our own
+echo and duplicate `(from, id)` pairs so no packet loops back into the radio;
+foreign frames are counted for the monitor (`lora_radio.c`). A `want_ack`
+packet addressed to us gets a ROUTING ACK (error NONE) with its request id
+repeated across the dedupe gate; a `want_response` request gets a NO_RESPONSE
+routing error (NodeInfo requests get our NodeInfo instead); an undecodable
+`want_ack` packet addressed to us gets NO_CHANNEL. Received ACKs/routing
+errors and implicit ACKs (hearing a neighbour rebroadcast one of our frames)
+match our pending send ids and mark the own chat bubble `ack` / `nak N`.
+NodeInfo is broadcast on radio start and every 30 s while the radio is up.
+Leaving Chat/Node info/Monitor stops the radio, so settings changes apply on
+the next radio start.
+
+**Phone BLE** (`lora_ble.c`, `lora_ble.h`). With Phone BLE on, Meshtasic
+brings up the NimBLE host through `furi_ble_stack_start()` and advertises the
+Meshtastic service UUID `6ba1b218-15a8-461f-9fa8-5dcae273eafd` plus Battery
+Service `0x180F` (Just Works, `NO_PIN`, preferred ATT MTU 517). The GATT
+service exposes ToRadio (`f75c76d2-129e-4dad-a1dd-7866124401e7`, write),
+FromRadio (`2c55e69e-4993-11ed-b878-0242ac120002`, read) and FromNum
+(`ed9da18c-a800-4f66-a670-aa7547e34453`, read + notify), one raw protobuf per
+GATT value. The phone handshake is handled on the NimBLE host task: heartbeat
+pushes a `QueueStatus`, `want_config_id` starts a FromRadio stream in the
+Meshtastic order (`my_info`, device UI config, own `node_info`, `metadata`,
+8 primary-channel slots, Config device/power/network/display/lora/bluetooth/
+security/sessionkey/device_ui, 8 module configs, other known nodes, then
+`config_complete_id` with the phone's nonce); nonces 69420 and 69421 skip or
+only send the node DB. FromRadio returns 0 bytes when the stream and queue are
+empty. A ToRadio TEXT_MESSAGE_APP packet becomes a mesh text sent through
+`lora_radio_send_text_to()` (broadcast or unicast, with ACK request) from the
+app thread on its tick; the radio is brought up on demand through
+`lora_app_request_radio()`. Received text, NodeInfo and Position frames and
+learned node names are queued to the phone as FromRadio MeshPacket/NodeInfo
+messages, and `lora_ble_stop()` tears the transport down on app exit or when
+Phone BLE is switched off. The setting is persisted as `ble` and starts BLE at
+app open only when on.
+
+**Limits.** One SX1262 owner: `lora_radio_start()` fails when the probe does
+not answer, and the app reports `No LoRa radio` instead of pretending. Chat is
+broadcast-only and the PacketHeader is unencrypted (the Data payload is
+AES-CTR). The colour UI assumes the 240x135 ST7789 panel; the rest of the
+firmware keeps its Flipper 1-bit canvas and orange theme.
+
+**RAM gate.** Before opening, Meshtasic stops WiFi and suspends the BLE stack
+(`bt_suspend_for_heavy_app()`), so neither holds RAM while the app is up; BLE
+is resumed after exit. With the stacks' RAM freed, the app refuses to open
+with a `Meshtasic Unavailable` dialog when internal heap is below 36 KB free
+or the largest block is below 12 KB (`LORA_APP_MIN_FREE_INTERNAL` /
+`LORA_APP_MIN_LARGEST_INTERNAL`). Starting the radio re-checks 16 KB free /
+8 KB largest and shows `Not enough RAM` on the colour notice if the heap has
+drained (`LORA_RADIO_MIN_FREE_INTERNAL` / `LORA_RADIO_MIN_LARGEST_INTERNAL`).
+Message, peer and input tables are fixed-size (`LORA_LOG_COUNT`,
+`LORA_PEER_COUNT`, `LORA_INPUT_MAX`); the whole app is heap-allocated at
+open and freed on exit (radio, tables, UI, queue), with no static buffers.
+The Phone BLE transport checks its own gate before starting (`48 KB` free / `12 KB`
+largest internal, `LORA_BLE_MIN_FREE_INTERNAL` / `LORA_BLE_MIN_LARGEST_INTERNAL`)
+and shows a `Phone BLE` notice when Bluetooth RAM was released for Wi-Fi, the
+heap is short, or the stack fails to start; it stays down and the app keeps
+running. BLE and the SX1262 share the app's one radio: Wi-Fi and the btshim
+serial stack are suspended for the whole Meshtasic session, and the BLE transport
+is stopped before the app exits and `bt_resume_after_heavy_app()` restores the
+serial stack.
 
 ---
 
@@ -202,29 +290,39 @@ so a single connection slot is never left occupied (`ble_spam_hal.c:82-96`).
 **What it does.** Reads NMEA from the fitted receiver and shows fix state,
 satellites, HDOP, altitude and both coordinates. States are explicit
 (`gps_app.c:90-101`): `starting...`, `no GPS unit`, `receiver silent`,
-`waiting for fix`, `fix locked`. OK re-runs the bring-up, so a unit plugged in
+`waiting for fix`, `fix locked`. When no receiver answers, the reason row
+(`furi_hal_gps_error()`) shows `no NMEA on Cap/Grove` and `check module/cable`.
+OK re-runs the bring-up, so a unit plugged in
 after the screen opened is picked up without restarting the app
 (`gps_app.c:122-133`, footer `OK retry  BACK exit` at `:119`).
 
-**Receiver selection** (`components/furi_hal/furi_hal_gps.c:290-312`):
+**Receiver selection** (`components/furi_hal/furi_hal_gps.c:340-410`):
 
-| Fitted | Pins | Baud | Detected by |
+| Fitted | Pins | Baud tried | Detected by |
 |---|---|---|---|
-| Cap LoRa GNSS (ATGM336H) | RX 15 / TX 13 | 115200 | SX1262 probe answering |
-| Grove GNSS unit (ATGM336H/AT6668) | RX 2 / TX 1 | 9600 | fallback when the probe answers nothing |
+| Cap LoRa GNSS (ATGM336H) | RX 15 / TX 13 | 115200 then 9600 | runtime NMEA probe on the header pair |
+| Grove GNSS unit (ATGM336H/AT6668) or custom Grove GPS | RX 2 / TX 1 | 9600 then 115200 | runtime NMEA probe on the Grove pair |
 
 Pin and baud constants live in
-`components/furi_hal/boards/board_m5stack_cardputer_adv.h:161-179`. Bring-up is a
-bounded 1 s probe for the first NMEA byte; silence fails the init instead of
-starting a worker on a dead line (`furi_hal_gps.c:340-402`, probe at `:326-336`).
+`components/furi_hal/boards/board_m5stack_cardputer_adv.h:161-179`. The SX1262
+answer only chooses which pin pair is probed first (`furi_hal_subghz_is_lora()`
+in `gps_candidate_ports()`); both pairs and both baud rates are still probed,
+so a Cap LoRa GNSS on the header pins is found even when the SX1262 probe did
+not answer, and a Grove receiver works beside a LoRa cap. Each attempt is a
+bounded 1 s probe for a checksum-valid RMC/GGA sentence; silence fails the
+init instead of starting a worker on a dead line (`gps_probe_receiver()`).
 Release parks the Grove pins again so IR/NFC can claim them
-(`furi_hal_gps.c:314-321`).
+(`gps_release_pins()`). The running receiver is reported to the M5UnitUnified
+registry as `FuriHalM5UnitGps` (`furi_hal_m5unit_report()`), refreshed every
+5 s while NMEA arrives.
 
 **Limits.** Both receivers share one UART (`BOARD_PIN_GPS_UART 1`,
-board header `:179`): the Cap LoRa pair wins when the SX1262 answered, otherwise
-the Grove port is used — the two cannot be read at the same time
-(board header `:166-174`, selection `furi_hal_gps.c:295-304`). No fix means no
-coordinates (`furi_hal_gps.h:10-22`).
+board header `:179`): only one pair is probed at a time and only the first
+receiver that answers NMEA is used — the two cannot be read at the same time
+(board header `:166-174`). When no receiver answers on either pair, the screen
+shows `no GPS unit` with the reason row `no NMEA on Cap/Grove` and
+`check module/cable`; OK re-probes. No fix means no coordinates
+(`furi_hal_gps.h`).
 
 ---
 
@@ -352,7 +450,52 @@ as `CRASH <reason> (lost)` (`crashlog.c:388-411`).
 
 ---
 
-## 10. Hardware limits that shape the features
+## 10. Python app (embedded MicroPython, colour UI)
+
+**Path:** `Main menu → Python` — `applications/main/python_app/application.fam`
+(appid `python_app`, entry `python_app`, glyph `A_Python_14`).
+
+**What it does.** Lists `.py` files in `/ext/python` and runs the selected one.
+Up/Down select, OK runs, Back exits; the empty list says `No .py files` and
+`put scripts in /ext/python`. Run screen:
+`python_ui.c`, `python_runtime.c`, `python_runtime.h`, `python_app.c`.
+
+**Colour screen** (`python_ui.c`, `python_gfx.c`). The app takes the 240x135
+ST7789 through `gui_direct_draw_acquire()` (the 128x64 Flipper canvas stays
+suspended while it runs), paints 16-row RGB565 stripes in one DMA buffer and
+pushes each stripe with `esp_lcd_panel_draw_bitmap()` under
+`furi_hal_spi_bus_lock()`. Header carries the file name and state
+(`running` / `done` / `error` / `stopped`); the console wraps and scrolls
+`print()` output and tracebacks.
+
+**Liveness.** A top sweep under the header and a left-edge pip move while the
+worker state is `running`; they stop on done/error/stopped and freeze in place
+if the app thread itself hangs.
+
+**MicroPython** (`components/micropython_embed/`, `tools/micropython_embed.sh`).
+The embed port is vendored as generated C sources with `mpconfigport.h`
+(compiler, GC, floats, `math`, `sys`; no threads, radios, VFS or hardware
+modules). `tools/micropython_embed.sh` builds `mpy-cross` and the embed port
+once (`bash tools/micropython_embed.sh`) and copies the generated sources
+into the component; the committed output keeps normal CMake/IDF builds
+self-contained. `python_runtime.c` supplies the
+stdout HAL hook so every print lands in the colour console instead of UART0.
+
+**RAM gate.** Like Meshtasic, opening stops WiFi and calls
+`bt_suspend_for_heavy_app()` so neither stack holds RAM; BLE/WiFi are restored
+after exit. The app refuses to open with a `Python Unavailable` dialog when
+internal heap is below 96 KB free or 56 KB largest, allocates a 48 KB
+MicroPython heap, a 12 KB worker stack and a 16 KB source cap, and frees
+everything on exit.
+
+**Limits.** Single-file pure Python, no stdin, no `open()`/VFS, no `machine`,
+`network` or Bluetooth modules; scripts are capped at 16 KB. A dead or missing
+MicroPython core still opens the app and prints `MicroPython core not built` in
+the console instead of breaking the firmware build.
+
+---
+
+## 11. Hardware limits that shape the features
 
 | Limit | Effect | Where |
 |---|---|---|

@@ -14,6 +14,10 @@
 #include <toolbox/stream/file_stream.h>
 #include <m-list.h>
 #include <esp_rom_sys.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
+#include <nvs.h>
+#include <toolbox/version.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -522,11 +526,25 @@ static void loader_menu_reload_now(LoaderMenuApp* app, LoaderMenu* loader_menu) 
 
 enum {
     LoaderMenuEventReload = 1,
+    LoaderMenuEventRefresh = 2,
 };
+
+static void loader_menu_refresh_submenu_now(LoaderMenuApp* app, LoaderMenu* loader_menu) {
+    const uint32_t selected = submenu_get_selected_item(app->settings_menu);
+    submenu_reset(app->settings_menu);
+    loader_menu_build_submenu(app, loader_menu);
+    submenu_set_selected_item(app->settings_menu, selected);
+}
 
 static bool loader_menu_custom_event_callback(void* context, uint32_t event) {
     LoaderMenu* loader_menu = context;
-    if(event != LoaderMenuEventReload || !loader_menu || !loader_menu->app) return false;
+    if(!loader_menu || !loader_menu->app) return false;
+
+    if(event == LoaderMenuEventRefresh) {
+        loader_menu_refresh_submenu_now(loader_menu->app, loader_menu);
+        return true;
+    }
+    if(event != LoaderMenuEventReload) return false;
 
     /* All view/model ownership lives on this thread. Rebuilding directly from
      * LoaderSrv during application teardown raced input drawing and was the
@@ -541,6 +559,45 @@ void loader_menu_reload(LoaderMenu* loader_menu) {
         loader_menu->app->view_dispatcher, LoaderMenuEventReload);
 }
 
+void loader_menu_refresh(LoaderMenu* loader_menu) {
+    if(!loader_menu || !loader_menu->app) return;
+    view_dispatcher_send_custom_event(
+        loader_menu->app->view_dispatcher, LoaderMenuEventRefresh);
+}
+
+static bool loader_menu_firmware_update_available(void) {
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    if(!running) return false;
+    /* M5Launcher and a dual-boot slot start this firmware from another app
+     * partition and own the flash layout; updating `factory` from there would
+     * rewrite the wrong slot. Only our own factory boot can install. */
+    if(running->subtype != ESP_PARTITION_SUBTYPE_APP_FACTORY) return false;
+    if(strcmp(running->label, "factory") != 0) return false;
+
+    return esp_partition_find_first(
+               ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, "updater") != NULL;
+}
+
+/* True when the boot release check stored a tag different from the running
+ * firmware: the Firmware Update row gets a mark until the firmware catches
+ * up or Check on boot is turned off. */
+static bool loader_menu_firmware_update_newer(void) {
+    nvs_handle_t nvs;
+    if(nvs_open("firmware_update", NVS_READONLY, &nvs) != ESP_OK) return false;
+    char tag[32] = {0};
+    size_t len = sizeof(tag);
+    esp_err_t err = nvs_get_str(nvs, "available", tag, &len);
+    nvs_close(nvs);
+    if(err != ESP_OK || tag[0] == '\0') return false;
+
+    const char* running = version_get_version(NULL);
+    if(!running) return false;
+    while(*tag == 'v' || *tag == 'V' || *tag == ' ') tag++;
+    while(*running == 'v' || *running == 'V' || *running == ' ') running++;
+
+    return strcmp(tag, running) != 0;
+}
+
 static void loader_menu_build_submenu(LoaderMenuApp* app, LoaderMenu* loader_menu) {
     for(size_t i = 0; i < FLIPPER_EXTSETTINGS_APPS_COUNT; i++) {
         submenu_add_item_ex(
@@ -551,12 +608,32 @@ static void loader_menu_build_submenu(LoaderMenuApp* app, LoaderMenu* loader_men
             loader_menu);
     }
     for(size_t i = 0; i < FLIPPER_SETTINGS_APPS_COUNT; i++) {
-        submenu_add_item_ex(
-            app->settings_menu,
-            FLIPPER_SETTINGS_APPS[i].name,
-            (uint32_t)FLIPPER_SETTINGS_APPS[i].name,
-            loader_menu_settings_menu_callback,
-            loader_menu);
+        const bool is_fw_update =
+            strcmp(FLIPPER_SETTINGS_APPS[i].appid, "firmware_update") == 0;
+        const bool locked = is_fw_update && !loader_menu_firmware_update_available();
+        char label[48];
+        const char* name = FLIPPER_SETTINGS_APPS[i].name;
+        if(is_fw_update && loader_menu_firmware_update_newer()) {
+            snprintf(label, sizeof(label), "%s *", name);
+            name = label;
+        }
+        if(locked) {
+            submenu_add_lockable_item_ex(
+                app->settings_menu,
+                name,
+                (uint32_t)FLIPPER_SETTINGS_APPS[i].name,
+                loader_menu_settings_menu_callback,
+                loader_menu,
+                true,
+                "M5Launcher / dualboot slot");
+        } else {
+            submenu_add_item_ex(
+                app->settings_menu,
+                name,
+                (uint32_t)FLIPPER_SETTINGS_APPS[i].name,
+                loader_menu_settings_menu_callback,
+                loader_menu);
+        }
     }
 }
 

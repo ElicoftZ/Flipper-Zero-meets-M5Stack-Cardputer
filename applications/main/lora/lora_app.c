@@ -1,44 +1,25 @@
 #include "lora_app.h"
+#include "lora_ui.h"
 
 #include <furi.h>
 #include <furi_hal.h>
+#include <furi_hal_version.h>
+
+#include <dialogs/dialogs.h>
+#include <btshim/btshim.h>
+#include "wlan_app/wlan_hal.h"
+
+#include <esp_heap_caps.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define TAG "LoraApp"
+#define TAG "Meshtasic"
 
-enum {
-    LoraMenuItemChat,
-    LoraMenuItemBeacon,
-    LoraMenuItemMonitor,
-    LoraMenuItemSettings,
-    LoraMenuItemAbout,
-};
-
-enum {
-    LoraSettingsItemPreset,
-    LoraSettingsItemFrequency,
-    LoraSettingsItemSf,
-    LoraSettingsItemBw,
-    LoraSettingsItemCr,
-    LoraSettingsItemPower,
-    LoraSettingsItemMesh,
-    LoraSettingsItemCallsign,
-};
-
-#define LORA_SF_STEPS      (LORA_SF_MAX - LORA_SF_MIN + 1)
-#define LORA_CR_STEPS      LORA_CR_MAX
-#define LORA_POWER_STEPS   11
-#define LORA_PRESET_ITEMS  (LORA_PRESET_COUNT + 1) /* + "Custom" */
-
-static void lora_app_tick(void* context);
-static void lora_app_input_done(void* context);
-static void lora_app_popup_done(void* context);
-static void lora_app_settings_changed(VariableItem* item);
-static void lora_app_settings_enter(void* context, uint32_t index);
-static void lora_app_settings_refresh(LoraApp* app);
+#define LORA_INPUT_QUEUE_DEPTH 16
+#define LORA_LOOP_WAIT_MS      100
+#define LORA_UI_LIVE_MS        500
 
 /* ------------------------------------------------------------------------- */
 /* Shared state                                                              */
@@ -49,8 +30,10 @@ void lora_app_append_log(
     bool own,
     bool beacon,
     uint32_t src,
+    uint32_t id,
     const char* callsign,
     const char* text,
+    uint8_t hops,
     int16_t rssi,
     int8_t snr) {
     furi_check(app);
@@ -62,6 +45,8 @@ void lora_app_append_log(
     entry->own = own;
     entry->beacon = beacon;
     entry->src = src;
+    entry->id = id;
+    entry->hops = hops;
     entry->rssi = rssi;
     entry->snr = snr;
     entry->tick = furi_get_tick();
@@ -70,14 +55,20 @@ void lora_app_append_log(
 
     app->log_head = (uint8_t)((app->log_head + 1) % LORA_LOG_COUNT);
     if(app->log_count < LORA_LOG_COUNT) app->log_count++;
+    app->dirty = true;
 
     furi_mutex_release(app->lock);
 }
 
-void lora_app_remember_peer(
+void lora_app_remember_node(
     LoraApp* app,
     uint32_t src,
-    const char* callsign,
+    const char* long_name,
+    const char* short_name,
+    bool has_position,
+    int32_t latitude_i,
+    int32_t longitude_i,
+    uint8_t hops,
     int16_t rssi,
     int8_t snr) {
     furi_check(app);
@@ -94,8 +85,8 @@ void lora_app_remember_peer(
         peer = &app->peers[app->peer_count++];
     }
     if(!peer) {
-        /* Replace the oldest entry so a busy channel keeps learning callsigns
-         * instead of filling up on the first sixteen beacons heard. */
+        /* Replace the oldest entry so a busy channel keeps learning names
+         * instead of filling up on the first sixteen nodes heard. */
         peer = &app->peers[0];
         for(uint8_t i = 1; i < LORA_PEER_COUNT; i++) {
             if(app->peers[i].tick < peer->tick) peer = &app->peers[i];
@@ -104,11 +95,37 @@ void lora_app_remember_peer(
 
     peer->used = true;
     peer->src = src;
+    peer->hops = hops;
     peer->rssi = rssi;
     peer->snr = snr;
     peer->tick = furi_get_tick();
-    snprintf(peer->callsign, sizeof(peer->callsign), "%s", callsign ? callsign : "");
+    if(long_name && long_name[0]) {
+        snprintf(peer->long_name, sizeof(peer->long_name), "%s", long_name);
+    }
+    if(short_name && short_name[0]) {
+        snprintf(peer->short_name, sizeof(peer->short_name), "%s", short_name);
+    }
+    if(has_position) {
+        peer->latitude_i = latitude_i;
+        peer->longitude_i = longitude_i;
+        peer->has_position = true;
+    }
+    app->dirty = true;
 
+    furi_mutex_release(app->lock);
+}
+
+void lora_app_note_ack(LoraApp* app, uint32_t id, uint8_t error) {
+    if(!app || id == 0) return;
+    furi_mutex_acquire(app->lock, FuriWaitForever);
+    for(uint8_t i = 0; i < LORA_LOG_COUNT; i++) {
+        LoraLogEntry* entry = &app->log[i];
+        if(!entry->used || !entry->own || entry->id != id) continue;
+        entry->ack = error == LORA_MT_ROUTING_NONE ? 1 : 2;
+        entry->ack_error = error;
+        app->dirty = true;
+        break;
+    }
     furi_mutex_release(app->lock);
 }
 
@@ -119,16 +136,20 @@ void lora_app_peer_name(LoraApp* app, uint32_t src, char* out, size_t out_size) 
 
     bool found = false;
     for(uint8_t i = 0; i < app->peer_count; i++) {
-        if(app->peers[i].used && app->peers[i].src == src) {
-            snprintf(out, out_size, "%s", app->peers[i].callsign);
+        if(!app->peers[i].used || app->peers[i].src != src) continue;
+        if(app->peers[i].long_name[0]) {
+            snprintf(out, out_size, "%s", app->peers[i].long_name);
             found = true;
-            break;
+        } else if(app->peers[i].short_name[0]) {
+            snprintf(out, out_size, "%s", app->peers[i].short_name);
+            found = true;
         }
+        break;
     }
     furi_mutex_release(app->lock);
 
     if(!found || out[0] == '\0') {
-        snprintf(out, out_size, "LR%04X", (unsigned)(src & 0xFFFFu));
+        snprintf(out, out_size, "!%04X", (unsigned)(src & 0xFFFFu));
     }
 }
 
@@ -138,11 +159,18 @@ uint8_t lora_app_log_snapshot(LoraApp* app, LoraLogEntry* out, uint8_t max, uint
     furi_mutex_acquire(app->lock, FuriWaitForever);
 
     const uint8_t count = app->log_count;
-    uint8_t visible = count < max ? count : max;
-    const uint32_t max_scroll = (uint32_t)(count - visible);
-    if(scroll > max_scroll) scroll = max_scroll;
+    if(count == 0) {
+        furi_mutex_release(app->lock);
+        return 0;
+    }
 
+    /* scroll counts entries back from the newest (0 = the newest entry ends
+     * the list). It never passes the oldest entry, so the oldest can still be
+     * shown as the newest bubble. */
+    if(scroll >= count) scroll = count - 1;
     const uint8_t end = (uint8_t)(count - scroll);
+    uint8_t visible = end;
+    if(visible > max) visible = max;
     const uint8_t start = (uint8_t)(end - visible);
     const uint8_t tail =
         (uint8_t)((app->log_head + LORA_LOG_COUNT - count) % LORA_LOG_COUNT);
@@ -156,36 +184,108 @@ uint8_t lora_app_log_snapshot(LoraApp* app, LoraLogEntry* out, uint8_t max, uint
     return visible;
 }
 
+uint8_t lora_app_log_count(LoraApp* app) {
+    if(!app) return 0;
+    furi_mutex_acquire(app->lock, FuriWaitForever);
+    const uint8_t count = app->log_count;
+    furi_mutex_release(app->lock);
+    return count;
+}
+
+uint8_t lora_app_peer_count(LoraApp* app) {
+    if(!app) return 0;
+    furi_mutex_acquire(app->lock, FuriWaitForever);
+    uint8_t count = 0;
+    for(uint8_t i = 0; i < app->peer_count; i++) {
+        if(app->peers[i].used) count++;
+    }
+    furi_mutex_release(app->lock);
+    return count;
+}
+
+uint8_t lora_app_peer_snapshot(LoraApp* app, LoraPeer* out, uint8_t max, uint8_t skip) {
+    if(!app || !out || !max) return 0;
+
+    furi_mutex_acquire(app->lock, FuriWaitForever);
+
+    /* Sort the known peers newest first (insertion sort over at most 16). */
+    LoraPeer sorted[LORA_PEER_COUNT];
+    uint8_t count = 0;
+    for(uint8_t i = 0; i < app->peer_count; i++) {
+        if(!app->peers[i].used) continue;
+        uint8_t pos = count;
+        while(pos > 0 && sorted[pos - 1].tick < app->peers[i].tick) {
+            sorted[pos] = sorted[pos - 1];
+            pos--;
+        }
+        sorted[pos] = app->peers[i];
+        count++;
+    }
+
+    uint8_t copied = 0;
+    for(uint8_t i = skip; i < count && copied < max; i++) {
+        out[copied++] = sorted[i];
+    }
+
+    furi_mutex_release(app->lock);
+    return copied;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Radio                                                                     */
 /* ------------------------------------------------------------------------- */
+
+static uint8_t lora_app_hw_model(void) {
+    const char* board = furi_hal_version_get_board_name();
+    if(board && strstr(board, "ADV")) return LORA_MT_HW_M5STACK_CARDPUTER_ADV;
+    return LORA_MT_HW_M5STACK;
+}
+
+static uint8_t lora_app_packet_hops(const LoraPacket* packet) {
+    /* hop_start is the hop limit the sender set; every relay decrements
+     * hop_limit, so the difference is how many hops the frame travelled. */
+    if(packet->hop_start >= packet->hop_limit) {
+        return (uint8_t)(packet->hop_start - packet->hop_limit);
+    }
+    return 0;
+}
 
 static void lora_app_rx_callback(const LoraRxEvent* event, void* context) {
     LoraApp* app = context;
     if(!event->valid) return;
 
     const LoraPacket* packet = &event->packet;
-    if(packet->type == LoraProtoTypeBeacon) {
-        char callsign[LORA_CALLSIGN_MAX];
-        const uint8_t length = packet->payload_len < (LORA_CALLSIGN_MAX - 1) ?
-                                   packet->payload_len :
-                                   (LORA_CALLSIGN_MAX - 1);
-        memcpy(callsign, packet->payload, length);
-        callsign[length] = '\0';
-        for(uint8_t i = 0; i < length; i++) {
-            if(callsign[i] < 0x20 || callsign[i] > 0x7E) callsign[i] = '?';
-        }
-        if(callsign[0] == '\0') {
-            snprintf(callsign, sizeof(callsign), "LR%04X", (unsigned)(packet->src & 0xFFFFu));
-        }
 
-        lora_app_remember_peer(app, packet->src, callsign, event->rssi, event->snr);
-        lora_app_append_log(
-            app, false, true, packet->src, callsign, "", event->rssi, event->snr);
-    } else if(packet->type == LoraProtoTypeChat) {
+    /* ACK / routing error matched to one of our own sent messages (or an
+     * implicit ACK heard back as a rebroadcast of our frame). */
+    if(event->ack) {
+        lora_app_note_ack(app, event->ack_id, event->ack_error);
+    }
+
+    /* Our own frame echoed by a relay: only the ACK match above applies. */
+    if(packet->from == app->settings.node_id) return;
+
+    const uint8_t hops = lora_app_packet_hops(packet);
+
+    /* Every heard packet keeps the node database fresh (last heard, hops,
+     * RSSI/SNR); names and position only arrive with NodeInfo and Position. */
+    lora_app_remember_node(
+        app,
+        packet->from,
+        NULL,
+        NULL,
+        false,
+        0,
+        0,
+        hops,
+        event->rssi,
+        event->snr);
+
+    if(packet->portnum == LORA_MT_PORT_TEXT) {
         char text[LORA_LOG_TEXT];
-        const uint8_t length = packet->payload_len < (LORA_LOG_TEXT - 1) ? packet->payload_len :
-                                                                           (LORA_LOG_TEXT - 1);
+        const uint8_t length = packet->payload_len < (LORA_LOG_TEXT - 1) ?
+                                   packet->payload_len :
+                                   (LORA_LOG_TEXT - 1);
         memcpy(text, packet->payload, length);
         text[length] = '\0';
         for(uint8_t i = 0; i < length; i++) {
@@ -193,9 +293,84 @@ static void lora_app_rx_callback(const LoraRxEvent* event, void* context) {
         }
 
         char name[LORA_CALLSIGN_MAX];
-        lora_app_peer_name(app, packet->src, name, sizeof(name));
+        lora_app_peer_name(app, packet->from, name, sizeof(name));
         lora_app_append_log(
-            app, false, false, packet->src, name, text, event->rssi, event->snr);
+            app,
+            false,
+            false,
+            packet->from,
+            packet->id,
+            name,
+            text,
+            hops,
+            event->rssi,
+            event->snr);
+        lora_ble_rx_packet(app, packet, event->rssi, event->snr);
+    } else if(packet->portnum == LORA_MT_PORT_NODEINFO) {
+        LoraNodeInfo info;
+        if(!lora_proto_decode_nodeinfo(packet->payload, packet->payload_len, &info)) {
+            return;
+        }
+        char name[LORA_CALLSIGN_MAX];
+        if(info.long_name[0]) {
+            snprintf(name, sizeof(name), "%s", info.long_name);
+        } else if(info.short_name[0]) {
+            snprintf(name, sizeof(name), "%s", info.short_name);
+        } else {
+            snprintf(name, sizeof(name), "!%04X", (unsigned)(packet->from & 0xFFFFu));
+        }
+
+        lora_app_remember_node(
+            app,
+            packet->from,
+            info.long_name,
+            info.short_name,
+            false,
+            0,
+            0,
+            hops,
+            event->rssi,
+            event->snr);
+        lora_app_append_log(
+            app,
+            false,
+            true,
+            packet->from,
+            packet->id,
+            name,
+            "",
+            hops,
+            event->rssi,
+            event->snr);
+        if(packet->want_response && packet->to == app->settings.node_id) {
+            lora_app_send_beacon(app);
+        }
+        lora_ble_node_info(
+            app,
+            packet->from,
+            info.long_name,
+            info.short_name,
+            info.hw_model,
+            hops,
+            event->snr);
+        lora_ble_rx_packet(app, packet, event->rssi, event->snr);
+    } else if(packet->portnum == LORA_MT_PORT_POSITION) {
+        LoraPosition position;
+        if(lora_proto_decode_position(
+               packet->payload, packet->payload_len, &position)) {
+            lora_app_remember_node(
+                app,
+                packet->from,
+                NULL,
+                NULL,
+                true,
+                position.latitude_i,
+                position.longitude_i,
+                hops,
+                event->rssi,
+                event->snr);
+            lora_ble_rx_packet(app, packet, event->rssi, event->snr);
+        }
     }
 }
 
@@ -203,7 +378,32 @@ bool lora_app_start_radio(LoraApp* app) {
     furi_check(app);
     if(app->radio) return true;
 
+    /* The app is already open here; refuse before allocating the SX1262
+     * driver state, TX queue and 6 KB worker stack if the heap has drained
+     * (e.g. another app leaked or fragmented it while Meshtasic was open). */
+    app->radio_low_ram = false;
+    const size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const size_t largest_internal = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if(free_internal < LORA_RADIO_MIN_FREE_INTERNAL ||
+       largest_internal < LORA_RADIO_MIN_LARGEST_INTERNAL) {
+        FURI_LOG_W(
+            TAG,
+            "radio gate: %u B free, %u B largest; need %u B free, %u B largest",
+            (unsigned)free_internal,
+            (unsigned)largest_internal,
+            (unsigned)LORA_RADIO_MIN_FREE_INTERNAL,
+            (unsigned)LORA_RADIO_MIN_LARGEST_INTERNAL);
+        app->radio_low_ram = true;
+        app->radio_error = true;
+        return false;
+    }
+
     app->radio = lora_radio_alloc(&app->settings, lora_app_rx_callback, app);
+    if(!app->radio) {
+        app->radio_low_ram = true;
+        app->radio_error = true;
+        return false;
+    }
     if(!lora_radio_start(app->radio)) {
         lora_radio_free(app->radio);
         app->radio = NULL;
@@ -212,6 +412,9 @@ bool lora_app_start_radio(LoraApp* app) {
     }
 
     app->radio_error = false;
+    /* Announce ourselves once: stock nodes learn our name from this NodeInfo
+     * and answer with theirs. */
+    lora_app_send_beacon(app);
     return true;
 }
 
@@ -224,6 +427,10 @@ void lora_app_leave_radio(LoraApp* app) {
     app->last_beacon_tick = 0;
 }
 
+void lora_app_request_radio(LoraApp* app) {
+    if(app) app->ble_radio_wanted = true;
+}
+
 void lora_app_send_chat(LoraApp* app, const char* text) {
     if(!app || !text) return;
 
@@ -231,326 +438,264 @@ void lora_app_send_chat(LoraApp* app, const char* text) {
     if(*text == '\0') return;
 
     size_t length = strlen(text);
-    if(length > LORA_PROTO_MAX_PAYLOAD) length = LORA_PROTO_MAX_PAYLOAD;
+    if(length > LORA_TEXT_MAX) length = LORA_TEXT_MAX;
 
-    if(lora_radio_send(app->radio, LoraProtoTypeChat, LORA_PROTO_BROADCAST, (const uint8_t*)text, (uint8_t)length)) {
+    uint32_t id = 0;
+    if(lora_radio_send_text(app->radio, text, (uint8_t)length, &id)) {
         app->chat_sent++;
         lora_app_append_log(
             app,
             true,
             false,
             app->settings.node_id,
-            app->settings.callsign,
+            id,
+            app->settings.short_name,
             text,
+            0,
             0,
             0);
     } else {
         lora_app_append_log(
-            app, true, false, app->settings.node_id, app->settings.callsign, "[tx failed]", 0, 0);
+            app,
+            true,
+            false,
+            app->settings.node_id,
+            0,
+            app->settings.short_name,
+            "[tx failed]",
+            0,
+            0,
+            0);
     }
 }
 
 void lora_app_send_beacon(LoraApp* app) {
     if(!app || !lora_radio_is_active(app->radio)) return;
 
-    const uint8_t length = (uint8_t)strlen(app->settings.callsign);
-    if(lora_radio_send(
-           app->radio,
-           LoraProtoTypeBeacon,
-           LORA_PROTO_BROADCAST,
-           (const uint8_t*)app->settings.callsign,
-           length)) {
+    LoraNodeInfo info;
+    memset(&info, 0, sizeof(info));
+    info.num = app->settings.node_id;
+    snprintf(info.id, sizeof(info.id), "!%08lX", (unsigned long)app->settings.node_id);
+    snprintf(info.long_name, sizeof(info.long_name), "%s", app->settings.long_name);
+    snprintf(info.short_name, sizeof(info.short_name), "%s", app->settings.short_name);
+    info.hw_model = lora_app_hw_model();
+
+    if(lora_radio_send_nodeinfo(app->radio, &info, NULL)) {
         app->beacons_sent++;
     }
     /* Move the schedule on failure too: a full queue must not turn the tick
      * into a retry loop that crowds out receive. */
     app->last_beacon_tick = furi_get_tick();
     if(app->last_beacon_tick == 0) app->last_beacon_tick = 1;
+    app->dirty = true;
 }
 
 /* ------------------------------------------------------------------------- */
-/* Navigation                                                                */
+/* Navigation and input storage                                              */
 /* ------------------------------------------------------------------------- */
 
-void lora_app_switch(LoraApp* app, LoraViewId view) {
-    switch(view) {
-    case LoraViewMenu:
-        app->screen = LoraScreenMenu;
-        break;
-    case LoraViewChat:
-        app->screen = LoraScreenChat;
-        break;
-    case LoraViewMonitor:
-        app->screen = LoraScreenMonitor;
-        break;
-    case LoraViewBeacon:
-        app->screen = LoraScreenBeacon;
-        break;
-    case LoraViewSettings:
-        app->screen = LoraScreenSettings;
-        break;
-    case LoraViewTextInput:
-        app->screen = LoraScreenInput;
-        break;
-    case LoraViewPopup:
-        app->screen = LoraScreenPopup;
-        break;
-    }
-    view_dispatcher_switch_to_view(app->dispatcher, view);
+void lora_app_switch(LoraApp* app, LoraScreen screen) {
+    if(!app) return;
+    app->screen = screen;
+    app->dirty = true;
 }
 
-uint32_t lora_app_previous_callback(void* context) {
-    LoraApp* app = context;
-    lora_app_leave_radio(app);
-    app->screen = LoraScreenMenu;
-    return LoraViewMenu;
-}
-
-static uint32_t lora_popup_previous_callback(void* context) {
-    (void)context;
-    return LoraViewMenu;
-}
-
-static bool lora_app_navigation_callback(void* context) {
-    LoraApp* app = context;
-
-    if(app->screen == LoraScreenMenu) return false;
-
-    if(app->screen == LoraScreenInput) {
-        lora_app_switch(
-            app, app->input_return == LoraScreenSettings ? LoraViewSettings : LoraViewChat);
-        return true;
-    }
-
-    if(app->screen == LoraScreenSettings || app->screen == LoraScreenPopup) {
-        lora_app_switch(app, LoraViewMenu);
-        return true;
-    }
-
-    return false;
-}
-
-static void lora_app_show_popup(LoraApp* app, const char* header, const char* text) {
-    popup_reset(app->popup);
-    popup_set_header(app->popup, header, 120, 26, AlignCenter, AlignBottom);
-    popup_set_text(app->popup, text, 120, 30, AlignCenter, AlignTop);
-    popup_set_timeout(app->popup, 2500);
-    popup_enable_timeout(app->popup);
-    popup_set_context(app->popup, app);
-    popup_set_callback(app->popup, lora_app_popup_done);
-    lora_app_switch(app, LoraViewPopup);
-}
-
-static void lora_app_popup_done(void* context) {
-    LoraApp* app = context;
-    lora_app_switch(app, LoraViewMenu);
-}
-
-/* ------------------------------------------------------------------------- */
-/* Input                                                                     */
-/* ------------------------------------------------------------------------- */
-
-void lora_app_open_input(LoraApp* app, bool for_callsign) {
+void lora_app_open_input(LoraApp* app, LoraInputField field) {
     furi_check(app);
 
     app->input_return = app->screen;
-    app->input_for_callsign = for_callsign;
+    app->input_field = (uint8_t)field;
     app->input[0] = '\0';
-    if(for_callsign) {
-        snprintf(app->input, sizeof(app->input), "%s", app->settings.callsign);
-    }
 
-    text_input_reset(app->text_input);
-    text_input_set_header_text(app->text_input, for_callsign ? "Callsign" : "Message");
-    text_input_set_result_callback(
-        app->text_input,
-        lora_app_input_done,
-        app,
-        app->input,
-        sizeof(app->input),
-        true);
-
-    lora_app_switch(app, LoraViewTextInput);
-}
-
-static void lora_app_input_done(void* context) {
-    LoraApp* app = context;
-
-    if(app->input_for_callsign) {
-        char* trimmed = app->input;
-        while(*trimmed == ' ') trimmed++;
-        if(trimmed[0]) {
-            snprintf(
-                app->settings.callsign,
-                sizeof(app->settings.callsign),
-                "%.*s",
-                (int)(sizeof(app->settings.callsign) - 1),
-                trimmed);
-            lora_settings_save(&app->settings);
-            lora_app_settings_refresh(app);
-        }
-        lora_app_switch(app, LoraViewSettings);
-        return;
-    }
-
-    lora_app_send_chat(app, app->input);
-    lora_app_switch(app, LoraViewChat);
-}
-
-/* ------------------------------------------------------------------------- */
-/* Menu                                                                      */
-/* ------------------------------------------------------------------------- */
-
-static void lora_app_menu_callback(void* context, uint32_t index) {
-    LoraApp* app = context;
-
-    switch(index) {
-    case LoraMenuItemChat:
-        if(!lora_app_start_radio(app)) {
-            lora_app_show_popup(
-                app, "No LoRa radio", "Fit an M5Stack Cap LoRa\n(SX1262) and reopen.");
-            return;
-        }
-        app->scroll = 0;
-        lora_app_switch(app, LoraViewChat);
+    switch(field) {
+    case LoraInputLongName:
+        snprintf(app->input, sizeof(app->input), "%s", app->settings.long_name);
         break;
-    case LoraMenuItemBeacon:
-        if(!lora_app_start_radio(app)) {
-            lora_app_show_popup(
-                app, "No LoRa radio", "Fit an M5Stack Cap LoRa\n(SX1262) and reopen.");
-            return;
-        }
-        app->beacons_sent = 0;
-        app->last_beacon_tick = 0;
-        lora_app_switch(app, LoraViewBeacon);
+    case LoraInputShortName:
+        snprintf(app->input, sizeof(app->input), "%s", app->settings.short_name);
         break;
-    case LoraMenuItemMonitor:
-        if(!lora_app_start_radio(app)) {
-            lora_app_show_popup(
-                app, "No LoRa radio", "Fit an M5Stack Cap LoRa\n(SX1262) and reopen.");
-            return;
-        }
-        lora_app_switch(app, LoraViewMonitor);
+    case LoraInputChannel:
+        snprintf(app->input, sizeof(app->input), "%s", app->settings.channel);
         break;
-    case LoraMenuItemSettings:
-        lora_app_settings_refresh(app);
-        lora_app_switch(app, LoraViewSettings);
-        break;
-    case LoraMenuItemAbout:
-        lora_app_show_popup(
-            app,
-            "LoRa",
-            "Native SX1262 chat and mesh.\n"
-            "Broadcast, relay, monitor.\n"
-            "MESHTASTIC-compatible PHY.");
+    default:
         break;
     }
+
+    lora_app_switch(app, LoraScreenInput);
 }
 
-/* ------------------------------------------------------------------------- */
-/* Settings                                                                  */
-/* ------------------------------------------------------------------------- */
+void lora_app_notice(
+    LoraApp* app,
+    const char* title,
+    const char* line1,
+    const char* line2,
+    const char* line3) {
+    if(!app) return;
 
-static void lora_app_settings_changed(VariableItem* item) {
-    LoraApp* app = variable_item_get_context(item);
-    const uint8_t index = variable_item_get_current_value_index(item);
-
-    if(item == app->item_preset) {
-        /* The last row is "Custom": selecting it must not overwrite the PHY
-         * the user just dialled in by hand. */
-        if(index < LORA_PRESET_COUNT) lora_settings_apply_preset(&app->settings, index);
-    } else if(item == app->item_freq) {
-        app->settings.frequency = lora_settings_frequency_at(index);
-    } else if(item == app->item_sf) {
-        app->settings.sf = (uint8_t)(LORA_SF_MIN + index);
-    } else if(item == app->item_bw) {
-        app->settings.bw = lora_settings_bw_from_index(index);
-    } else if(item == app->item_cr) {
-        app->settings.cr = (uint8_t)(index + 1);
-    } else if(item == app->item_power) {
-        app->settings.power = (int8_t)(2 + index * 2);
-    } else if(item == app->item_mesh) {
-        app->settings.mesh_relay = index != 0;
-    }
-
-    lora_settings_save(&app->settings);
-    lora_app_settings_refresh(app);
-}
-
-static void lora_app_settings_enter(void* context, uint32_t index) {
-    LoraApp* app = context;
-    if(index == LoraSettingsItemCallsign) {
-        lora_app_open_input(app, true);
-    }
-}
-
-static void lora_app_settings_refresh(LoraApp* app) {
-    char text[24];
-
-    const uint8_t preset = lora_settings_match_preset(&app->settings);
-    variable_item_set_current_value_index(app->item_preset, preset);
-    variable_item_set_current_value_text(
-        app->item_preset,
-        preset < LORA_PRESET_COUNT ? lora_settings_preset_name(preset) : "Custom");
-
-    variable_item_set_current_value_index(
-        app->item_freq, lora_settings_freq_index(app->settings.frequency));
-    lora_settings_frequency_label(app->settings.frequency, text, sizeof(text));
-    variable_item_set_current_value_text(app->item_freq, text);
-
-    variable_item_set_current_value_index(
-        app->item_sf, (uint8_t)(app->settings.sf - LORA_SF_MIN));
-    snprintf(text, sizeof(text), "%u", app->settings.sf);
-    variable_item_set_current_value_text(app->item_sf, text);
-
-    variable_item_set_current_value_index(
-        app->item_bw, lora_settings_bw_index(app->settings.bw));
-    variable_item_set_current_value_text(
-        app->item_bw, lora_settings_bw_label(app->settings.bw));
-
-    variable_item_set_current_value_index(app->item_cr, (uint8_t)(app->settings.cr - 1));
-    snprintf(text, sizeof(text), "4/%u", app->settings.cr + 4);
-    variable_item_set_current_value_text(app->item_cr, text);
-
-    variable_item_set_current_value_index(
-        app->item_power, (uint8_t)((app->settings.power - 2) / 2));
-    snprintf(text, sizeof(text), "%d dBm", (int)app->settings.power);
-    variable_item_set_current_value_text(app->item_power, text);
-
-    variable_item_set_current_value_index(app->item_mesh, app->settings.mesh_relay ? 1 : 0);
-    variable_item_set_current_value_text(app->item_mesh, app->settings.mesh_relay ? "on" : "off");
-
-    variable_item_set_current_value_text(app->item_callsign, app->settings.callsign);
-}
-
-/* ------------------------------------------------------------------------- */
-/* Tick                                                                      */
-/* ------------------------------------------------------------------------- */
-
-static void lora_app_tick(void* context) {
-    LoraApp* app = context;
-
-    if(app->screen == LoraScreenBeacon) {
-        if(lora_radio_is_active(app->radio)) {
-            const uint32_t now = furi_get_tick();
-            if(app->last_beacon_tick == 0 || (now - app->last_beacon_tick) >= LORA_BEACON_MS) {
-                lora_app_send_beacon(app);
-            }
-        }
-        view_commit_model(app->beacon_view, true);
-    } else if(app->screen == LoraScreenChat) {
-        view_commit_model(app->chat_view, true);
-    } else if(app->screen == LoraScreenMonitor) {
-        view_commit_model(app->monitor_view, true);
-    }
+    snprintf(app->notice_title, sizeof(app->notice_title), "%s", title ? title : "");
+    snprintf(app->notice_text[0], sizeof(app->notice_text[0]), "%s", line1 ? line1 : "");
+    snprintf(app->notice_text[1], sizeof(app->notice_text[1]), "%s", line2 ? line2 : "");
+    snprintf(app->notice_text[2], sizeof(app->notice_text[2]), "%s", line3 ? line3 : "");
+    lora_app_switch(app, LoraScreenNotice);
 }
 
 /* ------------------------------------------------------------------------- */
 /* Entry point                                                               */
 /* ------------------------------------------------------------------------- */
 
-int32_t lora_app(void* p) {
+static void lora_app_ble_radio_notice(LoraApp* app) {
+    if(app->radio_low_ram) {
+        lora_app_notice(
+            app, "Not enough RAM", "Close other apps or reboot,", "then use the radio again.", NULL);
+    } else {
+        lora_app_notice(
+            app, "No LoRa radio", "Fit an M5Stack Cap LoRa", "(SX1262) and reopen.", NULL);
+    }
+}
+
+static void lora_app_send_ble_text(LoraApp* app, const LoraBleTx* tx) {
+    if(!app || !tx || tx->length == 0) return;
+
+    size_t length = tx->length;
+    if(length > LORA_TEXT_MAX) length = LORA_TEXT_MAX;
+
+    char text[LORA_TEXT_MAX + 1];
+    memcpy(text, tx->text, length);
+    text[length] = '\0';
+
+    uint32_t id = 0;
+    const uint32_t to = tx->to ? tx->to : LORA_MT_BROADCAST;
+    if(lora_radio_send_text_to(app->radio, to, text, (uint8_t)length, &id)) {
+        app->chat_sent++;
+        lora_app_append_log(
+            app,
+            true,
+            false,
+            app->settings.node_id,
+            id,
+            app->settings.short_name,
+            text,
+            0,
+            0,
+            0);
+    } else {
+        lora_app_append_log(
+            app,
+            true,
+            false,
+            app->settings.node_id,
+            0,
+            app->settings.short_name,
+            "[tx failed]",
+            0,
+            0,
+            0);
+    }
+}
+
+static void lora_app_tick(LoraApp* app) {
+    if(app->ble_radio_wanted) {
+        app->ble_radio_wanted = false;
+        if(!lora_radio_is_active(app->radio)) {
+            if(!lora_app_start_radio(app)) lora_app_ble_radio_notice(app);
+        }
+    }
+
+    LoraBleTx tx;
+    if(lora_ble_take_text(app, &tx)) {
+        if(lora_radio_is_active(app->radio)) {
+            lora_app_send_ble_text(app, &tx);
+        } else if(lora_app_start_radio(app)) {
+            lora_app_send_ble_text(app, &tx);
+        } else {
+            lora_app_ble_radio_notice(app);
+        }
+    }
+
+    if(lora_radio_is_active(app->radio)) {
+        const uint32_t now = furi_get_tick();
+        if(app->last_beacon_tick == 0 ||
+           (now - app->last_beacon_tick) >= furi_ms_to_ticks(LORA_BEACON_MS)) {
+            lora_app_send_beacon(app);
+        }
+    }
+}
+
+static void lora_app_input_callback(const void* value, void* context) {
+    LoraApp* app = context;
+    if(!app || !value) return;
+    furi_message_queue_put(app->events, value, 0);
+}
+
+/* Meshtasic owns the SX1262 and the heap while it is open: hand the BLE and
+ * WiFi stacks' RAM over first. bt_suspend_for_heavy_app() tracks whether it
+ * stopped a live stack and bt_resume_after_heavy_app() puts exactly that
+ * stack back after Meshtasic exits (both no-ops when BT was already off). */
+static void lora_app_suspend_radios(void) {
+    if(wlan_hal_is_started()) {
+        wlan_hal_disconnect();
+        wlan_hal_stop();
+        wlan_hal_worker_release();
+    }
+
+    /* wlan_hal_stop() restores the BT stack asynchronously when WiFi had
+     * taken the radio over. Let that request land before suspending, or the
+     * stack would come back up behind us while Meshtasic is open. */
+    for(int i = 0; i < 200 && bt_start_async_pending(); i++) {
+        furi_delay_ms(10);
+    }
+
+    bt_suspend_for_heavy_app();
+}
+
+static bool lora_app_have_ram(void) {
+    const size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const size_t largest_internal = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if(free_internal >= LORA_APP_MIN_FREE_INTERNAL &&
+       largest_internal >= LORA_APP_MIN_LARGEST_INTERNAL) {
+        return true;
+    }
+    FURI_LOG_W(
+        TAG,
+        "app gate: %u B free, %u B largest; need %u B free, %u B largest",
+        (unsigned)free_internal,
+        (unsigned)largest_internal,
+        (unsigned)LORA_APP_MIN_FREE_INTERNAL,
+        (unsigned)LORA_APP_MIN_LARGEST_INTERNAL);
+    return false;
+}
+
+/* The app has not opened yet, so the Flipper dialog is what the screen has:
+ * say why it is staying closed and leave the desktop untouched. */
+static void lora_app_show_low_ram(void) {
+    DialogsApp* dialogs = furi_record_open(RECORD_DIALOGS);
+    DialogMessage* message = dialog_message_alloc();
+    dialog_message_set_header(message, "Meshtasic Unavailable", 64, 8, AlignCenter, AlignTop);
+    dialog_message_set_text(
+        message,
+        "Not enough free RAM to\nstart the SX1262 radio on\nthis board (no PSRAM).",
+        64,
+        34,
+        AlignCenter,
+        AlignCenter);
+    dialog_message_set_buttons(message, NULL, NULL, "OK");
+    dialog_message_show(dialogs, message);
+    dialog_message_free(message);
+    furi_record_close(RECORD_DIALOGS);
+}
+
+int32_t meshtastic_app(void* p) {
     UNUSED(p);
+
+    /* Stop BLE/WiFi first so their RAM is part of the freed pool the gate
+     * reads, and nothing of either stack runs while Meshtasic is up. */
+    lora_app_suspend_radios();
+
+    if(!lora_app_have_ram()) {
+        lora_app_show_low_ram();
+        bt_resume_after_heavy_app();
+        return 0;
+    }
 
     LoraApp* app = malloc(sizeof(LoraApp));
     furi_check(app);
@@ -560,98 +705,55 @@ int32_t lora_app(void* p) {
     lora_settings_load(&app->settings);
 
     app->gui = furi_record_open(RECORD_GUI);
-    app->dispatcher = view_dispatcher_alloc();
-    view_dispatcher_set_event_callback_context(app->dispatcher, app);
-    view_dispatcher_set_navigation_event_callback(app->dispatcher, lora_app_navigation_callback);
-    view_dispatcher_set_tick_event_callback(app->dispatcher, lora_app_tick, 250);
+    app->events = furi_message_queue_alloc(LORA_INPUT_QUEUE_DEPTH, sizeof(InputEvent));
+    app->input = furi_record_open(RECORD_INPUT_EVENTS);
+    app->input_sub = furi_pubsub_subscribe(app->input, lora_app_input_callback, app);
+    app->screen = LoraScreenMenu;
 
-    app->submenu = submenu_alloc();
-    submenu_set_header(app->submenu, "LoRa");
-    submenu_add_item(
-        app->submenu, "Chat", LoraMenuItemChat, lora_app_menu_callback, app);
-    submenu_add_item(
-        app->submenu, "Beacon", LoraMenuItemBeacon, lora_app_menu_callback, app);
-    submenu_add_item(
-        app->submenu, "Monitor", LoraMenuItemMonitor, lora_app_menu_callback, app);
-    submenu_add_item(
-        app->submenu, "Settings", LoraMenuItemSettings, lora_app_menu_callback, app);
-    submenu_add_item(
-        app->submenu, "About", LoraMenuItemAbout, lora_app_menu_callback, app);
+    lora_ui_alloc(app);
+    lora_ui_draw(app);
+    if(app->settings.ble) lora_ble_start(app);
+    uint32_t last_live = furi_get_tick();
 
-    app->chat_view = lora_chat_view_alloc(app);
-    app->monitor_view = lora_monitor_view_alloc(app);
-    app->beacon_view = lora_beacon_view_alloc(app);
+    bool running = true;
+    while(running) {
+        InputEvent event;
+        if(furi_message_queue_get(
+               app->events, &event, furi_ms_to_ticks(LORA_LOOP_WAIT_MS)) == FuriStatusOk) {
+            do {
+                if(!lora_ui_input(app, &event)) {
+                    running = false;
+                    break;
+                }
+            } while(furi_message_queue_get(app->events, &event, 0) == FuriStatusOk);
+        }
+        if(!running) break;
 
-    app->settings_list = variable_item_list_alloc();
-    variable_item_list_set_header(app->settings_list, "LoRa Settings");
-    app->item_preset = variable_item_list_add(
-        app->settings_list,
-        "Preset",
-        LORA_PRESET_ITEMS,
-        lora_app_settings_changed,
-        app);
-    app->item_freq = variable_item_list_add(
-        app->settings_list,
-        "Frequency",
-        LORA_FREQ_COUNT,
-        lora_app_settings_changed,
-        app);
-    app->item_sf = variable_item_list_add(
-        app->settings_list, "Spreading", LORA_SF_STEPS, lora_app_settings_changed, app);
-    app->item_bw = variable_item_list_add(
-        app->settings_list, "Bandwidth", LORA_BW_COUNT, lora_app_settings_changed, app);
-    app->item_cr = variable_item_list_add(
-        app->settings_list, "Coding", LORA_CR_STEPS, lora_app_settings_changed, app);
-    app->item_power = variable_item_list_add(
-        app->settings_list, "Power", LORA_POWER_STEPS, lora_app_settings_changed, app);
-    app->item_mesh = variable_item_list_add(
-        app->settings_list, "Mesh relay", 2, lora_app_settings_changed, app);
-    app->item_callsign = variable_item_list_add(
-        app->settings_list, "Callsign", 1, lora_app_settings_changed, app);
-    variable_item_list_set_enter_callback(
-        app->settings_list, lora_app_settings_enter, app);
+        lora_app_tick(app);
 
-    app->text_input = text_input_alloc();
-    app->popup = popup_alloc();
-
-    view_dispatcher_add_view(
-        app->dispatcher, LoraViewMenu, submenu_get_view(app->submenu));
-    view_dispatcher_add_view(app->dispatcher, LoraViewChat, app->chat_view);
-    view_dispatcher_add_view(app->dispatcher, LoraViewMonitor, app->monitor_view);
-    view_dispatcher_add_view(app->dispatcher, LoraViewBeacon, app->beacon_view);
-    view_dispatcher_add_view(
-        app->dispatcher, LoraViewSettings, variable_item_list_get_view(app->settings_list));
-    view_dispatcher_add_view(
-        app->dispatcher, LoraViewTextInput, text_input_get_view(app->text_input));
-    view_dispatcher_add_view(app->dispatcher, LoraViewPopup, popup_get_view(app->popup));
-
-    lora_app_settings_refresh(app);
-
-    view_dispatcher_attach_to_gui(app->dispatcher, app->gui, ViewDispatcherTypeFullscreen);
-    lora_app_switch(app, LoraViewMenu);
-    view_dispatcher_run(app->dispatcher);
+        const uint32_t now = furi_get_tick();
+        const bool live =
+            app->screen == LoraScreenMonitor || app->screen == LoraScreenBeacon;
+        if(app->dirty ||
+           (live && (now - last_live) >= furi_ms_to_ticks(LORA_UI_LIVE_MS))) {
+            app->dirty = false;
+            lora_ui_draw(app);
+            last_live = now;
+        }
+    }
 
     lora_app_leave_radio(app);
+    lora_ble_stop(app);
+    lora_ui_free(app);
 
-    view_dispatcher_remove_view(app->dispatcher, LoraViewMenu);
-    view_dispatcher_remove_view(app->dispatcher, LoraViewChat);
-    view_dispatcher_remove_view(app->dispatcher, LoraViewMonitor);
-    view_dispatcher_remove_view(app->dispatcher, LoraViewBeacon);
-    view_dispatcher_remove_view(app->dispatcher, LoraViewSettings);
-    view_dispatcher_remove_view(app->dispatcher, LoraViewTextInput);
-    view_dispatcher_remove_view(app->dispatcher, LoraViewPopup);
-    view_dispatcher_free(app->dispatcher);
-
-    popup_free(app->popup);
-    text_input_free(app->text_input);
-    variable_item_list_free(app->settings_list);
-    view_free(app->chat_view);
-    view_free(app->monitor_view);
-    view_free(app->beacon_view);
-    submenu_free(app->submenu);
-
+    furi_pubsub_unsubscribe(app->input, app->input_sub);
+    furi_message_queue_free(app->events);
+    furi_record_close(RECORD_INPUT_EVENTS);
     furi_record_close(RECORD_GUI);
     furi_mutex_free(app->lock);
     free(app);
+
+    bt_resume_after_heavy_app();
+
     return 0;
 }

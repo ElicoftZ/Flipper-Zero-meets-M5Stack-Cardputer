@@ -130,6 +130,15 @@ void loader_show_menu(Loader* loader) {
     furi_message_queue_put(loader->queue, &message, FuriWaitForever);
 }
 
+void loader_refresh_menu(Loader* loader) {
+    furi_check(loader);
+
+    LoaderMessage message;
+    message.type = LoaderMessageTypeRefreshMenu;
+
+    furi_message_queue_put(loader->queue, &message, FuriWaitForever);
+}
+
 FuriPubSub* loader_get_pubsub(Loader* loader) {
     furi_check(loader);
     return loader->pubsub;
@@ -527,6 +536,11 @@ int32_t loader_srv(void* p) {
             }
             case LoaderMessageTypeShowMenu:
                 loader_do_menu_show(loader);
+                break;
+            case LoaderMessageTypeRefreshMenu:
+                if(loader->loader_menu) {
+                    loader_menu_refresh(loader->loader_menu);
+                }
                 break;
             case LoaderMessageTypeMenuClosed:
                 loader_do_menu_closed(loader);

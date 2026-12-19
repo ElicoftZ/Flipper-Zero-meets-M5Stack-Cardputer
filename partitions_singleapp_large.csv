@@ -1,15 +1,23 @@
 # Name,   Type, SubType, Offset,  Size, Flags
 # Local override for the ESP32 port: the ported Flipper image is already
 # significantly larger than ESP-IDF's stock "singleapp_large" layout.
-nvs,      data, nvs,     ,        0x6000,
-phy_init, data, phy,     ,        0x1000,
-factory,  app,  factory, ,        0x600000,
-# Post-mortem space. The 8 MB flash has 1.9 MB free after `factory`, so both
-# records live there and neither shrinks the app slot.
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  0x600000,
+# Post-mortem space. The 8 MB flash has room after `factory`, so both records
+# live there and neither shrinks the app slot.
 #   coredump: IDF's own ELF core dump (CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH).
 #             Decode with `idf.py coredump-info` / esp-coredump against the ELF.
 #   crashlog: the 136-byte panic record in components/crashlog (data subtype
 #             0x99 is a custom one, 0x03 is taken by coredump). Decode with
 #             `python tools/decode_backtrace.py --dump crashlog.bin`.
-coredump, data, coredump, ,        0x10000,
-crashlog, data, 0x99,    ,        0x1000,
+coredump, data, coredump, 0x610000, 0x10000,
+crashlog, data, 0x99,    0x620000, 0x1000,
+# OTA bookkeeping + the 500 KB updater app. The updater runs from `updater`
+# (app/ota_0) and rewrites the `factory` slot from the SD card; with otadata
+# erased the bootloader boots `factory`, with a valid sequence it boots
+# `updater`. Both entries are at fixed offsets so the merged image can carry
+# the updater binary.
+otadata,  data, ota,     0x621000, 0x2000,
+updater,  app,  ota_0,   0x630000, 0x80000,
+

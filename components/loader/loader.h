@@ -43,6 +43,9 @@ bool loader_lock(Loader* instance);
 void loader_unlock(Loader* instance);
 bool loader_is_locked(Loader* instance);
 void loader_show_menu(Loader* instance);
+/** Rebuild the Settings submenu (row labels read live state such as the
+ *  available firmware update mark). Safe to call from any thread. */
+void loader_refresh_menu(Loader* instance);
 FuriPubSub* loader_get_pubsub(Loader* instance);
 
 typedef enum {

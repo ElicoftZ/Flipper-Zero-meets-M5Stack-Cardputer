@@ -60,7 +60,9 @@ void desktop_lock_menu_set_notification(
     NotificationApp* notification);
 
 /** Rebuild the menu items from the current toggle states. `usb_available` gates
- *  the qFlipper / USB-Storage entries (USB-OTG is ESP32-S3/S2 only). */
+ *  the qFlipper / USB-Storage entries (USB-OTG is ESP32-S3/S2 only).
+ *  `custom_layout` and `layout` come from DesktopSettings: when set, the
+ *  Momentum tile grid loads that saved list instead of the fixed tile list. */
 void desktop_lock_menu_set_states(
     DesktopLockMenuView* lock_menu,
     bool usb_available,
@@ -68,7 +70,9 @@ void desktop_lock_menu_set_states(
     bool bt_on,
     bool big_fap_on,
     bool status_led_on,
-    bool dark_on);
+    bool dark_on,
+    bool custom_layout,
+    const uint8_t* layout);
 
 DesktopLockMenuView* desktop_lock_menu_alloc(void);
 void desktop_lock_menu_free(DesktopLockMenuView* lock_menu);

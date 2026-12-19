@@ -7,8 +7,9 @@
  * screen opened is picked up without restarting the app.
  *
  * The screen is honest about what is fitted:
- *   starting...     receiver bring-up in progress (the 1 s NMEA probe)
- *   no GPS unit     init failed: nothing on the Cap LoRa or the Grove port
+ *   starting...     receiver bring-up in progress (the 1 s NMEA probes)
+ *   no GPS unit     init failed: nothing answered on the Cap LoRa or Grove
+ *                   pins, with the reason row below saying where it looked
  *   receiver silent bytes arrive but no valid sentence yet
  *   waiting for fix receiver is decoding, no RMC with mode A yet
  *   fix locked      a checked RMC has produced coordinates
@@ -35,6 +36,7 @@ typedef struct {
     float altitude;
     char lat[16];
     char lon[16];
+    char reason[32];
 } GpsModel;
 
 typedef struct {
@@ -101,6 +103,17 @@ static void gps_draw(Canvas* canvas, void* model) {
     }
     canvas_draw_str(canvas, 1, 21, state);
 
+    if(m->ready && !m->available) {
+        /* No receiver answered on either UART: show the short reason the HAL
+         * recorded instead of a blank coordinate block. */
+        if(m->reason[0]) {
+            canvas_draw_str(canvas, 1, 33, m->reason);
+        }
+        canvas_draw_str(canvas, 1, 45, "check module/cable");
+        canvas_draw_str(canvas, 1, 58, "OK retry  BACK exit");
+        return;
+    }
+
     if(m->fix) {
         snprintf(line, sizeof(line), "lat %s", m->lat);
         canvas_draw_str(canvas, 1, 30, line);
@@ -137,6 +150,9 @@ static int32_t gps_worker(void* context) {
         next.ready = true;
         next.available = available;
         next.present = furi_hal_gps_is_present();
+        if(!available) {
+            snprintf(next.reason, sizeof(next.reason), "%s", furi_hal_gps_error());
+        }
 
         FuriHalGpsFix fix;
         const bool valid = furi_hal_gps_get_fix(&fix);

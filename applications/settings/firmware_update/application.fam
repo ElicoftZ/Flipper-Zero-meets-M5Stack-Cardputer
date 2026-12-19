@@ -1,0 +1,10 @@
+App(
+    appid="firmware_update",
+    name="Firmware Update",
+    apptype=FlipperAppType.SETTINGS,
+    entry_point="firmware_update_app",
+    icon="A_Settings_14",
+    requires=["gui", "storage", "furi_hal", "wlan"],
+    stack_size=5 * 1024,
+    order=25,
+)

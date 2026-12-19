@@ -1,0 +1,11 @@
+App(
+    appid="python_app",
+    name="Python",
+    apptype=FlipperAppType.MENUEXTERNAL,
+    entry_point="python_app",
+    requires=["gui"],
+    stack_size=6 * 1024,
+    icon="A_Python_14",
+    order=13,
+    fap_libs=["assets"],
+)

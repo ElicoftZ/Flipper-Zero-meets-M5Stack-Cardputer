@@ -5,6 +5,7 @@
 #ifdef BOARD_HAS_GPS
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 
@@ -17,6 +18,7 @@
 #include <furi.h>
 #include <furi_hal_rtc.h>
 #include <furi_hal_subghz.h>
+#include <furi_hal_m5unit.h>
 
 #define TAG "FuriHalGps"
 
@@ -39,6 +41,10 @@
  * never at boot. */
 #define GPS_PROBE_MS 1000
 #define GPS_PROBE_POLL_MS 50
+/* Refresh the unit registry claim while NMEA keeps arriving (its report TTL is
+ * 10 s, so a 5 s refresh keeps a running receiver listed). */
+#define GPS_REPORT_MS 5000
+#define GPS_ERROR_MAX 32
 
 typedef struct {
     uint16_t rx;
@@ -48,12 +54,19 @@ typedef struct {
 } GpsPins;
 
 typedef struct {
+    GpsPins pins;
+    const char* name;
+} GpsPort;
+
+typedef struct {
     FuriMutex* mutex;
     FuriThread* worker;
     FuriHalGpsFix fix;
     GpsPins pins;
     volatile bool present;
     volatile bool running;
+    uint32_t last_report_tick;
+    char error[GPS_ERROR_MAX];
 } GpsState;
 
 static GpsState gps;
@@ -301,6 +314,10 @@ static int32_t gps_worker(void* context) {
             continue;
         }
         last_data_tick = furi_get_tick();
+        if((last_data_tick - gps.last_report_tick) >= furi_ms_to_ticks(GPS_REPORT_MS)) {
+            gps.last_report_tick = last_data_tick;
+            furi_hal_m5unit_report(FuriHalM5UnitGps, true);
+        }
 
         for(int i = 0; i < read; i++) {
             const char c = (char)chunk[i];
@@ -325,28 +342,46 @@ static int32_t gps_worker(void* context) {
 
 /* ---- pin selection -------------------------------------------------------- */
 
-/* Two receivers share the UART and only one is ever fitted:
- *   Cap LoRa    ATGM336H on G15/G13 at 115200 — detected by the SX1262 probe.
- *   Grove port  a UART GNSS unit on GPIO2/GPIO1 at 9600 — the fallback.
- * The SX1262 probe is the only way to tell a LoRa cap from a bare EXT header,
- * so it decides; the Grove unit is what is left when it answers nothing. */
-static GpsPins gps_select_pins(void) {
+/* Two receivers share the UART and only one is ever fitted at a time:
+ *   Cap LoRa    ATGM336H on G15/G13 at 115200 (header pins, paired with SX1262
+ *               or fitted on its own cap model)
+ *   Grove port  a UART GNSS unit on GPIO2/GPIO1, 9600 by default
+ * Some Cap LoRa GNSS units route GPS over the header pins while others use
+ * the Grove port, and custom Grove receivers can sit at either rate.  The old
+ * SX1262 answer only decides which pair to probe first; the receiver is still
+ * detected by readable NMEA at runtime, trying both rates on both pairs. */
+static uint8_t gps_candidate_ports(GpsPort* out) {
+    uint8_t count = 0;
+    const GpsPort cap = {
+        .pins = {
+            .rx = BOARD_PIN_GPS_RX,
+            .tx = BOARD_PIN_GPS_TX,
+            .baud = BOARD_PIN_GPS_BAUD,
+            .grove = false,
+        },
+        .name = "Cap LoRa",
+    };
 #ifdef BOARD_HAS_GPS_GROVE
-    if(!furi_hal_subghz_is_lora()) {
-        return (GpsPins){
+    const GpsPort grove = {
+        .pins = {
             .rx = BOARD_PIN_GPS_GROVE_RX,
             .tx = BOARD_PIN_GPS_GROVE_TX,
             .baud = BOARD_PIN_GPS_GROVE_BAUD,
             .grove = true,
-        };
-    }
-#endif
-    return (GpsPins){
-        .rx = BOARD_PIN_GPS_RX,
-        .tx = BOARD_PIN_GPS_TX,
-        .baud = BOARD_PIN_GPS_BAUD,
-        .grove = false,
+        },
+        .name = "Grove",
     };
+    if(furi_hal_subghz_is_lora()) {
+        out[count++] = cap;
+        out[count++] = grove;
+    } else {
+        out[count++] = grove;
+        out[count++] = cap;
+    }
+#else
+    out[count++] = cap;
+#endif
+    return count;
 }
 
 /* The Grove UART borrows IR RX (GPIO1) and the Grove I2C SCL (GPIO2); park
@@ -414,16 +449,27 @@ static bool gps_probe_receiver(void) {
 
 /* ---- API ----------------------------------------------------------------- */
 
+static bool gps_try_port(const GpsPins* pins, uint32_t baud) {
+    if(uart_set_pin(
+           GPS_UART, pins->tx, pins->rx, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK) {
+        return false;
+    }
+    if(uart_set_baudrate(GPS_UART, baud) != ESP_OK) return false;
+    uart_flush_input(GPS_UART);
+    return gps_probe_receiver();
+}
+
 bool furi_hal_gps_init(void) {
     if(gps.running) return true;
 
     if(!gps.mutex) gps.mutex = furi_mutex_alloc(FuriMutexTypeNormal);
 
-    const GpsPins pins = gps_select_pins();
-    gps.pins = pins;
+    gps.error[0] = 0;
+    GpsPort ports[2] = {0};
+    const uint8_t port_count = gps_candidate_ports(ports);
 
     const uart_config_t config = {
-        .baud_rate = pins.baud,
+        .baud_rate = ports[0].pins.baud,
         .data_bits = UART_DATA_8_BITS,
         .parity = UART_PARITY_DISABLE,
         .stop_bits = UART_STOP_BITS_1,
@@ -434,62 +480,66 @@ bool furi_hal_gps_init(void) {
     esp_err_t err = uart_driver_install(GPS_UART, GPS_RX_BUFFER, 0, 0, NULL, 0);
     if(err != ESP_OK) {
         ESP_LOGW(TAG, "uart install failed: %s", esp_err_to_name(err));
+        snprintf(gps.error, sizeof(gps.error), "GPS UART busy");
         return false;
     }
     err = uart_param_config(GPS_UART, &config);
-    if(err == ESP_OK) {
-        err = uart_set_pin(GPS_UART, pins.tx, pins.rx, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
-    }
     if(err != ESP_OK) {
         ESP_LOGW(TAG, "uart config failed: %s", esp_err_to_name(err));
         uart_driver_delete(GPS_UART);
-        gps_release_pins(&pins);
+        snprintf(gps.error, sizeof(gps.error), "GPS UART setup failed");
         return false;
     }
 
-    uint32_t active_baud = pins.baud;
-    bool detected = gps_probe_receiver();
-    if(!detected) {
-        /* Wrong-baud garbage would otherwise count as a present receiver; try
-         * the other supported rate once (Grove 9600 / Cap LoRa 115200). */
-        const uint32_t alt_baud = (pins.baud == 9600) ? 115200 : 9600;
-        ESP_LOGW(
-            TAG,
-            "no valid NMEA on %s (uart%u rx=%u tx=%u baud=%u), retrying at baud=%u",
-            pins.grove ? "Grove" : "Cap LoRa",
-            (unsigned)GPS_UART,
-            (unsigned)pins.rx,
-            (unsigned)pins.tx,
-            (unsigned)pins.baud,
-            (unsigned)alt_baud);
-        err = uart_set_baudrate(GPS_UART, alt_baud);
-        if(err == ESP_OK) {
-            uart_flush_input(GPS_UART);
-            if(gps_probe_receiver()) {
-                active_baud = alt_baud;
+    bool detected = false;
+    GpsPort active = ports[0];
+    uint32_t active_baud = ports[0].pins.baud;
+
+    for(uint8_t p = 0; p < port_count && !detected; p++) {
+        const GpsPins pins = ports[p].pins;
+        const uint32_t rates[2] = {
+            pins.baud,
+            pins.baud == 9600 ? 115200u : 9600u,
+        };
+        for(uint8_t r = 0; r < 2 && !detected; r++) {
+            if(gps_try_port(&pins, rates[r])) {
+                active = ports[p];
+                active_baud = rates[r];
                 detected = true;
+                break;
+            }
+            if(r == 0) {
+                ESP_LOGW(
+                    TAG,
+                    "no valid NMEA on %s (uart%u rx=%u tx=%u baud=%u), retrying at baud=%u",
+                    ports[p].name,
+                    (unsigned)GPS_UART,
+                    (unsigned)pins.rx,
+                    (unsigned)pins.tx,
+                    (unsigned)rates[0],
+                    (unsigned)rates[1]);
             }
         }
+        if(!detected && pins.grove) gps_release_pins(&pins);
     }
 
     if(!detected) {
-        /* Expected with nothing on the port: fail here instead of leaving a
-         * worker that waits forever on a silent line. */
+        /* Expected with nothing on either port: fail here instead of leaving
+         * a worker that waits forever on a silent line. */
         ESP_LOGW(
             TAG,
-            "no NMEA from %s (uart%u rx=%u tx=%u baud=%u or %u), receiver absent",
-            pins.grove ? "Grove" : "Cap LoRa",
-            (unsigned)GPS_UART,
-            (unsigned)pins.rx,
-            (unsigned)pins.tx,
-            (unsigned)pins.baud,
-            (unsigned)((pins.baud == 9600) ? 115200 : 9600));
+            "no NMEA from Cap LoRa or Grove (uart%u), receiver absent",
+            (unsigned)GPS_UART);
+        snprintf(gps.error, sizeof(gps.error), "no NMEA on Cap/Grove");
+        furi_hal_m5unit_report(FuriHalM5UnitGps, false);
         uart_driver_delete(GPS_UART);
-        gps_release_pins(&pins);
         return false;
     }
 
+    gps.pins = active.pins;
     gps.pins.baud = active_baud;
+    gps.last_report_tick = furi_get_tick();
+    furi_hal_m5unit_report(FuriHalM5UnitGps, true);
 
     gps.running = true;
     gps.worker = furi_thread_alloc_ex("GpsWorker", GPS_WORKER_STACK, gps_worker, NULL);
@@ -499,10 +549,10 @@ bool furi_hal_gps_init(void) {
         TAG,
         "receiver started on uart%u (rx=%u tx=%u baud=%u) from %s",
         (unsigned)GPS_UART,
-        (unsigned)pins.rx,
-        (unsigned)pins.tx,
+        (unsigned)active.pins.rx,
+        (unsigned)active.pins.tx,
         (unsigned)active_baud,
-        pins.grove ? "Grove" : "Cap LoRa");
+        active.name);
     return true;
 }
 
@@ -517,6 +567,8 @@ void furi_hal_gps_deinit(void) {
     uart_driver_delete(GPS_UART);
     gps_release_pins(&gps.pins);
     gps.present = false;
+    furi_hal_m5unit_report(FuriHalM5UnitGps, false);
+    gps.error[0] = 0;
     furi_mutex_acquire(gps.mutex, FuriWaitForever);
     memset(&gps.fix, 0, sizeof(gps.fix));
     furi_mutex_release(gps.mutex);
@@ -524,6 +576,10 @@ void furi_hal_gps_deinit(void) {
 
 bool furi_hal_gps_is_present(void) {
     return gps.present;
+}
+
+const char* furi_hal_gps_error(void) {
+    return gps.error;
 }
 
 bool furi_hal_gps_get_fix(FuriHalGpsFix* fix) {
@@ -551,6 +607,10 @@ void furi_hal_gps_deinit(void) {
 
 bool furi_hal_gps_is_present(void) {
     return false;
+}
+
+const char* furi_hal_gps_error(void) {
+    return "no GPS hardware";
 }
 
 bool furi_hal_gps_get_fix(FuriHalGpsFix* fix) {

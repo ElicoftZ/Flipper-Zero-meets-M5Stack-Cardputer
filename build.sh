@@ -137,7 +137,24 @@ fi
 
 idf.py "${PY_OPTS[@]}" "${COMMANDS[@]}"
 
-# Generate merged binary (bootloader + partition-table + app → single .bin)
+# Build the minimal updater app for the 500 KB `updater` (ota_0) slot. Only its
+# app binary is merged into the main image at 0x630000.
+UPDATER_DIR="${SCRIPT_DIR}/updater"
+UPDATER_BUILD="${SCRIPT_DIR}/build_updater"
+if [[ -f "${UPDATER_DIR}/CMakeLists.txt" ]]; then
+    ( cd "${UPDATER_DIR}" && idf.py -B "${UPDATER_BUILD}" set-target "${TARGET}" && idf.py -B "${UPDATER_BUILD}" build )
+    if [[ ! -f "${UPDATER_BUILD}/firmware_updater.bin" ]]; then
+        echo "updater build did not produce firmware_updater.bin" >&2
+        exit 1
+    fi
+    UPDATER_SIZE=$(wc -c < "${UPDATER_BUILD}/firmware_updater.bin" | tr -d ' ')
+    if [[ "${UPDATER_SIZE}" -gt 524288 ]]; then
+        echo "updater image is ${UPDATER_SIZE} bytes, over the 500 KB slot" >&2
+        exit 1
+    fi
+fi
+
+# Generate merged binary (bootloader + partition-table + app + updater → single .bin)
 if [[ -f "${BUILD_DIR}/flasher_args.json" ]]; then
     CHIP=$(python3 -c "import json; print(json.load(open('${BUILD_DIR}/flasher_args.json'))['extra_esptool_args']['chip'])")
     FLASH_MODE=$(python3 -c "import json; print(json.load(open('${BUILD_DIR}/flasher_args.json'))['flash_settings']['flash_mode'])")
@@ -147,6 +164,7 @@ import json
 info = json.load(open('${BUILD_DIR}/flasher_args.json'))
 for off, path in sorted(info['flash_files'].items(), key=lambda x: int(x[0], 16)):
     print(f'{off} ${BUILD_DIR}/{path}')
+print(f'0x630000 ${UPDATER_BUILD}/firmware_updater.bin')
 " | tr '\n' ' ')
     MERGED_NAME="Flipper-${SELECTED_BOARD}-merged.bin"
     esptool.py --chip "${CHIP}" merge_bin \

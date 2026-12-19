@@ -35,9 +35,9 @@ if(NOT ESP32_FAM_GENERATE_RESULT EQUAL 0)
 endif()
 
 idf_component_register(
-    SRCS "app_main.c" "${ESP32_FAM_REGISTRY_C}"
+    SRCS "app_main.c" "firmware_update_boot.c" "${ESP32_FAM_REGISTRY_C}"
     INCLUDE_DIRS "."
-    REQUIRES furi furi_hal input notification gui locale storage loader desktop btshim app_update momentum crashlog
+    REQUIRES furi furi_hal input notification gui locale storage loader desktop btshim app_update momentum crashlog nvs_flash esp_app_format esp_http_client
     LDFRAGMENTS "main.lf"
     EMBED_FILES "${ESP32_DIR}/sdcard/dolphin/firstboot.bin"
 )
@@ -85,13 +85,17 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
         idf::esp_http_server
         idf::lfrfid
         idf::mjs
+        idf::micropython_embed
         idf::momentum
+        idf::nvs_flash
+        idf::esp_app_format
     )
 
     foreach(esp32_fam_target IN LISTS ESP32_FAM_PORTED_OBJECT_TARGETS)
         target_link_libraries(${esp32_fam_target} PRIVATE ${ESP32_FAM_PORTED_COMPONENT_LIBS})
         target_include_directories(${esp32_fam_target} PRIVATE
             "${ESP32_DIR}/components"
+            "${ESP32_DIR}/components/micropython_embed"
             "${ESP32_DIR}/lib"
             "${ESP32_DIR}/lib/subghz"
             "${ESP32_DIR}/lib/infrared"

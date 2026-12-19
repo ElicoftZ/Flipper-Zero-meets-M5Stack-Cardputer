@@ -46,6 +46,7 @@ typedef enum {
     LoaderMessageTypeUnlock,
     LoaderMessageTypeIsLocked,
     LoaderMessageTypeStartByNameDetachedWithGuiError,
+    LoaderMessageTypeRefreshMenu,
 } LoaderMessageType;
 
 typedef struct {

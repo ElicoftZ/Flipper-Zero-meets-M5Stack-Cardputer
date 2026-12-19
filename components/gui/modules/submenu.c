@@ -413,6 +413,40 @@ void submenu_add_item_ex(
         true);
 }
 
+void submenu_add_lockable_item_ex(
+    Submenu* submenu,
+    const char* label,
+    uint32_t index,
+    SubmenuItemCallbackEx callback,
+    void* callback_context,
+    bool locked,
+    const char* locked_message) {
+    SubmenuItem* item = NULL;
+    furi_check(label);
+    furi_check(submenu);
+    if(locked) {
+        furi_check(locked_message);
+    }
+
+    with_view_model(
+        submenu->view,
+        SubmenuModel * model,
+        {
+            item = SubmenuItemArray_push_new(model->items);
+            furi_string_set_str(item->label, label);
+            item->index = index;
+            item->callback = NULL;
+            item->callback_ex = callback;
+            item->callback_context = callback_context;
+            item->has_extended_events = true;
+            item->locked = locked;
+            if(locked) {
+                furi_string_set_str(item->locked_message, locked_message);
+            }
+        },
+        true);
+}
+
 void submenu_add_separator(Submenu* submenu) {
     furi_check(submenu);
 

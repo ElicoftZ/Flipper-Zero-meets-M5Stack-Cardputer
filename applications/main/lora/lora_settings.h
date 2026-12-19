@@ -4,46 +4,31 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define LORA_CALLSIGN_MAX 10
-#define LORA_PRESET_COUNT 5
-#define LORA_FREQ_COUNT   9
-#define LORA_SF_MIN       5
-#define LORA_SF_MAX       12
-#define LORA_CR_MAX       4
-#define LORA_BW_COUNT     10
+#include "lora_proto.h"
 
-/* Radio identity and PHY parameters. The SX126x driver owns the chip; this
- * struct is what the app persists and hands to it on every start. */
+#define LORA_REGION_COUNT 2
+#define LORA_REGION_US    0
+#define LORA_REGION_EU    1
+
+/* Radio identity and channel. The LongFast PHY is fixed (SF11/BW250/CR4/5,
+ * preamble 16, sync 0x2B); the region picks the public slot frequency
+ * (US 906.875 MHz / EU 869.525 MHz). This struct is what the app persists
+ * to /ext/apps_data/meshtasic/config.txt. */
 typedef struct {
     uint32_t frequency;
-    uint8_t sf; /**< 5..12 */
-    uint8_t bw; /**< Sx126xLoraBandwidth register value */
-    uint8_t cr; /**< 1..4 -> 4/5..4/8 */
-    int8_t power; /**< dBm */
-    uint16_t preamble;
-    uint16_t sync_word;
-    bool crc;
+    uint8_t region; /**< 0 US, 1 EU */
     bool mesh_relay;
-    char callsign[LORA_CALLSIGN_MAX];
+    bool ble; /**< expose the Meshtastic Phone API over BLE while the app is open */
     uint32_t node_id;
+    char long_name[LORA_NAME_MAX];
+    char short_name[LORA_SHORT_MAX];
+    char channel[LORA_CHANNEL_MAX];
 } LoraSettings;
 
 void lora_settings_defaults(LoraSettings* settings);
 bool lora_settings_load(LoraSettings* settings);
 bool lora_settings_save(const LoraSettings* settings);
 
-/* Copies the PHY half of a preset; callsign and node id stay. */
-void lora_settings_apply_preset(LoraSettings* settings, uint8_t preset_index);
-
-const char* lora_settings_preset_name(uint8_t preset_index);
-
-/** Index of the preset the PHY matches, or LORA_PRESET_COUNT when it matches
- * none of them (the menu shows "Custom"). */
-uint8_t lora_settings_match_preset(const LoraSettings* settings);
-uint32_t lora_settings_frequency_at(uint8_t index);
+uint32_t lora_settings_frequency_at(uint8_t region_index);
+const char* lora_settings_region_name(uint8_t region_index);
 void lora_settings_frequency_label(uint32_t frequency, char* out, size_t out_size);
-const char* lora_settings_bw_label(uint8_t bw);
-uint32_t lora_settings_bw_hz(uint8_t bw);
-uint8_t lora_settings_bw_index(uint8_t bw);
-uint8_t lora_settings_bw_from_index(uint8_t index);
-uint8_t lora_settings_freq_index(uint32_t frequency);

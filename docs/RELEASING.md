@@ -59,13 +59,19 @@ The release publishes five assets:
 
 Build the merged image with the build's flash settings:
 
+Build the updater app for the 500 KB `updater` (ota_0) slot and merge it into
+the single image at `0x630000`:
+
 ```powershell
+idf.py -B build_updater -C updater set-target esp32s3
+idf.py -B build_updater -C updater build
 python -m esptool --chip esp32s3 merge_bin ^
   -o Flipper-cardputer_adv-merged.bin ^
   --flash_mode dio --flash_freq 80m --flash_size 8MB ^
   0x0 build_release/bootloader/bootloader.bin ^
   0x8000 build_release/partition_table/partition-table.bin ^
-  0x10000 build_release/furi_esp32.bin
+  0x10000 build_release/furi_esp32.bin ^
+  0x630000 build_updater/firmware_updater.bin
 python tools/make_sdcard_zip.py Flipper-cardputer_adv-sdcard.zip
 ```
 

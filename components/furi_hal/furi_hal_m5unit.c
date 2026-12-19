@@ -142,6 +142,7 @@ static const FuriHalM5UnitDesc m5unit_registry[] = {
     {"CC1101 sub-GHz module",                                   FuriHalM5UnitSubghz,    FuriHalM5UnitBusSpiSubghz, M5UNIT_CC1101_CSN, false},
     {"nRF24L01+ 2.4 GHz module",                                FuriHalM5UnitNrf24,     FuriHalM5UnitBusSpiNrf24,  M5UNIT_NRF24_CSN, false},
     {"IR (U002) IR TX/RX unit",                                 FuriHalM5UnitIr,        FuriHalM5UnitBusGpioGrove, 0, true},
+    {"GPS (ATGM336H/AT6668) - Cap LoRa or Grove UART",           FuriHalM5UnitGps,       FuriHalM5UnitBusUart, 0, false},
 };
 /* clang-format on */
 
@@ -152,6 +153,7 @@ static const FuriHalM5Unit m5unit_priority[] = {
     FuriHalM5UnitSubghz,
     FuriHalM5UnitNrf24,
     FuriHalM5UnitIr,
+    FuriHalM5UnitGps,
     FuriHalM5UnitRfid125K,
     FuriHalM5UnitKeyboard,
     FuriHalM5UnitHub,
@@ -176,6 +178,7 @@ static const char* const m5unit_names[] = {
     [FuriHalM5UnitSubghz] = "Sub-GHz CC1101",
     [FuriHalM5UnitNrf24] = "nRF24 2.4 GHz",
     [FuriHalM5UnitIr] = "Infrared",
+    [FuriHalM5UnitGps] = "GPS receiver",
     [FuriHalM5UnitKeyboard] = "Keyboard unit",
     [FuriHalM5UnitHub] = "Grove hub",
     [FuriHalM5UnitEnv] = "Environment sensor",
@@ -584,6 +587,7 @@ void furi_hal_m5unit_report(FuriHalM5Unit unit, bool present) {
 
     if(furi_mutex_acquire(m5unit_mutex, M5UNIT_LOCK_WAIT_MS) != FuriStatusOk) return;
 
+    const bool was = m5unit_report_tick[unit] != 0;
     if(present) {
         m5unit_report_tick[unit] = furi_get_tick();
         if(m5unit_detected_name == NULL) {
@@ -595,11 +599,13 @@ void furi_hal_m5unit_report(FuriHalM5Unit unit, bool present) {
                 }
             }
         }
-        FURI_LOG_I(TAG, "%s reported present", furi_hal_m5unit_name(unit));
+        /* GPS refreshes its claim while NMEA runs; only log the transition. */
+        if(!was) FURI_LOG_I(TAG, "%s reported present", furi_hal_m5unit_name(unit));
     } else {
         /* Withdraw the claim immediately, whichever tier established it. */
         m5unit_report_tick[unit] = 0;
         m5unit_probed_mask &= ~M5UNIT_BIT(unit);
+        if(was) FURI_LOG_I(TAG, "%s reported absent", furi_hal_m5unit_name(unit));
     }
     furi_mutex_release(m5unit_mutex);
 }

@@ -19,6 +19,9 @@ typedef enum {
 
     DesktopSettingsCustomEventSetDefault,
     DesktopSettingsCustomEventSetDummy,
+
+    DesktopSettingsCustomEventControlCenterSave,
+    DesktopSettingsCustomEventControlCenterCancel,
 } DesktopSettingsCustomEvent;
 
 #ifdef __cplusplus

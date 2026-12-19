@@ -291,6 +291,7 @@ extern const Icon A_Gps_14;
 extern const Icon A_Mp3_14;
 extern const Icon A_Doom_14;
 extern const Icon A_Recorder_14;
+extern const Icon A_Python_14;
 extern const Icon I_BleDetector_14;
 
 /* Streaming app tile. */

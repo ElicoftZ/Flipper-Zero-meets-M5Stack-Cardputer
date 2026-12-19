@@ -105,8 +105,38 @@ def _sdkconfig_defaults_arg(flipper_board: str) -> str:
     return ""
 
 
+def _build_updater(esp_idf_dir: Path, target: str) -> int:
+    """Build the minimal updater app for the 500 KB `updater` slot."""
+    updater_dir = REPO_ROOT / "updater"
+    build_dir = REPO_ROOT / "build_updater"
+    if not (updater_dir / "CMakeLists.txt").exists():
+        print(f"[updater] {updater_dir}/CMakeLists.txt not found, skipping.")
+        return 0
+
+    cmd = (
+        f'call "{esp_idf_dir}\\export.bat" && '
+        f'idf.py -B "{build_dir}" set-target {target} && '
+        f'idf.py -B "{build_dir}" build'
+    )
+    rc = subprocess.run(
+        cmd, shell=True, env=env_for_idf(), cwd=str(updater_dir)).returncode
+    if rc != 0:
+        return rc
+
+    binary = build_dir / "firmware_updater.bin"
+    if not binary.exists():
+        print("[updater] build did not produce firmware_updater.bin")
+        return 1
+    size = binary.stat().st_size
+    if size > 0x80000:
+        print(f"[updater] image is {size} bytes, over the 500 KB slot")
+        return 1
+    print(f"[updater] firmware_updater.bin ({size} bytes)")
+    return 0
+
+
 def _merge_bin(build_dir: str, board_name: str, target: str):
-    """Create a single merged .bin from bootloader + partition-table + app."""
+    """Create a single merged .bin from bootloader + partition-table + app + updater."""
     import json
     flasher_json = REPO_ROOT / build_dir / "flasher_args.json"
     if not flasher_json.exists():
@@ -129,6 +159,12 @@ def _merge_bin(build_dir: str, board_name: str, target: str):
             print(f"[merge] WARNING: {abs_path} not found, skipping merge.")
             return
         parts.extend([offset, str(abs_path)])
+
+    updater_bin = REPO_ROOT / "build_updater" / "firmware_updater.bin"
+    if not updater_bin.exists():
+        print(f"[merge] WARNING: {updater_bin} not found, skipping merge.")
+        return
+    parts.extend(["0x630000", str(updater_bin)])
 
     out_name = f"Flipper-{board_name}-merged.bin"
     out_path = REPO_ROOT / out_name
@@ -162,7 +198,10 @@ def cmd_build(args):
     rc = run_with_idf_env(esp_idf_dir, f"{common} reconfigure build", extra)
     if rc != 0:
         return rc
-    # Generate merged binary (bootloader + partition-table + app → single .bin)
+    rc = _build_updater(esp_idf_dir, target)
+    if rc != 0:
+        return rc
+    # Generate merged binary (bootloader + partition-table + app + updater → single .bin)
     _merge_bin(build_dir, args.board, target)
     return 0
 

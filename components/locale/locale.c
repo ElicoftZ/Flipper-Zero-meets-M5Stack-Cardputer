@@ -2010,7 +2010,7 @@ static const LocaleStringPair locale_app_table[] = {
     {"clock_settings", "时钟闹钟"},
     {"expansion_settings", "扩展模块"},
     {"doom", "Doom"},
-    {"lora", "LoRa"},
+    {"meshtasic", "Meshtasic"},
     {"usb_killer", "USB Killer"},
     {"wolf3d", "Wolf3D"},
     {"delay_test", "延迟测试"},

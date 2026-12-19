@@ -30,9 +30,17 @@ static const uint8_t _A_Recorder_14_0[] = {
     0x0f, 0xf8, 0x07, 0xf0, 0x03, 0xc0, 0x00, 0xf8, 0x07,
 };
 
+/* Snake. */
+static const uint8_t _A_Python_14_0[] = {
+    0x00, 0x00, 0x00, 0xf8, 0x00, 0x04, 0x01, 0x14, 0x00, 0x04,
+    0x00, 0x38, 0x00, 0xc0, 0x00, 0x00, 0x01, 0x00, 0x01, 0x04,
+    0x01, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
 static const uint8_t* const _A_Mp3_14[] = {_A_Mp3_14_0};
 static const uint8_t* const _A_Doom_14[] = {_A_Doom_14_0};
 static const uint8_t* const _A_Recorder_14[] = {_A_Recorder_14_0};
+static const uint8_t* const _A_Python_14[] = {_A_Python_14_0};
 
 const Icon A_Mp3_14 = {
     .width = 14,
@@ -56,4 +64,12 @@ const Icon A_Recorder_14 = {
     .frame_count = 1,
     .frame_rate = 0,
     .frames = _A_Recorder_14,
+};
+
+const Icon A_Python_14 = {
+    .width = 14,
+    .height = 14,
+    .frame_count = 1,
+    .frame_rate = 0,
+    .frames = _A_Python_14,
 };

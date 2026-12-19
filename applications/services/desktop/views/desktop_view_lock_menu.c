@@ -69,6 +69,32 @@ static const CcInfo cc_info[CcCount] = {
     [CcVolume] = {CcKindSlider, &I_CC_Volume_16x16, 0},
 };
 
+/* Saved Control Centre layout values are the DesktopControlCenterTile enum
+ * from desktop_settings.h; the first nine CcId values must stay in step. */
+_Static_assert((int)DesktopControlCenterNone == (int)CcNone, "Control Centre tile ids drifted");
+_Static_assert(
+    (int)DesktopControlCenterQflipper == (int)CcQflipper,
+    "Control Centre tile ids drifted");
+_Static_assert(
+    (int)DesktopControlCenterUsbStorage == (int)CcUsbStorage,
+    "Control Centre tile ids drifted");
+_Static_assert(
+    (int)DesktopControlCenterBluetooth == (int)CcBluetooth,
+    "Control Centre tile ids drifted");
+_Static_assert(
+    (int)DesktopControlCenterMeshClients == (int)CcMeshClients,
+    "Control Centre tile ids drifted");
+_Static_assert(
+    (int)DesktopControlCenterBigFap == (int)CcBigFap,
+    "Control Centre tile ids drifted");
+_Static_assert(
+    (int)DesktopControlCenterStatusLed == (int)CcStatusLed,
+    "Control Centre tile ids drifted");
+_Static_assert(
+    (int)DesktopControlCenterDarkMode == (int)CcDarkMode,
+    "Control Centre tile ids drifted");
+_Static_assert((int)DesktopControlCenterLock == (int)CcLock, "Control Centre tile ids drifted");
+
 /* Rows that fit on screen below the status bar (each item is 17px tall). */
 #define LOCK_MENU_VISIBLE 3
 
@@ -148,7 +174,9 @@ static void lock_menu_scroll_to(DesktopLockMenuViewModel* model) {
 
 static void lock_menu_build_items(
     bool usb_available,
-    bool big_fap_on) {
+    bool big_fap_on,
+    bool custom,
+    const uint8_t* layout) {
     s_list_count = 0;
 
     for(uint8_t i = 0; i < CC_SLOT_TILES; ++i) {
@@ -157,7 +185,9 @@ static void lock_menu_build_items(
 
     /* Big FAP Mode active: the radios are blocked so heavy apps get max heap.
      * qFlipper stays available though — it's a USB bridge, not a radio (low
-     * RAM), so files can be moved / the FAP driven over qFlipper. */
+     * RAM), so files can be moved / the FAP driven over qFlipper. Keep this
+     * minimal fixed menu even with a custom layout so the Big FAP exit tile
+     * cannot be edited away. */
     if(big_fap_on) {
         if(usb_available) {
             s_slots[0] = CcQflipper;
@@ -165,37 +195,43 @@ static void lock_menu_build_items(
         }
         s_slots[1] = CcBigFap;
         s_list[s_list_count++] = CcBigFap;
+
+        s_slots[CC_SLOT_BRIGHTNESS] = CcNone;
+        s_slots[CC_SLOT_VOLUME] = CcNone;
+        return;
+    }
+
+    /* The OFW style list always keeps its fixed entries. */
+    if(usb_available) {
+        s_list[s_list_count++] = CcQflipper;
+        s_list[s_list_count++] = CcUsbStorage;
+    }
+    s_list[s_list_count++] = CcBluetooth;
+    s_list[s_list_count++] = CcMeshClients;
+    s_list[s_list_count++] = CcStatusLed;
+    s_list[s_list_count++] = CcLock;
+
+    if(custom && layout) {
+        for(uint8_t i = 0; i < CC_SLOT_TILES; ++i) {
+            const uint8_t id = layout[i];
+            if(id > (uint8_t)CcLock) continue; /* slider or invalid: empty slot */
+            if((id == CcQflipper || id == CcUsbStorage) && !usb_available) continue;
+            s_slots[i] = (CcId)id;
+        }
     } else {
         if(usb_available) {
             s_slots[0] = CcQflipper;
             s_slots[1] = CcUsbStorage;
-            s_list[s_list_count++] = CcQflipper;
-            s_list[s_list_count++] = CcUsbStorage;
         }
-
         s_slots[2] = CcBluetooth;
-        s_list[s_list_count++] = CcBluetooth;
-
         s_slots[3] = CcMeshClients;
-        s_list[s_list_count++] = CcMeshClients;
-
-        /* No Big FAP tile here: the mode is inert now (radios are handed over
-         * in-process instead of rebooting), so the tile only added a confusing
-         * icon that toggled nothing. Dark Mode is gone too: it is a Momentum
-         * presentation setting, so a duplicate toggle here was just clutter. */
         s_slots[4] = CcStatusLed;
-        s_list[s_list_count++] = CcStatusLed;
-
-        /* Lock: locks the device right away. Unlock stays as it is: Back three
-         * times when no credential is set, otherwise the PIN/password prompt. */
         s_slots[5] = CcLock;
-        s_list[s_list_count++] = CcLock;
     }
 
-    /* Brightness and Volume use live local APIs, but stay hidden in Big FAP
-     * mode so that mode keeps its existing minimal menu. */
-    s_slots[CC_SLOT_BRIGHTNESS] = big_fap_on ? CcNone : CcBrightness;
-    s_slots[CC_SLOT_VOLUME] = big_fap_on ? CcNone : CcVolume;
+    /* Brightness and Volume keep the two fixed slider slots. */
+    s_slots[CC_SLOT_BRIGHTNESS] = CcBrightness;
+    s_slots[CC_SLOT_VOLUME] = CcVolume;
 }
 
 static bool cc_toggle_enabled(CcId id, const DesktopLockMenuViewModel* model) {
@@ -406,9 +442,11 @@ void desktop_lock_menu_set_states(
     bool bt_on,
     bool big_fap_on,
     bool status_led_on,
-    bool dark_on) {
+    bool dark_on,
+    bool custom_layout,
+    const uint8_t* layout) {
     furi_assert(lock_menu);
-    lock_menu_build_items(usb_available, big_fap_on);
+    lock_menu_build_items(usb_available, big_fap_on, custom_layout, layout);
 
     /* Index nicht resetten — Caller (refresh nach Toggle) erwartet, dass die
      * Selektion stehen bleibt; bei out-of-range clampen wir, damit der Wechsel
@@ -690,7 +728,7 @@ DesktopLockMenuView* desktop_lock_menu_alloc(void) {
     view_set_input_callback(lock_menu->view, desktop_lock_menu_input_callback);
 
     // Default until the scene fills in real states on enter.
-    lock_menu_build_items(false, false);
+    lock_menu_build_items(false, false, false, NULL);
     with_view_model(
         lock_menu->view,
         DesktopLockMenuViewModel * model,

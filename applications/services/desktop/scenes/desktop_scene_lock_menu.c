@@ -56,7 +56,9 @@ static void desktop_scene_lock_menu_refresh(Desktop* desktop) {
         desktop_lock_menu_bt_enabled(),
         furi_hal_big_fap_is_active(),
         notification_status_led_get(desktop->notification),
-        momentum_settings.dark_mode);
+        momentum_settings.dark_mode,
+        desktop->settings.control_center_custom != 0,
+        desktop->settings.control_center_layout);
 }
 
 void desktop_scene_lock_menu_on_enter(void* context) {

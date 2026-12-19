@@ -113,8 +113,8 @@ Full WiFi pentest toolkit.
   - **Internet bridge** *(new)* — optional STA uplink with NAPT + DNS forwarding so victims get real internet behind the portal; iOS captive-portal "Success" handling; uplink SSID/password configured in-app
 
 #### GPS
-- **GPS** — receiver status screen: fix state (`starting...`, `no GPS unit`, `receiver silent`, `waiting for fix`, `fix locked`), satellites, HDOP, altitude and both coordinates. Auto-detects the Cap LoRa GNSS (G15/G13 @ 115200) or a Grove GNSS unit (G2/G1 @ 9600); **OK** re-probes for a unit plugged in after the screen opened, **BACK** exits
-- **Limits:** one receiver at a time — the Cap LoRa GNSS and the Grove unit share one UART and cannot run together. While a Grove GNSS unit runs it owns GPIO1/GPIO2, so IR RX and the Grove I2C bus (NFC) are offline until it is released
+- **GPS** — receiver status screen: fix state (`starting...`, `no GPS unit`, `receiver silent`, `waiting for fix`, `fix locked`), satellites, HDOP, altitude and both coordinates. Auto-detects at runtime across both UART pin pairs: Cap LoRa GNSS (G15/G13 @ 115200) or a Grove GNSS/custom GPS unit (G2/G1 @ 9600 or 115200); no receiver shows `no NMEA on Cap/Grove` and `check module/cable`. **OK** re-probes for a unit plugged in after the screen opened, **BACK** exits
+- **Limits:** one receiver at a time — the Cap LoRa GNSS and any Grove GPS unit share one UART and are probed in turn, never read together. While a Grove GPS runs it owns GPIO1/GPIO2, so IR RX and the Grove I2C bus (NFC) are offline until it is released
 
 #### Wardriving
 - **Wardriving** — `Main menu → Wardriving`: Wi-Fi APs, BLE devices and Sub-GHz hits, each row stamped with the GNSS fix. Modes All / WiFi / BLE / Sub-GHz (Left/Right), **OK** start/stop, **BACK** exits. `All` time-slices the radios for 3 s each and never runs two at once. WiGLE 1.6 CSV in `/ext/wardriving/wr_<YYYYMMDD>_<HHMMSS>.csv`, plus `_sg.csv` in Sub-GHz mode
@@ -180,6 +180,14 @@ HID payload runner for Ducky-script (`.txt`) files from `/ext/badusb/`.
 
 ### 🛠 System / Tools
 
+#### Python
+Run `.py` files from `/ext/python` on the colour 240x135 screen with embedded MicroPython.
+- **Main menu → Python**; Up/Down pick a script, **OK** runs it, **BACK** exits.
+- The top sweep and left-edge pip move while the script runs; they stop on `done` / `error` / `stopped` and freeze if the app hangs.
+- `print()` output and tracebacks scroll in the colour console; **UP/DOWN** scroll, **BACK** stops a running script, then returns to the list.
+- RAM-gated like Meshtasic (WiFi/BLE stopped while it runs); scripts are single-file pure Python up to 16 KB, with no stdin, file I/O or hardware modules.
+- First build only: run `bash tools/micropython_embed.sh` once to fill `components/micropython_embed`, then rebuild.
+
 #### Lock Menu / System Toggles
 The desktop lock menu doubles as the central system control panel (board-dependent, scrollable):
 - **qFlipper** — enable the qFlipper desktop bridge (VID/PID spoof + CDC RPC) so the official qFlipper app can connect *(USB-OTG boards)*
@@ -203,7 +211,7 @@ On Cardputer ADV, press **G0** on the desktop to lock it. Press **G0** again to 
 
 Enter a new password or PIN twice, write down the recovery code, then choose **Yes** to save. If you forget the credential, hold **G0** on the lock screen and enter the three letters and three digits. A correct recovery code unlocks the desktop and removes the credential. After 10 incorrect recovery attempts, use the regular password or PIN. For a credential set by an older build, change it in Desktop settings to generate a recovery code.
 
-The welcome tour plays once on the first desktop boot, even without an SD card. Press **Enter** or **Right** to advance, **Left** to go back, or **Back** to skip. Replay it without rebooting from **Momentum → Misc → Show Momentum Intro**. In the Momentum Control Center grid, hold **Enter** on the brightness icon to open **Sound & Display**.
+The welcome tour plays once on the first desktop boot, even without an SD card. Press **Enter** or **Right** to advance, **Left** to go back, or **Back** to skip. Replay it without rebooting from **Momentum → Misc → Show Momentum Intro**. In the Momentum Control Center grid, hold **Enter** on the brightness icon to open **Sound & Display**. To customize the six Control Center tiles, open **Settings → Desktop → Edit Control Center**: pick a tile, set it to any control (or None), or move/swap it to another slot; **Preview** shows the live customized grid (OK cycles the selected slot, arrows move the selection, Back returns to editing), then **Save layout** commits it or **Cancel** restores the previous layout. The saved layout loads in the Control Center instead of the fixed tile list, and **Use fixed layout** restores the default in the editor.
 
 To change the desktop animation, place a pack in `asset_packs/<pack>/Anims` on the SD card, then select it in **Momentum → Interface → Graphics → Asset Pack** and exit to apply it. The included [Cardputer Night pack](sdcard/asset_packs/Cardputer_Night/Anims) contains two example animations, one with compiled `.bm` frames and the other with 1-bit `.png` frames.
 

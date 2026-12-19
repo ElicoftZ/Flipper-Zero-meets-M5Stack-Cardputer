@@ -10,6 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <furi_hal_m5unit.h>
+
+/* The GPS HAL reports its receiver into the unit registry for diagnostics;
+ * the host test does not run the registry, so the call is a no-op here. */
+#define furi_hal_m5unit_report(unit, present) ((void)(unit), (void)(present))
+
 /* ---- board stub ---- */
 #define BOARD_HAS_GPS 1
 #define BOARD_HAS_GPS_GROVE 1
@@ -91,17 +97,25 @@ typedef struct {
     size_t len;
     size_t pos;
     uint32_t baud;
+    int rx;
+    int tx;
     bool used;
 } GpsShimStream;
 
-static GpsShimStream gps_shim_streams[2];
+static GpsShimStream gps_shim_streams[3];
 static uint32_t gps_shim_baud = 0;
+static int gps_shim_rx = UART_PIN_NO_CHANGE;
+static int gps_shim_tx = UART_PIN_NO_CHANGE;
 
+/* Wildcard stream: answers on any pin pair at that baud (what the original
+ * baud-only tests set). */
 static void gps_shim_set_stream(uint32_t baud, const char* data) {
-    for(size_t i = 0; i < 2; i++) {
+    for(size_t i = 0; i < 3; i++) {
         if(!gps_shim_streams[i].used || gps_shim_streams[i].baud == baud) {
             gps_shim_streams[i].used = true;
             gps_shim_streams[i].baud = baud;
+            gps_shim_streams[i].rx = UART_PIN_NO_CHANGE;
+            gps_shim_streams[i].tx = UART_PIN_NO_CHANGE;
             gps_shim_streams[i].data = data;
             gps_shim_streams[i].len = data ? strlen(data) : 0;
             gps_shim_streams[i].pos = 0;
@@ -110,9 +124,35 @@ static void gps_shim_set_stream(uint32_t baud, const char* data) {
     }
 }
 
+/* Pin-specific stream: only the receiver wired to rx/tx answers. */
+static void gps_shim_set_stream_on(uint32_t baud, int rx, int tx, const char* data) {
+    for(size_t i = 0; i < 3; i++) {
+        if(!gps_shim_streams[i].used ||
+           (gps_shim_streams[i].baud == baud && gps_shim_streams[i].rx == rx &&
+            gps_shim_streams[i].tx == tx)) {
+            gps_shim_streams[i].used = true;
+            gps_shim_streams[i].baud = baud;
+            gps_shim_streams[i].rx = rx;
+            gps_shim_streams[i].tx = tx;
+            gps_shim_streams[i].data = data;
+            gps_shim_streams[i].len = data ? strlen(data) : 0;
+            gps_shim_streams[i].pos = 0;
+            return;
+        }
+    }
+}
+
+static bool gps_shim_stream_matches(const GpsShimStream* s) {
+    if(!s->used || s->baud != gps_shim_baud) return false;
+    if(s->rx == UART_PIN_NO_CHANGE && s->tx == UART_PIN_NO_CHANGE) return true;
+    return s->rx == gps_shim_rx && s->tx == gps_shim_tx;
+}
+
 static void gps_shim_reset_uart(void) {
     memset(gps_shim_streams, 0, sizeof(gps_shim_streams));
     gps_shim_baud = 0;
+    gps_shim_rx = UART_PIN_NO_CHANGE;
+    gps_shim_tx = UART_PIN_NO_CHANGE;
     gps_shim_ticks = 0;
     gps_shim_log_used = 0;
     gps_shim_log_buf[0] = 0;
@@ -155,10 +195,10 @@ static inline esp_err_t uart_set_pin(
     int rts,
     int cts) {
     (void)uart;
-    (void)tx;
-    (void)rx;
     (void)rts;
     (void)cts;
+    gps_shim_tx = tx;
+    gps_shim_rx = rx;
     return ESP_OK;
 }
 
@@ -170,8 +210,8 @@ static inline esp_err_t uart_set_baudrate(uart_port_t uart, uint32_t baud) {
 
 static inline esp_err_t uart_flush_input(uart_port_t uart) {
     (void)uart;
-    for(size_t i = 0; i < 2; i++) {
-        if(gps_shim_streams[i].used && gps_shim_streams[i].baud == gps_shim_baud) {
+    for(size_t i = 0; i < 3; i++) {
+        if(gps_shim_stream_matches(&gps_shim_streams[i])) {
             gps_shim_streams[i].pos = 0;
         }
     }
@@ -190,9 +230,9 @@ static inline int uart_read_bytes(
     TickType_t ticks_to_wait) {
     (void)uart;
     uint8_t* out = (uint8_t*)buffer;
-    for(size_t i = 0; i < 2; i++) {
+    for(size_t i = 0; i < 3; i++) {
         GpsShimStream* s = &gps_shim_streams[i];
-        if(!s->used || s->baud != gps_shim_baud || s->pos >= s->len) continue;
+        if(!gps_shim_stream_matches(s) || s->pos >= s->len) continue;
         size_t remaining = s->len - s->pos;
         size_t n = remaining < length ? remaining : length;
         memcpy(out, s->data + s->pos, n);

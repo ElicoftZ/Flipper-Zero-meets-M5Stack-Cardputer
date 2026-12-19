@@ -52,6 +52,7 @@ typedef enum {
     FuriHalM5UnitSubghz, /**< CC1101 sub-GHz radio on the EXT SPI bus */
     FuriHalM5UnitNrf24, /**< nRF24L01+ 2.4 GHz radio on the EXT SPI bus */
     FuriHalM5UnitIr, /**< IR TX/RX unit on the Grove connector */
+    FuriHalM5UnitGps, /**< GNSS receiver: Cap LoRa GNSS on header UART or Grove UART unit */
 
     /* ---- catalogue capability (recognised, no feature gate yet) ---- */
     FuriHalM5UnitKeyboard, /**< Grove keyboard unit (CardKB, Faces QWERTY, Tab5 KB) */
@@ -77,6 +78,7 @@ typedef enum {
     FuriHalM5UnitBusSpiSubghz, /**< EXT SPI bus, CC1101 chip select */
     FuriHalM5UnitBusSpiNrf24, /**< EXT SPI bus, nRF24L01+ chip select */
     FuriHalM5UnitBusGpioGrove, /**< Grove G1/G2 driven as GPIO (IR unit loopback) */
+    FuriHalM5UnitBusUart, /**< external UART: Cap LoRa GNSS G15/G13 or Grove UART G2/G1 */
 } FuriHalM5UnitBus;
 
 /** One registry row: a catalogue entry that a probe can resolve to a capability. */

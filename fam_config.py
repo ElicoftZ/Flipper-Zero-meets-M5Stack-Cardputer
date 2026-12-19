@@ -32,9 +32,11 @@ APPS = [
     "notification_settings",
     "interface_settings",
     "momentum_app",
+    "python_app",
     "desktop",
     "archive",
     "about",
+    "firmware_update",
     "backup_settings",
     "module_pins_settings",
     "animation_customize",
@@ -117,9 +119,10 @@ _board = os.environ.get("FLIPPER_BOARD", "")
 if _board == "m5stack_cardputer_adv":
     APPS.append("desktop_settings")
     APPS.append("macro_pad")
-    # Native SX1262 LoRa app. Only the ADV board exposes the Cap LoRa pins
-    # (BOARD_PIN_LORA_NSS and friends), so the app is not built elsewhere.
-    APPS.append("lora")
+    # Meshtasic (Meshtastic node) on the SX1262. Only the ADV board exposes the
+    # Cap LoRa pins (BOARD_PIN_LORA_NSS and friends), so it is not built
+    # elsewhere.
+    APPS.append("meshtasic")
     # Grove / Cap-LoRa GNSS status screen. furi_hal_gps drives UART1:
     # Grove unit on GPIO2 (RX) / GPIO1 (TX) at 9600, or the Cap LoRa
     # ATGM336H on GPIO15 / GPIO13 at 115200 when the cap is fitted.

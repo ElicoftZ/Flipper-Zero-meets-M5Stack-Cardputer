@@ -6,6 +6,7 @@
 #include <momentum/momentum.h>
 #include <btshim.h>
 #include <crashlog.h>
+#include "firmware_update_boot.h"
 
 #include <esp_log.h>
 #include <esp_rom_uart.h>
@@ -122,6 +123,11 @@ static void furi_log_esp_callback(const uint8_t* data, size_t size, void* contex
 void app_main(void) {
     ESP_LOGI(TAG, "Starting Furi Core on ESP32...");
 
+    /* First thing: if an installed update has not confirmed a healthy boot
+     * yet, point the next boot at the updater so a panic anywhere from here
+     * on rolls back to the previous firmware. */
+    firmware_update_boot_arm();
+
     /* Arm the persistent crash record before anything else can panic: from here
      * on a fault leaves its reason + backtrace in the `crashlog` partition
      * instead of vanishing with the reset. The boot screen for it is raised at
@@ -183,6 +189,12 @@ void app_main(void) {
      * to /ext/crashlog.txt, put one line in the diag ring and show the boot
      * screen (OK clears, ESC keeps). Runs in its own thread. */
     crashlog_boot_check();
+
+    /* Once the desktop is up: confirm a pending update (clears the flag so
+     * the updater is no longer the rollback target) and, if the updater just
+     * rewrote the factory slot, show the Dolphin popup. Runs in its own
+     * thread. */
+    firmware_update_boot_check();
 
     /* No BtOff thread any more: btshim already forces bt_settings.enabled off
      * at boot on no-PSRAM boards, so a 4 KB thread that slept 6 s only to write

@@ -1,5 +1,7 @@
 #include "furi_hal_version.h"
 
+#include "boards/board.h"
+
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
@@ -108,6 +110,12 @@ const char* furi_hal_version_get_model_code(void) {
 #else
     return "ESP32";
 #endif
+}
+
+static const char furi_hal_board_marker[] = "FLIPPER_BOARD:" BOARD_NAME;
+
+const char* furi_hal_version_get_board_name(void) {
+    return furi_hal_board_marker + sizeof("FLIPPER_BOARD:") - 1;
 }
 
 const char* furi_hal_version_get_fcc_id(void) {
